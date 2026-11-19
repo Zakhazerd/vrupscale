@@ -38,6 +38,7 @@ bool g_loggedOn = false, g_loggedFail = false, g_loggedIdle = false;
 LONGLONG g_drawQpc[2] = {};    // each eye's last draw
 LONGLONG g_pause[2] = {};      // how long after the other eye's last draw each eye's turn started
 int g_firstEye = 0;
+LONGLONG g_sinceQpc = 0;       // the first draw since Translation was switched on
 
 void DropEye(EyeTex &e) { e = EyeTex(); }
 
@@ -155,6 +156,7 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
     if (!g_cfg.translate || !ts || ts->failed) return;
     const LONGLONG f = g_qpf.QuadPart;
     const bool both = ts->src.ArraySize == 2;   // an array of the two eyes
+    if (!g_sinceQpc) g_sinceQpc = now;
     const int eye = side == 1 ? 1 : 0;
     const LONGLONG firstSeen = g_drawQpc[g_firstEye];   // the first eye's last draw before this one
     if (side >= 0) {
@@ -163,6 +165,15 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
             if (g_pause[0] && g_pause[1]) g_firstEye = g_pause[0] >= g_pause[1] ? 0 : 1;
         }
         g_drawQpc[eye] = now;
+    } else {
+        // A draw that doesn't tell which eye it shows gives no picture. SteamVR's VR View draws both
+        // eyes' textures over its whole window (seen as viewport 0,0 2560x1336 next to the headset's
+        // 5088x2544 target), the texture such a draw samples may be either eye's, and it went out
+        // as the left eye's: the app then put its labels where the right eye's picture, read as the
+        // left's, has the text (26 degrees to the left on a Beyond 2e). Only where no draw tells at
+        // all (none for a second), a texture that holds both eyes is taken by its slices.
+        const LONGLONG told = g_drawQpc[0] > g_drawQpc[1] ? g_drawQpc[0] : g_drawQpc[1];
+        if (!both || now - (told ? told : g_sinceQpc) < f) return;
     }
     // A capture that has waited for its other eye: the same eye again a while later is the
     // compositor's next frame, so what it got (one eye) goes out as it is.
@@ -207,7 +218,7 @@ void CaptureTick(LONGLONG now)
         DropEye(g_eye[0]);
         DropEye(g_eye[1]);
         g_lastQpc = 0;
-        g_drawQpc[0] = g_drawQpc[1] = g_pause[0] = g_pause[1] = 0;
+        g_drawQpc[0] = g_drawQpc[1] = g_pause[0] = g_pause[1] = g_sinceQpc = 0;
         g_firstEye = 0;
         if (g_loggedOn) LOGI("translate: off");
         g_loggedOn = g_loggedFail = g_loggedIdle = false;

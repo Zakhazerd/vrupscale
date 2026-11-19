@@ -2,7 +2,9 @@
 // VRUPSCALE_TEST_SERVE=<seconds> with VRUPSCALE_TEST_SERVE_TEXT=1 shows them like a running
 // compositor, each eye in a texture of its own, placed in the two eyes as signs at their distances
 // would be for the eyes test/stub/openvr_stub.c reports (so the app can tell the distances).
-// Included by fake_compositor.cpp. Windows only: the text is drawn with GDI.
+// Included by fake_compositor.cpp. Windows only: the text is drawn with GDI. Every frame both eyes
+// are also drawn into a window, as SteamVR's VR View shows them (DrawWindow): nothing tells which
+// eye such a draw shows, and no picture for the app may come of it.
 //
 // Five phases, each starting at a time in seconds (VRUPSCALE_TEST_TEXT_TIMES="t1 t2 t3 t4", default
 // "12 18 23 29"): two signs; the second sign reads something else; no signs; the signs of the second
@@ -140,6 +142,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     }
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, kTextW, kTextH);
+    ViewWindow win;
     const bool unsteady = !strcmp(EnvStr("VRUPSCALE_TEST_TEXT_SCENE"), "unsteady");
     const float slideW = unsteady ? (float)TextWidth(kSlideText, kSlideFont) : 0.0f;
     const float edge = TextCaptureEdge();
@@ -193,6 +196,8 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
             const D3D11_BOX box = { 0, 0, 0, 16, 16, 1 };
             g.ctx->UpdateSubresource(tex[e], 0, &box, px, 64, 0);
         }
+        DrawWindow(g, win, view[1]);   // SteamVR's VR View, both eyes over one another: the right eye's texture first
+        DrawWindow(g, win, view[0]);
         DrawEye(g, tgt, view[0], 0, nullptr, false);
         DrawEye(g, tgt, view[1], 1, nullptr, false);
         g.ctx->Flush();
@@ -200,6 +205,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     }
     ClearAll(g);
     for (int e = 0; e < 2; ++e) { SafeRelease(view[e]); SafeRelease(tex[e]); }
+    win.Release();
     tgt.Release();
     printf("served\n");
 }

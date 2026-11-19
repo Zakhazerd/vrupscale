@@ -294,6 +294,48 @@ static Image DrawEye(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *view, int e
     return im;
 }
 
+// A window that shows the eyes, as SteamVR's VR View does when it lays both over one another: each
+// eye's texture is drawn over the window's whole target, so nothing about the draw tells which eye
+// it shows (from a SteamVR log: viewport 0,0 2560x1336 next to the headset's 5088x2544 target).
+struct ViewWindow {
+    int w = 0, h = 0;
+    ID3D11Texture2D *rt = nullptr;
+    ID3D11RenderTargetView *rtv = nullptr;
+    void Release() { SafeRelease(rt); SafeRelease(rtv); w = h = 0; }
+};
+
+static void DrawWindow(Gfx &g, ViewWindow &t, ID3D11ShaderResourceView *view, int w = 640, int h = 360)
+{
+    if (!t.rt || t.w != w || t.h != h) {
+        t.Release();
+        t.w = w; t.h = h;
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        g.dev->CreateTexture2D(&td, nullptr, &t.rt);
+        g.dev->CreateRenderTargetView(t.rt, nullptr, &t.rtv);
+    }
+    ID3D11DeviceContext *rc = g.rc;
+    float cbData[8] = { (float)w, (float)h, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f };
+    rc->UpdateSubresource(g.cb, 0, nullptr, cbData, 0, 0);
+    rc->OMSetRenderTargets(1, &t.rtv, nullptr);
+    D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
+    rc->RSSetViewports(1, &vp);
+    rc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    rc->IASetInputLayout(nullptr);
+    rc->VSSetShader(g.vs, nullptr, 0);
+    rc->PSSetShader(g.ps, nullptr, 0);
+    rc->PSSetSamplers(0, 1, &g.point);
+    rc->PSSetConstantBuffers(0, 1, &g.cb);
+    rc->PSSetShaderResources(0, 1, &view);
+    rc->Draw(3, 0);
+    ID3D11ShaderResourceView *nullView = nullptr;
+    rc->PSSetShaderResources(0, 1, &nullView);
+    ID3D11RenderTargetView *nullRtv = nullptr;
+    rc->OMSetRenderTargets(1, &nullRtv, nullptr);
+    Submit(g);
+}
+
 static void UploadSlices(Gfx &g, ID3D11Texture2D *t, const Image &s0, const Image &s1)
 {
     const Image *sl[2] = { &s0, &s1 };

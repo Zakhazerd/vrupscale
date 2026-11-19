@@ -102,6 +102,7 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
 
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, OW, OH);
+    ViewWindow win;   // SteamVR's VR View, showing both eyes
     char ini[1536];
     auto Ini = [&](const char *mode, int on, float hz) {
         snprintf(ini, sizeof(ini),
@@ -137,7 +138,10 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
     }
 
     // on, in both ways a game hands over its eyes (0: one array of two, 1: a texture per eye) and in
-    // Temporal and FSR 1 mode: each capture is what the compositor drew, where the capture says
+    // Temporal and FSR 1 mode: each capture is what the compositor drew, where the capture says.
+    // Every frame the eyes are also drawn into a window, the right eye first, as SteamVR's VR View
+    // does: a draw that doesn't tell which eye it shows must not give a picture (a texture per eye:
+    // the right eye's was handed over as the left's, and the app put its labels 26 degrees off).
     bool sharedOk = true;
     for (int layout = 0; layout < 2 && sharedOk; ++layout) {
         for (int m = 0; m < 2 && sharedOk; ++m) {
@@ -175,6 +179,8 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
                         g.ctx->UpdateSubresource(tex[e], 0, nullptr, b.data(), mov.in[e][f].w * 4, 0);
                     }
                 }
+                DrawWindow(g, win, v[1]);
+                DrawWindow(g, win, v[0]);
                 Image drawn[2] = { DrawEye(g, tgt, v[0], 0), DrawEye(g, tgt, v[1], 1) };
                 VuCapture c = {};
                 if (!ReadCapture(sh, c) || c.round == last) {
@@ -259,6 +265,7 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
     }
     if (ev) CloseHandle(ev);
     rd.Release();
+    win.Release();
     tgt.Release();
     UnmapViewOfFile(sh);
     CloseHandle(chMap);

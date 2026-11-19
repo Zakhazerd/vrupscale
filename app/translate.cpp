@@ -804,6 +804,8 @@ struct Worker {
         const V3 headPos = { head.m[0][3], head.m[1][3], head.m[2][3] };
         const DWORD now = GetTickCount();
         bool seen[kMaxLabels] = {};
+        int inPlace = 0;      // labels with their text where they stand
+        bool moved = false;   // a label's text was elsewhere in the picture
         QueryPerformanceCounter(&t0);
         LogLine(L"capture %u: %d x %d, %s, read in %.0f ms: %d lines, %d blocks, %d worth translating, %d at the edge (distances in %.0f ms)",
                 c.round, L.gray.w, L.gray.h, R ? L"both eyes" : L"one eye", ocrMs, (int)page.lines.size(), (int)blocks.size(), (int)found.size(),
@@ -833,7 +835,10 @@ struct Worker {
                     fd.label = i;
                 }
             }
-            if (fd.label >= 0) seen[fd.label] = true;
+            if (fd.label >= 0) {
+                seen[fd.label] = true;
+                ++inPlace;
+            }
         }
         // A text that is no label's where it stands, but reads like a label that has nothing of its
         // text where it stands itself: the same text, elsewhere in the picture. The world has moved
@@ -854,6 +859,7 @@ struct Worker {
             }
             if (fd.label >= 0) {
                 seen[fd.label] = true;
+                moved = true;
                 LogLine(L"  label %d \"%ls\" has moved in the picture", fd.label, OneLine(labels[fd.label].src).c_str());
             }
         }
@@ -867,6 +873,7 @@ struct Worker {
                 if (!l.used || seen[i] || !spot[i].ahead) continue;
                 if (fabsf(px - spot[i].px) < 0.5f * (b->w + l.boxW) && fabsf(py - spot[i].py) < 0.5f * (b->h + l.boxH)) {
                     seen[i] = true;
+                    ++inPlace;
                     l.misses = 0;
                     l.lastSeen = now;
                     l.seenFrom = headPos;
@@ -980,6 +987,8 @@ struct Worker {
 
         // labels not found this time: one that should have been in the picture goes after two captures
         // without it; one out of the picture stays for ten seconds, unless the head has moved away
+        bool out[kMaxLabels] = {};
+        int lost = 0;
         for (int i = 0; i < kMaxLabels; ++i) {
             Label &l = labels[i];
             if (!l.used || seen[i]) continue;
@@ -988,13 +997,28 @@ struct Worker {
             const float mx = 0.1f * L.gray.w, my = 0.1f * L.gray.h;
             const bool inPicture = ahead && px > L.gray.x0 + mx && px < L.gray.x0 + L.gray.w - mx && py > L.gray.y0 + my && py < L.gray.y0 + L.gray.h - my;
             bool gone = false;
-            if (inPicture) gone = ++l.misses >= 2;
-            else gone = now - l.lastSeen > 10000 || Length(Sub(headPos, l.seenFrom)) > 0.35f;
+            if (inPicture) {
+                gone = ++l.misses >= 2;
+                lost += gone ? 1 : 0;
+            } else {
+                gone = now - l.lastSeen > 10000 || Length(Sub(headPos, l.seenFrom)) > 0.35f;
+                out[i] = !gone;
+            }
             if (gone) {
                 LogLine(L"  gone %d \"%ls\"", i, OneLine(l.src).c_str());
                 DropLabel(l);
             }
         }
+        // The user is somewhere else in the world (walked or turned with the stick, or was moved): a
+        // label's text was elsewhere in the picture, or the labels that should be in it are gone and
+        // none has its text where it stands. Then the labels out of the picture are in the wrong
+        // places too, and would hang in the air until their ten seconds are over.
+        if (moved || (lost > 0 && inPlace == 0))
+            for (int i = 0; i < kMaxLabels; ++i)
+                if (out[i]) {
+                    LogLine(L"  gone %d \"%ls\" (the world has moved)", i, OneLine(labels[i].src).c_str());
+                    DropLabel(labels[i]);
+                }
     }
 
     // What a label shows for its reading, from a text translated before (key -> translation). False
@@ -1181,13 +1205,21 @@ struct Worker {
                 const int first = (c.eyes & 1) ? 0 : 1;   // the left eye, or the only one
                 const bool both = c.eyes == 3;
                 pictureError.clear();
-                bool ok = ReadEye(first, c.eye[first], L, true);
+                // Which eye a picture shows: the DLL says. A picture it could not tell that for is
+                // not used: a DLL up to 0.6.7's test builds handed over the eyes it saw drawn into
+                // SteamVR's VR View too, the right eye's as the left's, and the labels went where
+                // that picture, read as the left eye's, has the text.
+                const bool told = (!(c.eyes & 1) || c.eye[0].side == 0) && (!(c.eyes & 2) || c.eye[1].side == 1);
+                bool ok = told && ReadEye(first, c.eye[first], L, true);
                 const bool right = ok && both && ReadEye(1, c.eye[1], R, false);
                 VuCapture again;
                 const bool overwritten = ok && ReadCapture(again) && again.round != c.round;   // meanwhile: the next one
                 LARGE_INTEGER t2;
                 QueryPerformanceCounter(&t2);
-                if (!ok) {
+                if (!told) {
+                    LogLine(L"capture %u: not used: the upscaler couldn't tell which eye it shows (%d, %d)", c.round,
+                            (c.eyes & 1) ? (int)c.eye[0].side : 9, (c.eyes & 2) ? (int)c.eye[1].side : 9);
+                } else if (!ok) {
                     LogLine(L"capture %u: not read: %ls", c.round, pictureError.c_str());
                 } else if (overwritten) {
                     LogLine(L"capture %u: overwritten while it was read (seen %.0f ms after it was taken, read for %.0f ms)", c.round,
