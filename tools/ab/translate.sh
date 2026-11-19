@@ -14,6 +14,11 @@ set -u
 . "$(dirname "$0")/common.sh"
 [ $# -ge 2 ] || { sed -n '2,12p' "$0"; exit 2; }
 [ "$VU_NATIVE" = 1 ] || { echo "translate.sh runs on Windows only (it needs Windows' text recognition)"; exit 2; }
+# The app runs as one instance: with a vrupscale.exe already open, the test's copy would quit at once.
+if tasklist //FI "IMAGENAME eq vrupscale.exe" //NH 2>/dev/null | grep -qi "vrupscale.exe"; then
+  echo "vrupscale.exe is open: close it first (the app runs as one instance, so the test's copy would quit at once)"
+  exit 2
+fi
 CC=${CC:-x86_64-w64-mingw32-gcc-win32}
 PYTHON=${PYTHON:-python3}
 FACTOR=${FACTOR:-1.0}
@@ -47,7 +52,10 @@ grep -q "serving text" "$D/out.txt" 2>/dev/null || { echo "the compositor stand-
   export STUB_LOG="$(ab_winpath "$D")\\stub.log" STUB_LOG_TIME=1 STUB_DUMP_DIR="$(ab_winpath "$D/pics")" STUB_QUIT_FILE="$(ab_winpath "$D")\\quit"
   export STUB_OVERLAY_HIDDEN=1 VRUPSCALE_DEEPL_URL="http://127.0.0.1:$PORT" VRUPSCALE_TRANSLATE_LOG="$(ab_winpath "$D")\\translate.log"
   export STUB_HEAD="$HEAD"
-  "$APP" --settings "$(ab_winpath "$D")\\vrupscale.ini" --channel "$CH" --from-steamvr
+  "$APP" --settings "$(ab_winpath "$D")\\vrupscale.ini" --channel "$CH" --from-steamvr &
+  app=$!
+  cat "/proc/$app/winpid" > "$D/app.pid" 2>/dev/null   # (its Windows process id, for the cleanup below)
+  wait $app
   echo "app exit $?" >> "$D/out.txt"
 ) &
 APPSH=$!
@@ -55,7 +63,10 @@ wait $COMP
 : > "$D/quit"   # "SteamVR" asks the app to quit
 i=0
 while [ $i -lt 80 ] && ! grep -q "app exit" "$D/out.txt"; do sleep 0.25; i=$((i + 1)); done
-grep -q "app exit" "$D/out.txt" || { echo "the app didn't close when asked"; taskkill //F //IM vrupscale.exe > /dev/null 2>&1; }
+if ! grep -q "app exit" "$D/out.txt"; then   # (only the test's own copy: never another vrupscale.exe)
+  echo "the app didn't close when asked"
+  [ -s "$D/app.pid" ] && taskkill //F //PID "$(cat "$D/app.pid")" > /dev/null 2>&1
+fi
 wait $APPSH 2>/dev/null
 kill $DEEPL 2>/dev/null
 $PYTHON "$VU_ROOT/tools/ab/translate_check.py" "$D" "$KEY" $HEAD
