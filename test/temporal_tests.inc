@@ -1777,15 +1777,27 @@ static Image HoldGaze(Gfx &g, EyeTarget &tgt, ID3D11ShaderResourceView *view, in
     return out;
 }
 
+// The name of the shared gaze data the DLL reads here: this process's own (main sets
+// VRUPSCALE_GAZE_MAP), so the stand-in never touches Bigscreen's real data while its client runs.
+static std::wstring GazeMapName()
+{
+    wchar_t n[128];
+    const DWORD k = GetEnvironmentVariableW(L"VRUPSCALE_GAZE_MAP", n, 128);
+    return k > 0 && k < 128 ? std::wstring(n, k) : std::wstring(L"VRCFTMemmapData");
+}
+
 static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const char *reqShared, float F, UINT misc)
 {
     printf("[eye tracking: the temporal area follows the gaze]\n");
-    // With Bigscreen's eye tracking client running, its shared gaze data is real: a stand-in by that
-    // name would write fake samples into it, and "no eye tracker" can't be tested. Leave it alone.
-    if (HANDLE real = OpenFileMappingW(FILE_MAP_READ, FALSE, L"VRCFTMemmapData")) {
+    // Shared gaze data by that name already there is someone else's (Bigscreen's client, when
+    // VRUPSCALE_GAZE_MAP names its data): a stand-in would write fake samples into it, and "no eye
+    // tracker" can't be tested. Leave it alone.
+    const std::wstring mapName = GazeMapName();
+    if (HANDLE real = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName.c_str())) {
         CloseHandle(real);
         g_gazeSkipped = true;
-        printf("  skip Bigscreen's eye tracking is running (its shared gaze data exists): close it to run these checks\n");
+        printf("  skip shared gaze data named %ls exists already (Bigscreen's eye tracking?): close it to run these checks\n",
+               mapName.c_str());
         return;
     }
     const int OW = mov.ow, OH = mov.oh;
@@ -1805,7 +1817,7 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
         if (margin) snprintf(wm, sizeof(wm), "workMargin=%d\n", margin);
         snprintf(ini, sizeof(ini),
                  "%srequireShared=%s\n[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\ntemporalArea=%.2f\n%s"
-                 "[eyes]\nfollowGaze=%d\nshowGaze=%d\noffsetX=%.4f\noffsetY=%.4f\nprojection=-1 1 -1 1 -1 1 -1 1\n",
+                 "[eyes]\nfollowGaze=%d\nshowGaze=%d\noffset=%.4f %.4f\nprojection=-1 1 -1 1 -1 1 -1 1\n",
                  iniBase, reqShared, F, sharp, area, wm, follow, show, ox, oy);
         WriteIni(ini);
         Pump(g);
@@ -1832,7 +1844,7 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
     CHECK(centred && Status() && st.gaze.source == 0, "no eye tracker: the area stays centred (status: no source)");
 
     // 2. the eye tracking client starts publishing
-    HANDLE gm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(FakeGaze), L"VRCFTMemmapData");
+    HANDLE gm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(FakeGaze), mapName.c_str());
     const bool realAppeared = gm && GetLastError() == ERROR_ALREADY_EXISTS;   // the real one, started meanwhile
     g_fakeGaze = gm && !realAppeared ? (volatile FakeGaze *)MapViewOfFile(gm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(FakeGaze)) : nullptr;
     CHECK(g_fakeGaze != nullptr, "test: Bigscreen's shared gaze data stand-in created");
@@ -1991,6 +2003,122 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
     }
     ok = Status() && st.gaze.calState == kVuCalFailed && fabsf(st.current.gazeOffset[0] - 0.12f) < 0.005f;
     CHECK(ok, "a calibration with a restless gaze fails and keeps the offset (\"%s\")", Status() ? st.gaze.calMessage : "?");
+
+    // 7. a lopsided field of view: what SteamVR reports for a Bigscreen Beyond 2e (left, right, top,
+    //    bottom per eye). Raw "top" is the negative one, the tangent at the picture's bottom edge, so
+    //    straight ahead lies above the picture's middle (at 0.42 and 0.41 of its height), and towards
+    //    the nose of each eye. Up to 0.6.7 the gaze was placed upside down in that respect (at 0.58
+    //    and 0.59), which a calibration then had to make up for.
+    {
+        static const float P[8] = { -1.41254f, 0.89592f, -1.31704f, 0.95767f, -0.92093f, 1.38990f, -1.36232f, 0.93908f };
+        auto Lop = [&](const char *offsets) {
+            snprintf(ini, sizeof(ini),
+                     "%srequireShared=%s\n[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=0.5\n[temporal]\ntemporalArea=0.60\n"
+                     "gazeArea=0.40\n[eyes]\nfollowGaze=1\nshowGaze=0\n%sprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n",
+                     iniBase, reqShared, F, offsets, P[0], P[1], P[2], P[3], P[4], P[5], P[6], P[7]);
+            WriteIni(ini);
+            Pump(g);
+        };
+        // where the direction (tx, ty) (tangents, x right, y up) is in eye `side`'s picture, 0..1 from
+        // the top left: today's reading, and (for the log) the one up to 0.6.7
+        auto Expect = [&](int side, float tx, float ty, float *u, float *v) {
+            const float *q = P + side * 4, top = std::max(q[2], q[3]), bottom = std::min(q[2], q[3]);
+            *u = (tx - q[0]) / (q[1] - q[0]);
+            *v = (top - ty) / (top - bottom);
+        };
+        auto ExpectOld = [&](int side, float tx, float ty, float *u, float *v) {
+            const float *q = P + side * 4;
+            *u = (tx - q[0]) / (q[1] - q[0]);
+            *v = (-ty - q[2]) / (q[3] - q[2]);
+        };
+        // the area in both eyes is centred on the direction (tx, ty) (after the offset); (otx, oty): the
+        // direction 0.6.7 would have centred it on, after its offset, for the log
+        auto AreaOn = [&](float tx, float ty, float otx, float oty, const char *what) {
+            std::vector<GazeRegion> rr = GazeRegions();
+            bool good = rr.size() == 2 && rr[0].side >= 0 && rr[1].side >= 0 && rr[0].side != rr[1].side;
+            for (auto &x : rr) {
+                if (x.side < 0) continue;
+                float u, v, uo, vo;
+                Expect(x.side, tx, ty, &u, &v);
+                ExpectOld(x.side, otx, oty, &uo, &vo);
+                const long ex = lroundf(u * x.ow - 0.5f * x.rw), ey = lroundf(v * x.oh - 0.5f * x.rh);
+                const bool inside = ex >= 0 && ey >= 0 && ex <= (long)(x.ow - x.rw) && ey <= (long)(x.oh - x.rh);   // (not at an edge)
+                good = good && inside && labs((long)x.rx - ex) <= 1 && labs((long)x.ry - ey) <= 1;
+                printf("         %s, eye %d: area %ux%u at (%u,%u), expected (%ld,%ld): its centre at (%.3f, %.3f) of the "
+                       "picture (up to 0.6.7: %.3f, %.3f)\n", what, x.side, x.rw, x.rh, x.rx, x.ry, ex, ey,
+                       (x.rx + 0.5f * x.rw) / x.ow, (x.ry + 0.5f * x.rh) / x.oh, uo, vo);
+            }
+            return good;
+        };
+
+        // 7a. uncalibrated, the area sits on the direction looked in, in each eye's own picture
+        Lop("offset=0 0\n");
+        g_gazeTx = 0; g_gazeTy = 0;
+        Frames(0, 3);
+        CHECK(AreaOn(0, 0, 0, 0, "straight ahead"), "lopsided field of view: looking straight ahead puts the area where straight ahead is in each eye");
+        g_gazeTx = -0.1f; g_gazeTy = 0.1f;
+        Frames(3, 2);
+        CHECK(AreaOn(-0.1f, 0.1f, -0.1f, 0.1f, "left and up"), "... and looking left and up puts it where that direction is in each eye");
+
+        // 7b. the calibration cross is straight ahead in each eye (so it fuses at infinity), and the
+        //     calibration then puts the area there when the user looks at it
+        g_gazeTx = 0.05f; g_gazeTy = -0.1f;   // what the tracker reads while the user looks straight ahead
+        Frames(0, 2);
+        if (g_hotkey) g_hotkey(7);   // Ctrl+F8
+        Image crossL, crossR;
+        for (int t = 0, i = 0; t < 600; t += 40, ++i) {
+            WriteGaze(g_gazeTx, g_gazeTy);
+            UploadSlices(g, app, mov.in[0][i % mov.frames], mov.in[1][i % mov.frames]);
+            crossL = DrawEye(g, tgt, views[0], 0, nullptr, true);
+            crossR = DrawEye(g, tgt, views[1], 1, nullptr, true);
+            Sleep(40);
+        }
+        SavePpm(crossL, "t_gaze_cross_beyond_left.ppm");
+        SavePpm(crossR, "t_gaze_cross_beyond_right.ppm");
+        bool crossOk = true;
+        for (int e = 0; e < 2; ++e) {
+            float u, v;
+            Expect(e, 0, 0, &u, &v);
+            const Image &im = e ? crossR : crossL;
+            const int px = (int)lroundf(u * im.w), py = (int)lroundf(v * im.h);
+            const float *p = im.at(std::min(px, im.w - 1), std::min(py, im.h - 1));
+            crossOk = crossOk && p[0] > 0.85f && p[1] > 0.85f;
+            printf("         eye %d: at straight ahead (%d,%d) of %dx%d: %.2f %.2f %.2f\n", e, px, py, im.w, im.h, p[0], p[1], p[2]);
+        }
+        CHECK(crossOk, "lopsided field of view: the calibration cross is drawn straight ahead in each eye");
+        HoldGaze(g, tgt, views[0], 2900);
+        ok = Status() && st.gaze.calState == kVuCalDone && fabsf(st.current.gazeOffset[0] - 0.05f) < 0.005f &&
+             fabsf(st.current.gazeOffset[1] + 0.1f) < 0.005f;
+        Frames(2, 2);
+        CHECK(ok && AreaOn(0, 0, 0, 0, "calibrated, looking at the cross"),
+              "... and once calibrated (%.3f, %.3f), looking at it puts the area on it in each eye", st.current.gazeOffset[0],
+              st.current.gazeOffset[1]);
+
+        // 7c. an offset calibrated up to 0.6.7 ([eyes] offsetY, no "offset" key) is taken with that
+        //     version's error over the two eyes taken off: the user's own, -0.4755, becomes -0.0842.
+        //     Looking where the tracker read during that calibration (at the old cross) then puts the area
+        //     at the same height on average over the eyes; each eye's area moves by half the eyes'
+        //     difference, which the old reading had (in opposite directions: 0.032 in tangents here)
+        const float oldY = -0.4755f, newY = oldY - 0.5f * ((P[2] + P[3]) + (P[6] + P[7]));
+        Lop("offsetX=0.0011\noffsetY=-0.4755\n");
+        g_gazeTx = 0.0011f; g_gazeTy = oldY;
+        Frames(0, 3);
+        Sleep(300);
+        Pump(g);
+        ok = Status() && fabsf(st.current.gazeOffset[0] - 0.0011f) < 0.0002f && fabsf(st.current.gazeOffset[1] - newY) < 0.0002f;
+        CHECK(ok, "an offset calibrated up to 0.6.7 (offsetY %.4f) is taken as %.4f (expected %.4f)", oldY, ok ? st.current.gazeOffset[1] : 0.0f,
+              newY);
+        CHECK(AreaOn(0, oldY - newY, 0, 0, "old calibration, looking at the old cross"),
+              "... and puts the area where that calibration's cross was, on average over the eyes");
+
+        // 7d. the "offset" key, once there (the app writes it), wins over the old ones
+        Lop("offset=0.0200 -0.0500\noffsetX=0.0011\noffsetY=-0.4755\n");
+        Frames(0, 2);
+        Sleep(300);
+        Pump(g);
+        ok = Status() && fabsf(st.current.gazeOffset[0] - 0.02f) < 0.0002f && fabsf(st.current.gazeOffset[1] + 0.05f) < 0.0002f;
+        CHECK(ok, "the offset key wins over offsetX / offsetY (%.4f, %.4f)", st.current.gazeOffset[0], st.current.gazeOffset[1]);
+    }
 
     UnmapViewOfFile((void *)g_fakeGaze);
     g_fakeGaze = nullptr;

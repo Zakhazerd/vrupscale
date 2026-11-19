@@ -197,13 +197,25 @@ bool LoadSettings(const std::wstring &p, VuSettings &s, bool *adjusted)
     IniBool(p, L"temporal", L"bilinearEdges", s.bilinearEdges);
     IniBool(p, L"eyes", L"followGaze", s.gazeFollow);
     IniBool(p, L"eyes", L"showGaze", s.gazeShow);
-    IniFloat(p, L"eyes", L"offsetX", s.gazeOffset[0]);
-    IniFloat(p, L"eyes", L"offsetY", s.gazeOffset[1]);
     {
         std::wstring pr = IniStr(p, L"eyes", L"projection");
         float v[8] = {};
         if (swscanf(pr.c_str(), L"%f %f %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8)
             memcpy(s.eyeProj, v, sizeof(v));
+    }
+    {   // The calibration. Versions up to 0.6.7 kept it as offsetX / offsetY, measured against a cross
+        // they put too low (control_shared.h): taken from there, once, while there is no "offset".
+        // The old keys stay as they are, for an older DLL still running in SteamVR.
+        float v[2] = {};
+        if (swscanf(IniStr(p, L"eyes", L"offset").c_str(), L"%f %f", &v[0], &v[1]) == 2) {
+            s.gazeOffset[0] = v[0];
+            s.gazeOffset[1] = v[1];
+        } else if (!IniStr(p, L"eyes", L"offsetX").empty() || !IniStr(p, L"eyes", L"offsetY").empty()) {
+            IniFloat(p, L"eyes", L"offsetX", s.gazeOffset[0]);
+            IniFloat(p, L"eyes", L"offsetY", s.gazeOffset[1]);
+            s.gazeOffset[1] = VuOffsetYFromOld(s.gazeOffset[1], s.eyeProj);
+            if (adjusted) *adjusted = true;   // saved as "offset" from now on
+        }
     }
     IniInt(p, L"temporal", L"maxStreams", s.maxStreams);
     IniFloat(p, L"temporal", L"temporalArea", s.temporalArea);
@@ -280,8 +292,7 @@ bool SaveSettings(const std::wstring &p, const VuSettings &s)
     put(L"temporal", L"bilinearEdges", s.bilinearEdges ? L"1" : L"0");
     put(L"eyes", L"followGaze", s.gazeFollow ? L"1" : L"0");
     put(L"eyes", L"showGaze", s.gazeShow ? L"1" : L"0");
-    put(L"eyes", L"offsetX", Fmt(L"%.4f", s.gazeOffset[0]));
-    put(L"eyes", L"offsetY", Fmt(L"%.4f", s.gazeOffset[1]));
+    put(L"eyes", L"offset", Fmt(L"%.4f %.4f", s.gazeOffset[0], s.gazeOffset[1]));   // (offsetX / offsetY: see LoadSettings)
     {
         bool known = false;
         for (float v : s.eyeProj) known = known || v != 0.0f;
@@ -338,8 +349,11 @@ bool SetSettingByName(VuSettings &s, const std::wstring &key, const std::wstring
     else if (key == L"bilinearEdges") s.bilinearEdges = b;
     else if (key == L"followGaze") s.gazeFollow = b;
     else if (key == L"showGaze") s.gazeShow = b;
-    else if (key == L"offsetX") s.gazeOffset[0] = f;
+    else if (key == L"offsetX") s.gazeOffset[0] = f;   // (the calibration's parts, saved as "offset")
     else if (key == L"offsetY") s.gazeOffset[1] = f;
+    else if (key == L"offset") {
+        if (swscanf(v.c_str(), L"%f %f", &s.gazeOffset[0], &s.gazeOffset[1]) != 2) return false;
+    }
     else if (key == L"sharpness") s.sharpness = f;
     else if (key == L"debugTint" || key == L"tint") s.tint = b;
     else if (key == L"fxaa") s.fxaa = FxaaFromText(v);

@@ -1,4 +1,5 @@
 #include "common.h"
+#include "control_shared.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -146,14 +147,27 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
 
     c.gazeFollow = ReadBool(ini, L"eyes", L"followGaze", d.gazeFollow);
     c.gazeShow = ReadBool(ini, L"eyes", L"showGaze", d.gazeShow);
-    c.gazeOffset[0] = ReadFloat(ini, L"eyes", L"offsetX", d.gazeOffset[0]);
-    c.gazeOffset[1] = ReadFloat(ini, L"eyes", L"offsetY", d.gazeOffset[1]);
     c.gazeDeadzone = ReadFloat(ini, L"eyes", L"deadzone", d.gazeDeadzone);
     {   // "l r t b l r t b": what SteamVR reports for each eye (the app writes it)
         std::wstring pr = ReadStr(ini, L"eyes", L"projection", L"");
         float v[8] = {};
         if (swscanf(pr.c_str(), L"%f %f %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8)
             memcpy(c.eyeProj, v, sizeof(v));
+    }
+    {   // the calibration, "x y". Until the app has written it: offsetX / offsetY, where versions up
+        // to 0.6.7 kept it, with the vertical part moved by their error (control_shared.h)
+        std::wstring o = ReadStr(ini, L"eyes", L"offset", L"");
+        float v[2] = {};
+        if (swscanf(o.c_str(), L"%f %f", &v[0], &v[1]) == 2) {
+            c.gazeOffset[0] = v[0];
+            c.gazeOffset[1] = v[1];
+        } else {
+            c.gazeOffset[0] = ReadFloat(ini, L"eyes", L"offsetX", d.gazeOffset[0]);
+            const float old = ReadFloat(ini, L"eyes", L"offsetY", d.gazeOffset[1]);
+            c.gazeOffset[1] = VuOffsetYFromOld(old, c.eyeProj);
+            if (old != 0.0f)
+                LOGI("config: [eyes] offsetY %.4f (as up to 0.6.7, no offset key yet) taken as %.4f", old, c.gazeOffset[1]);
+        }
     }
     c.temporalArea = ReadFloat(ini, L"temporal", L"temporalArea", d.temporalArea);
     c.gazeArea = ReadFloat(ini, L"temporal", L"gazeArea", d.gazeArea);

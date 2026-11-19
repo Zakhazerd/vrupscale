@@ -1,6 +1,6 @@
 // Stand-in for Bigscreen's eye tracking client (self-test of the app and DLL): publishes gaze
-// samples in "VRCFTMemmapData" like its VRCFT output, 120 per second, the gaze drifting in a slow
-// circle. Usage: fakegaze.exe <seconds>
+// samples in "VRCFTMemmapData" like its VRCFT output (or under VRUPSCALE_GAZE_MAP's name), 120 per
+// second, the gaze drifting in a slow circle. Usage: fakegaze.exe <seconds>
 #include <windows.h>
 #include <math.h>
 #include <stdint.h>
@@ -19,7 +19,11 @@ typedef struct {
 int main(int argc, char **argv)
 {
     int secs = argc > 1 ? atoi(argv[1]) : 60;
-    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Gaze), L"VRCFTMemmapData");
+    // the name the DLL reads (VRUPSCALE_GAZE_MAP, as the harness sets it; give both the same one)
+    wchar_t name[128] = L"VRCFTMemmapData";
+    DWORD k = GetEnvironmentVariableW(L"VRUPSCALE_GAZE_MAP", name, 128);
+    if (k == 0 || k >= 128) wcscpy(name, L"VRCFTMemmapData");
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Gaze), name);
     Gaze *g = m ? (Gaze *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Gaze)) : NULL;
     if (!g) return 1;
     for (int i = 0; i < secs * 120; ++i) {

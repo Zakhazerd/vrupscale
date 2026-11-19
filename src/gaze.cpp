@@ -74,13 +74,25 @@ void CloseMap()
     g_map = nullptr;
 }
 
+// Bigscreen's name, or VRUPSCALE_GAZE_MAP's: the self-test's stand-in has a name of its own, so
+// that it runs while Bigscreen's client does, without reading or writing the real data.
+const wchar_t *MapName()
+{
+    static wchar_t name[128] = L"";
+    if (!name[0]) {
+        const DWORD n = GetEnvironmentVariableW(L"VRUPSCALE_GAZE_MAP", name, 128);
+        if (n == 0 || n >= 128) wcscpy(name, kMapName);
+    }
+    return name;
+}
+
 bool OpenMap()
 {
     if (g_view) return true;
     const DWORD t = GetTickCount();
     if (g_lastOpenTry && t - g_lastOpenTry < 1000) return false;   // look again once a second
     g_lastOpenTry = t;
-    g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, kMapName);
+    g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, MapName());
     if (!g_map) return false;
     g_view = (const volatile BeyondGaze *)MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, 0);
     MEMORY_BASIC_INFORMATION mbi = {};
@@ -89,7 +101,7 @@ bool OpenMap()
         return false;
     }
     if (!g_loggedOpen) {
-        LOGI("eyes: reading Bigscreen Beyond eye tracking (%ls)", kMapName);
+        LOGI("eyes: reading Bigscreen Beyond eye tracking (%ls)", MapName());
         g_loggedOpen = true;
     }
     return true;
@@ -184,34 +196,39 @@ bool FinishCalibration(float *ox, float *oy)
     return true;
 }
 
-// The eye's projection as tangents with y down (left < right, top < bottom).
-void Proj(int side, float &l, float &r, float &t, float &b)
+// The tangents at the eye's picture edges, counted rightwards and upwards (l < r, bottom < top).
+// SteamVR's raw "top" is the negative one: the tangent at the picture's bottom edge (its own
+// projection matrix puts raw "bottom" at clip y = +1, the top). So the larger of the two is the
+// top edge, whichever way round they come; as in app/trcore.cpp and capture.cpp. (Up to 0.6.7
+// this read raw top as the top edge, which put everything top + bottom too low; calibrations from
+// then are carried over by VuOffsetYFromOld.)
+void Proj(int side, float &l, float &r, float &top, float &bottom)
 {
     const float *p = g_cfg.eyeProj;
     bool known = false;
     for (int i = 0; i < 8; ++i) known = known || p[i] != 0.0f;
-    if (!known) {   // until the app has asked SteamVR: a typical ~100 degree field of view
-        l = -1.2f; r = 1.2f; t = -1.2f; b = 1.2f;
-        return;
-    }
-    if (side == 0 || side == 1) {
+    float a = -1.2f, b = 1.2f;   // until the app has asked SteamVR: a typical ~100 degree field of view
+    l = -1.2f; r = 1.2f;
+    if (known && (side == 0 || side == 1)) {
         const float *q = p + side * 4;
-        l = q[0]; r = q[1]; t = q[2]; b = q[3];
-    } else {   // eye not known: a symmetric average of the two
+        l = q[0]; r = q[1]; a = q[2]; b = q[3];
+    } else if (known) {   // eye not known: a symmetric average of the two
         const float hw = 0.25f * ((p[1] - p[0]) + (p[5] - p[4]));
-        const float tc = 0.25f * (p[2] + p[3] + p[6] + p[7]), ht = 0.25f * ((p[3] - p[2]) + (p[7] - p[6]));
-        l = -hw; r = hw; t = tc - fabsf(ht); b = tc + fabsf(ht);
+        const float c = 0.25f * (p[2] + p[3] + p[6] + p[7]), hh = 0.25f * ((p[3] - p[2]) + (p[7] - p[6]));
+        l = -hw; r = hw; a = c - fabsf(hh); b = c + fabsf(hh);
     }
     if (l > r) std::swap(l, r);
-    if (t > b) { t = -t; b = -b; }   // reported with y up: SteamVR's are y down (top negative)
+    top = std::max(a, b);
+    bottom = std::min(a, b);
+    if (!(r - l > 1e-3f) || !(top - bottom > 1e-3f)) { l = -1.2f; r = 1.2f; top = 1.2f; bottom = -1.2f; }
 }
 
 void ToPicture(int side, float tx, float ty, float *u, float *v)
 {
-    float l, r, t, b;
-    Proj(side, l, r, t, b);
+    float l, r, top, bottom;
+    Proj(side, l, r, top, bottom);
     *u = std::min(1.0f, std::max(0.0f, (tx - l) / (r - l)));
-    *v = std::min(1.0f, std::max(0.0f, (-ty - t) / (b - t)));
+    *v = std::min(1.0f, std::max(0.0f, (top - ty) / (top - bottom)));
 }
 
 } // namespace

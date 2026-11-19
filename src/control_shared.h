@@ -12,7 +12,7 @@
 // Appended to the channel's name: an auto-reset event the DLL sets for every new capture (VuCapture).
 #define VU_CAPTURE_EVENT_SUFFIX L".capture"
 
-enum : uint32_t { kVuMagic = 0x31505556u /* "VUP1" */, kVuLayout = 5, kVuMaxTex = 16, kVuMaxStreams = 6,
+enum : uint32_t { kVuMagic = 0x31505556u /* "VUP1" */, kVuLayout = 6, kVuMaxTex = 16, kVuMaxStreams = 6,
                   kVuMaxExclude = 16, kVuEvents = 8 };
 
 enum : int32_t { kVuModeTemporal = 0, kVuModeFsr = 1, kVuModeBilinear = 2 };
@@ -65,6 +65,24 @@ static inline int VuScalePrev(float f)
     return -1;
 }
 
+// The calibration's vertical part as versions up to 0.6.7 stored it ([eyes] offsetY), made to fit
+// today's reading of the projection. Those versions took SteamVR's raw "top" (the negative tangent)
+// for the picture's top edge, which put every gaze point, the calibration cross among them, where
+// the gaze lower by top + bottom (in tangents, per eye) belongs; a calibration taken against that
+// cross holds the error. One offset serves both eyes, so the error's mean over the two comes off
+// (for a Bigscreen Beyond 2e about -0.39: an offset of -0.4755 becomes -0.084). An eye reported
+// with top > bottom was read right then, and an unknown projection (all 0) had no error.
+// proj: l, r, t, b of the left eye, then the right (VuSettings.eyeProj).
+static inline float VuOffsetYFromOld(float oldOffsetY, const float *proj)
+{
+    float err = 0.0f;
+    for (int e = 0; e < 2; ++e) {
+        const float t = proj[e * 4 + 2], b = proj[e * 4 + 3];
+        if (t < b) err += 0.5f * (t + b);
+    }
+    return oldOffsetY - err;
+}
+
 #pragma pack(push, 4)
 
 typedef struct VuSettings {
@@ -91,7 +109,8 @@ typedef struct VuSettings {
     int32_t bilinearEdges;        // outside temporalArea: 1 = bilinear, 0 = Catmull-Rom (since 0.4.6)
     int32_t gazeFollow;           // [eyes] 1 = the temporal area follows the gaze (eye tracking, since 0.4.8)
     int32_t gazeShow;             // 1 = draw a ring where vrupscale thinks you look
-    float gazeOffset[2];          // calibration: subtracted from the gaze direction's tangents (x right, y up)
+    float gazeOffset[2];          // calibration: subtracted from the gaze direction's tangents (x right, y up); since
+                                  // layout 6 for the projection read the right way up (VuOffsetYFromOld)
     float eyeProj[8];             // each eye's projection as SteamVR reports it (tangents left, right, top, bottom;
                                   // left eye, then right); all 0 = not known yet
     float gazeArea;               // the area while Follow gaze is on (since 0.6.1; 0 from an older app = the default)

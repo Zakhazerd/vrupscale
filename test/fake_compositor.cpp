@@ -27,7 +27,7 @@ typedef void (*PFN_Reload)();
 static PFN_GetStats g_getStats;
 static PFN_Reload g_reload;
 static int g_fail = 0, g_pass = 0;
-static bool g_gazeSkipped = false;   // Bigscreen's eye tracking was running (RunGazeTest)
+static bool g_gazeSkipped = false;   // the gaze data to stand in for existed already (RunGazeTest)
 static std::string g_iniPath;
 
 #define CHECK(cond, ...) do { if (cond) { g_pass++; printf("  ok   "); } else { g_fail++; printf("  FAIL "); } printf(__VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
@@ -512,6 +512,14 @@ static VuShared *OpenTestChannel(HANDLE *map)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // Bigscreen's shared gaze data is real whenever its eye tracking client runs: the DLL here reads
+    // the gaze test's stand-in by a name of this process's own instead (unless one is given, e.g.
+    // VRUPSCALE_GAZE_MAP=VRCFTMemmapData to serve with the real gaze)
+    if (!GetEnvironmentVariableW(L"VRUPSCALE_GAZE_MAP", nullptr, 0)) {
+        wchar_t gm[64];
+        swprintf(gm, 64, L"vrupscale.test.gaze.%lu", GetCurrentProcessId());
+        SetEnvironmentVariableW(L"VRUPSCALE_GAZE_MAP", gm);
+    }
     char dir[MAX_PATH];
     GetModuleFileNameA(nullptr, dir, MAX_PATH);
     *strrchr(dir, '\\') = 0;
@@ -1197,6 +1205,6 @@ int main(int argc, char **argv)
     printf("\nstats: ps=%ld subs=%ld upscales=%ld rejects=%ld copiesMarked=%ld\n", (long)st.psHookCalls,
            (long)st.substitutions, (long)st.upscales, (long)st.rejects, (long)st.copiesMarked);
     printf("RESULT: %d passed, %d failed%s%s\n", g_pass, g_fail, sharedOk ? "" : " (shared-texture checks skipped)",
-           g_gazeSkipped ? " (eye tracking checks skipped: Bigscreen's eye tracking is running)" : "");
+           g_gazeSkipped ? " (eye tracking checks skipped: the shared gaze data named by VRUPSCALE_GAZE_MAP was there already)" : "");
     return g_fail ? 1 : 0;
 }
