@@ -78,12 +78,12 @@ sh tools/shaders.sh           # after shader edits (runs Microsoft's compiler un
 
 | Script | What it does |
 |---|---|
-| `selftest.sh <dll> <dir> [deferred]` | The full self-test, the same as the release's `selftest\selftest.cmd`: 214 checks drawing directly, 216 with `deferred` (command lists, like SteamVR). Expect `0 failed`. Its performance section gives real GPU times only on Windows. `VRUPSCALE_TEST_ONLY=capture` (or `gaze`, `switch`, …) in the environment runs one test. |
+| `selftest.sh <dll> <dir> [deferred]` | The full self-test, the same as the release's `selftest\selftest.cmd`: 221 checks drawing directly, 223 with `deferred` (command lists, like SteamVR). Expect `0 failed`. Its performance section gives real GPU times only on Windows. `VRUPSCALE_TEST_ONLY=capture` (or `gaze`, `switch`, …) in the environment runs one test. |
 | `build-at.sh <commit> <out.dll>` | Builds `dxgi.dll` at any commit in a temporary worktree: the "before" side of an A/B. |
 | `run.sh <dll> <dir>` | The A/B variants (v1–v14 scaled, u1–u3 at 1×, w1/w3/w8/x1 with `opticalFlow=fsr3`). Writes every frame of both eyes as raw RGBA. Options: `VARIANTS="v1 v3 v8 u1"`, `NOTIME=1`, `STATS=1` (per-pass GPU ms), `TOGA=n TOGB=n` (Ctrl+F10 before frame n), `W H FACTOR FRAMES MOTION`. |
 | `cmp.py <dirA>[:tag] <dirB>[:tag] [-v]` | Compares two runs per variant: IDENTICAL, or the differing values and PSNR. Exits 0 only if everything is identical. On Windows run it as `python tools/ab/cmp.py`. |
 | `quality.sh <dll> <dir> ["extra settings"]` | The quality table: FSR 1 vs temporal against ground truth per region (background, grating, trail, object, whole, steadiness), plus flow error against the true motion. `MOTION=40` is fast and `100` very fast and jerky. `W=1000 H=1100 FACTOR=1.0 FRAMES=16` is closer to a headset. `FULL=1` adds all the quality checks. |
-| `translate.sh <dll> <dir>` | Translation end to end, Windows only (it needs Windows' English OCR): the harness shows signs with text in stereo, `build/vrupscale.exe` reads them against the OpenVR stub and `test/fake_deepl.py`, and `translate_check.py` checks what was sent, drawn and placed: 26 checks. Options: `FACTOR=1.3`, `HEAD="x y z yaw"`, `VRUPSCALE_TEST_DEFERRED=1`. Needs `CC` for the stub and `python3`. Put `<dir>` on C: (the scratchpad): on F: the logs' writes stall for up to 1.5 s now and then, which fails its timing checks. |
+| `translate.sh <dll> <dir>` | Translation end to end, Windows only (it needs Windows' English OCR): the harness shows signs with text in stereo, `build/vrupscale.exe` reads them against the OpenVR stub and `test/fake_deepl.py`, and `translate_check.py` checks what was sent, drawn and placed: 26 checks. Options: `FACTOR=1.3`, `HEAD="x y z yaw"`, `VRUPSCALE_TEST_DEFERRED=1`. Needs `CC` for the stub and `python3`. Put `<dir>` on C: (the scratchpad): on F: the logs' writes stall for up to 1.5 s now and then, which fails its timing checks. Only with the owner's vrupscale.exe closed: the app runs as one instance, so the test's copy quits at once while that one is open (20 checks, 16 failing, "the app didn't close when asked"), and the script's cleanup, `taskkill //F //IM vrupscale.exe`, then closes every copy, the owner's too (it happened on 2026-11-19). |
 
 **Standard check for a change meant to leave the picture alone** (refactors, speed-ups):
 
@@ -97,7 +97,7 @@ python3 tools/ab/cmp.py /tmp/ab_before /tmp/ab_after     # every variant: IDENTI
 Add variants that cover the code touched (v7/v10–v14 for FSR 1 mode, v9 for no command lists, v5/v6/v12/v14 for FXAA). Then run `selftest.sh` both ways.
 
 **On the owner's PC (real GPU):**
-- **Eye tracker:** Bigscreen's real `VRCFTMemmapData` gaze mapping exists whenever its eye tracking client runs. On the owner's PC that is always, since `BeyondHID.exe` (the Beyond driver) runs in the background. The gaze test then skips its 15 checks (199 and 201 instead of 214 and 216, with a note on the RESULT line), because its stand-in would write fake samples into the real data. Those checks only run with no Bigscreen client running, as under Wine. Before this fix, "no eye tracker" failed there and the test wrote into the real mapping.
+- **Eye tracker:** Bigscreen's real `VRCFTMemmapData` gaze mapping exists whenever its eye tracking client runs. On the owner's PC that is always, since `BeyondHID.exe` (the Beyond driver) runs in the background. Since 2026-11-19 the harness sets `VRUPSCALE_GAZE_MAP` to a name of its own, and the DLL and the stand-in both use it, so the gaze test runs there too and never touches the real data. It still skips (with a note on the RESULT line) if that name is taken, which only happens if you point `VRUPSCALE_GAZE_MAP` at the real data. (Before 2026-11-18 the test wrote into the real mapping; from then until 2026-11-19 it skipped whenever Bigscreen's client ran.)
 - **GPU times:** `run.sh STATS=1` gives no usable times. The same pass varied up to 17× between identical runs, probably because its sparse frames let the GPU clock down. Use the sustained-load performance section instead: `VRUPSCALE_TEST_PERF_ONLY=1 sh tools/ab/selftest.sh build/dxgi.dll <dir>`, adding `VRUPSCALE_TEST_EXTRA=opticalFlow=fsr3` (or any other `[temporal]` lines) to time other settings. Its small passes repeat within about 0.005 ms. Accumulate and output still vary 2–4× between runs at 2756², so its "cheaper than" timing checks can fail from noise (one did, in one of six runs).
 
 The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests.inc`. It acts like the compositor and draws a procedural scene with ground truth (sub-pixel head motion, a moving object, a grating above Nyquist). The `VRUPSCALE_TEST_*` environment variables are listed in the README's "Building from source" section; `VRUPSCALE_TEST_ONLY=abdump` is the `run.sh` mode.
@@ -122,7 +122,7 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
   - `IssueStream`, the pass sequence below.
 - `internal.h`: types shared by the two paths. `common.h`: `Config` and version. `config.cpp`: ini parsing.
 - `control.cpp`, `control_shared.h`: the app channel. Plain C layout; bump `kVuLayout` on any change.
-- `gaze.cpp`: Beyond 2e gaze from Bigscreen's `VRCFTMemmapData` shared memory. `log.cpp`: the log.
+- `gaze.cpp`: Beyond 2e gaze from Bigscreen's `VRCFTMemmapData` shared memory (or the one `VRUPSCALE_GAZE_MAP` names, which the harness sets), placed in each eye's picture through its projection (`Proj`, raw "bottom" at the top edge). `log.cpp`: the log.
 - `capture.cpp`: Translation's pictures. While `[translate] enabled`, `captureHz` times a second, one `CopySubresourceRegion` per eye from the proxy into a shared texture of ours (`captureSize` px around the gaze, or straight ahead), published as `VuCapture` with an event. A capture starts with the eye the compositor draws first, so both eyes are of one frame. Nothing is read back. With no app acknowledging (`captureAck`), one capture every two seconds.
 - `permutations.h`: every compiled shader variant. `shaders.cpp` and `shader_pack.S` embed `gen/shaders.bin`.
 
@@ -227,6 +227,33 @@ What happens next depends on the answer:
 
 Not tried yet: a temporal predictor for the top level, and robustness to extreme motion.
 
+## Open: the gaze read the right way up (`dev`, not released, not tried in a headset)
+
+The owner allowed this on 2026-11-19 (through the Translation session). `gaze.cpp`'s `Proj()` / `ToPicture()` took SteamVR's raw top (the negative tangent) for the picture's top edge. In each eye that put every gaze point, the calibration cross among them, where a gaze lower by `t + b` (in tangents) belongs. On the owner's Beyond 2e that is -0.359 in the left eye and -0.423 in the right: 20° and 23° low, 3.6° apart. A calibration took out most of it; the owner's -0.4755 is about the mean of the two plus the tracker's own error of about -0.08 (5°). Now straight ahead lands at `v = top / (top - bottom)`, with top the larger raw value and bottom the smaller, as in `trcore.cpp` and `capture.cpp`.
+
+Carrying calibrations over:
+- **Where it is stored.** The calibration has a new key, `[eyes] offset = x y`. Without it, the DLL (`LoadConfig`) and the app (`LoadSettings`) read `offsetX` / `offsetY` and pass `offsetY` through `VuOffsetYFromOld` (`control_shared.h`), which takes off the mean over the two eyes of `t + b`. The app then saves `offset` (through `adjusted`). The old keys are never written again and stay in the file.
+- **Why a new key rather than a marker.** After an update, a DLL from before the fix keeps running in SteamVR until SteamVR closes, and it re-reads the ini within a second; with a new key it keeps reading its own `offsetY`. For the same reason `kVuLayout` went from 5 to 6, so an old app and a new DLL (or the reverse) never hand each other offsets over the channel.
+- **The owner's file.** `offsetX=0.0011`, `offsetY=-0.4755`, projection `-1.41254 0.89592 -1.31704 0.95767 -0.92093 1.38990 -1.36232 0.93908`, which gives `offset=0.0011 -0.0842` (exactly -0.084195).
+  - Averaged over the two eyes, the area stays where it was.
+  - In each eye it moves by 0.032 in tangents (1.8°), down in the left eye and up in the right, so both eyes now point the same way. Looking where the old cross was, the area's centre goes from 0.579 to 0.593 of the height in the left eye, and from 0.592 to 0.578 in the right.
+  - The app's calibration line changes from "corrects 25.4° down" to "4.8° down".
+
+Measured on the owner's PC (RTX 3090, 2026-11-19, `BeyondHID.exe` running):
+- **The gaze test runs now.** The harness sets `VRUPSCALE_GAZE_MAP` to a name of its own, which `gaze.cpp` reads instead of `VRCFTMemmapData`, so the test no longer skips when Bigscreen's client runs (see Testing).
+- **New gaze-test checks (step 7, 7 checks), all with the owner's projection.** For straight ahead and for a gaze left and up, the area sits within 1 px of the expected place in each eye; the old reading would have put straight ahead at 0.579 / 0.592 of the height instead of 0.421 / 0.407. The calibration cross is drawn at straight ahead in each eye, and after a calibration, looking at it centres the area on it. An old `offsetY` of -0.4755 is read as -0.0842, and the area then lands as computed. An `offset` key wins over the old keys.
+- **Self-test:** 221 passed drawing directly, 223 with `deferred`, 0 failed, none skipped (the 15 gaze checks that used to skip on this PC, plus the 7 new ones). The app's `--test-update`, `--test-changelog`, `--test-steamvr-link`, `--test-game-resolution` and `--test-translate` all pass.
+- **A/B against `dev` 3b13d88 (eye tracking off):** v1 v3 v7 v8 v9 u1, all IDENTICAL.
+- **Not run:** `translate.sh` with this build. The owner's app was open, so the test's copy quit at once (see Testing); it was not rerun.
+- **App side.** On a test ini with the old keys and the owner's projection, `vrupscale.exe --settings <ini> --channel <unused> --set showGaze=0` wrote `offset=0.0011 -0.0842`. A second load left it as it was, `--set offsetY=-0.05` set it with the new meaning, and with no `projection` the value stayed at -0.4755 (the old default projection was symmetric, so it had no error).
+
+Only the headset can show:
+- **Uncalibrated** (Clear calibration): the cross and the ring should now be where the user looks, off by at most the tracker's own error (about 5°). Before the fix they were about 20° low.
+- **With the carried-over offset:** the ring should sit on what the user looks at, at the same place in both eyes. After that, one new calibration; its offset should be small (about -0.08 if the tracker's error is as estimated).
+- **What the carry-over assumes:** that during the old calibration the owner looked at the mean of the two crosses, which were 3.6° apart vertically. Whether Bigscreen's combined gaze is the mean of the two eyes can't be checked in the harness.
+
+On release: a CHANGELOG line along the lines of "Follow gaze: without a calibration, the area and the calibration cross sat about 20° too low on a Bigscreen Beyond 2e. Existing calibrations are carried over; calibrating once more is worthwhile."
+
 ## Open: Translation (`dev`, not released, not tried in a headset)
 
 The owner asked for it on 2026-11-18 and chose, of the options put to them: frames as a part around the gaze 3 times a second; Windows' own OCR; DeepL with their own key; Japanese to English; the translation over the text in the world. The README's Translation section is the user's view. How it works:
@@ -252,11 +279,10 @@ Not verified, in the order it matters:
 - **Anything in the headset.** Whether the labels sit on the text, hold still, and are readable. Whether SteamVR 2.19.3 treats 24 small overlays fine.
 - **Japanese OCR** (the owner has to install the pack: `Add-WindowsCapability -Online -Name "Language.OCR~~~ja-JP~0.0.1.0"`, as administrator), real DeepL, and how well text in VRChat worlds is read at all.
 - **The head pose's timing.** A captured frame was drawn for a pose somewhat before it is shown; the app asks for the pose half a game frame back (from the status's new-frames rate), which assumes SteamVR extrapolates backwards for a negative time. If labels trail or lead while the head turns, try `[translate] poseMs`. `IVRCompositor::GetFrameTiming`'s `m_HmdPose` would give the exact pose (slot 10 of IVRCompositor_029) but its time base and tracking space would need checking in SteamVR.
-- **SteamVR's projection convention.** `trcore.cpp` takes raw "bottom" (the positive value) as the tangent at the picture's top edge, as SteamVR's own projection matrix does. Evidence on the owner's Beyond 2e: its raw values are -1.317 and 0.958, and its gaze calibration offset is -0.4755, about what the opposite reading in `gaze.cpp` has to be corrected by (predicted -0.36 to -0.42). If labels sit a constant 10°+ too high or low, this is the place.
+- **SteamVR's projection convention.** `trcore.cpp` takes raw "bottom" (the positive value) as the tangent at the picture's top edge, as SteamVR's own projection matrix does, and so do `capture.cpp` and (since the fix below) `gaze.cpp`. Evidence on the owner's Beyond 2e: its raw values are -1.317 and 0.958, and its gaze calibration offset was -0.4755, about what the opposite reading in the old `gaze.cpp` had to be corrected by (predicted -0.36 to -0.42). If labels sit a constant 10°+ too high or low, this is the place, and the gaze ring and cross would then be off the same way.
 - **Wine:** `capture_test.inc` skips its pixel checks if the shared texture can't be opened from a second device (4 fewer checks). Not run under Wine.
 
 Follow-ups noticed, not done:
-- `gaze.cpp`'s `Proj()` reads SteamVR's raw top and bottom the other way round (see above). The calibration hides it; without calibration the area and the calibration cross sit about 20° low on a Beyond 2e, at different heights per eye. Fixing it changes what existing calibrations mean, so it needs the owner's OK.
 - A label is flat and faces the viewer; a text on a wall seen at an angle could get the wall's slant from the distances of its two ends.
 - If Windows' OCR reads too little in real worlds, the next step, which the owner knows about, is a neural scene-text model (PaddleOCR on ONNX Runtime): a much bigger job.
 - Translations are kept in memory only. A file would save DeepL characters across runs, and would be a record of what was read (other people's chat boxes too): ask first.
