@@ -8,6 +8,16 @@
 // "12 18 23 29"): two signs; the second sign reads something else; no signs; the signs of the second
 // phase again; and from t4, with those signs still up, Ctrl+F11 has been "pressed" (through the DLL's
 // test export), which switches the translation off.
+//
+// VRUPSCALE_TEST_TEXT_SCENE=unsteady shows three other signs through the same phases (there, gone
+// from t2, back from t3), each read differently from one capture to the next, as signs are in a
+// headset; the app must ask for each text once all the same:
+//   - one whose writing changes every 0.45 s: by a letter before t1; from t1 between that and a
+//     reading five letters off, and 515 pixels further down in the picture (as when the user walks
+//     with the stick: the world moves, the head's pose doesn't); after t3 it starts five letters off;
+//   - a counter that goes up every 1.3 s;
+//   - one that moves, every 0.7 s, between lying inside the part the app is handed and reaching up
+//     to 200 pixels over its right edge, where its end is cut off.
 
 struct TextSign {
     const wchar_t *text;
@@ -23,6 +33,37 @@ static const float kTextL[2] = { -1.3f, -1.1f }, kTextR[2] = { 1.1f, 1.3f }, kTe
 static const TextSign kSignWelcome = { L"Welcome to the quiet world", 620, 480, 2.0f, 34, RGB(28, 60, 110), RGB(240, 236, 228) };
 static const TextSign kSignFeed = { L"Please do not feed\nthe sleeping avatars", 800, 860, 4.0f, 30, RGB(236, 232, 220), RGB(40, 36, 32) };
 static const TextSign kSignExit = { L"Exit this way", 800, 860, 4.0f, 40, RGB(140, 30, 30), RGB(250, 250, 250) };
+
+// The unsteady scene's signs.
+static const wchar_t *const kShimmerText[4] = { L"Mind the gap between the worlds", L"Mind the gap between the words",
+                                                L"Mind the gaps between the worlds", L"Mind a gap between two worlds" };
+static const wchar_t kSlideText[] = L"Lanterns light the way home";
+static const int kSlideFont = 32;
+static const float kSlideOver[6] = { -70, 60, 130, 200, 130, 60 };   // its writing's right end, from the part's right edge
+
+static int TextWidth(const wchar_t *text, int fontPx)
+{
+    HDC dc = CreateCompatibleDC(nullptr);
+    HFONT font = CreateFontW(-fontPx, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HGDIOBJ old = SelectObject(dc, font);
+    RECT r = { 0, 0, 1200, 0 };
+    DrawTextW(dc, text, -1, &r, DT_CALCRECT | DT_NOPREFIX);
+    SelectObject(dc, old);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return r.right - r.left;
+}
+
+// The right edge, in the left eye's picture, of the part the DLL hands the app: captureSize of the
+// upscaled picture's pixels around straight ahead (the run's settings are in VRUPSCALE_TEST_SERVE_SET).
+static float TextCaptureEdge()
+{
+    const char *set = EnvStr("VRUPSCALE_TEST_SERVE_SET");
+    const char *f = strstr(set, "upscaleFactor="), *s = strstr(set, "captureSize=");
+    const float factor = f ? (float)atof(f + 14) : 1.0f, size = s ? (float)atof(s + 12) : 1536.0f;
+    const float ahead = -kTextL[0] / (kTextR[0] - kTextL[0]) * kTextW;
+    return std::min((float)kTextW, ahead + 0.5f * size / std::max(0.5f, factor));
+}
 
 // Where a point of the left eye's picture at that depth is in the right eye's (the same row).
 static float TextRightX(float leftX, float depth)
@@ -99,19 +140,45 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     }
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, kTextW, kTextH);
-    printf("serving text for %d s (phases from %d, %d, %d and %d s)\n", seconds, at[0], at[1], at[2], at[3]);
+    const bool unsteady = !strcmp(EnvStr("VRUPSCALE_TEST_TEXT_SCENE"), "unsteady");
+    const float slideW = unsteady ? (float)TextWidth(kSlideText, kSlideFont) : 0.0f;
+    const float edge = TextCaptureEdge();
+    printf("serving text for %d s (phases from %d, %d, %d and %d s)%s\n", seconds, at[0], at[1], at[2], at[3], unsteady ? ", the unsteady scene" : "");
     fflush(stdout);
     const DWORD start = GetTickCount();
-    int shown = -1;
+    int shown = -1, drawn = -1;
     uint32_t serial = 0;
     while ((int)(GetTickCount() - start) < seconds * 1000) {
-        const int age = (int)(GetTickCount() - start) / 1000;
+        const int ms = (int)(GetTickCount() - start), age = ms / 1000;
         int phase = 0;
         while (phase < 4 && age >= at[phase]) ++phase;
+        if (unsteady) {
+            // which reading, which number, how far over the edge: each from the time alone
+            const int sinceBack = ms - at[2] * 1000;
+            const int flip = ms / 450 % 2;
+            const int reading = phase == 0 ? flip : (phase == 1 ? (flip ? 3 : 1) : (sinceBack < 1500 || flip ? 3 : 2));
+            const int count = 2040 + 2 * (ms / 1300 % 28);   // (no 1 in it: the recogniser takes one for an l now and then)
+            const int step = ms / 700 % 6;
+            const int state = phase + 8 * (reading + 4 * (step + 6 * (ms / 1300 % 28)));
+            if (state != drawn) {
+                drawn = state;
+                wchar_t number[64];
+                swprintf(number, 64, L"Visitors today %d", count);
+                const TextSign shimmer = { kShimmerText[reading], 760, phase == 0 ? 470 : 985, 2.5f, 32, RGB(32, 84, 60), RGB(236, 240, 228) };
+                const TextSign counter = { number, 760, 640, 3.0f, 34, RGB(230, 226, 214), RGB(36, 36, 40) };
+                const TextSign slide = { kSlideText, (int)lroundf(edge + kSlideOver[step] - 0.5f * slideW), 830, 3.5f, kSlideFont, RGB(96, 40, 110),
+                                         RGB(245, 240, 250) };
+                const TextSign *signs[3] = { &shimmer, &counter, &slide };
+                for (int e = 0; e < 2; ++e) {
+                    const std::vector<uint32_t> px = DrawTextScene(signs, phase == 2 ? 0 : 3, e);
+                    g.ctx->UpdateSubresource(tex[e], 0, nullptr, px.data(), kTextW * 4, 0);
+                }
+            }
+        }
         if (phase != shown) {
             shown = phase;
             const TextSign *first[2] = { &kSignWelcome, &kSignFeed }, *second[2] = { &kSignWelcome, &kSignExit };
-            for (int e = 0; e < 2; ++e) {
+            for (int e = 0; e < 2 && !unsteady; ++e) {
                 const std::vector<uint32_t> px = DrawTextScene(phase == 0 ? first : second, phase == 2 ? 0 : 2, e);
                 g.ctx->UpdateSubresource(tex[e], 0, nullptr, px.data(), kTextW * 4, 0);
             }

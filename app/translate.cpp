@@ -328,7 +328,13 @@ constexpr int kMaxLabels = 24;
 
 struct Label {
     bool used = false;
-    std::wstring src, text;        // as read (what DeepL is asked), and its translation ("" until it is there)
+    std::wstring src, text;        // as read, and the translation shown ("" until there is one)
+    // DeepL is asked about a text once, however often and however differently it is read (Translations):
+    std::wstring key;              // the text `text` is the translation of: this reading, or one much like it ("" before)
+    float least = kSameText;       // how much like `key` a reading has to be for `text` to stand
+    bool want = false;             // `text` is to be looked up (again): the reading is new, or has changed
+    bool confirmed = false;        // read the same way twice running: a reading worth asking about
+    DWORD asked = 0;               // when DeepL was last asked on this label's behalf (0: never)
     std::wstring alt;              // another reading of it seen since ...
     int altSightings = 0;          // ... that many captures in a row
     int sightings = 0, misses = 0;
@@ -397,6 +403,18 @@ struct Worker {
     EyeView view[2];
     bool viewsKnown = false;
     Label labels[kMaxLabels];
+    // Where labels stood, and the text each showed. A text read there later that is much like it is
+    // that text read again: it gets its translation, and counts as read as often as it was. A label
+    // goes whenever its text is not read for a moment or is out of the picture for a while, and the
+    // next reading is rarely the same.
+    struct Place {
+        std::wstring text;   // the text DeepL was asked about, or the reading if it was not
+        bool asked;
+        int sightings;
+        V3 centre;
+        float reach;   // half the label's diagonal, metres
+    };
+    std::deque<Place> places;   // the latest last, at most 64
     unsigned cfgGen = ~0u;
     bool lowPriority = false;
     double ocrMs = 0;
@@ -625,6 +643,14 @@ struct Worker {
     // ---- labels
     void DropLabel(Label &l)
     {
+        if (l.used) {   // what it showed is remembered for its place
+            const std::wstring &text = l.key.empty() ? l.src : l.key;
+            const float reach = 0.5f * hypotf(l.width, l.height);
+            for (size_t i = places.size(); i-- > 0;)
+                if (places[i].text == text && Length(Sub(places[i].centre, l.centre)) < reach) places.erase(places.begin() + (ptrdiff_t)i);
+            places.push_back({ text, !l.key.empty(), l.sightings, l.centre, reach });
+            if (places.size() > 64) places.pop_front();
+        }
         // (its overlay stays, hidden, for the next label in this place of the table)
         const Handle ov = l.overlay;
         ID3D11Texture2D *tex = l.tex;
@@ -760,7 +786,12 @@ struct Worker {
         };
         std::vector<Found> found;
         std::vector<float> depths;
+        std::vector<const TextBlock *> cut;   // blocks that reach the picture's edge
         for (const TextBlock &b : blocks) {
+            if (CutAtEdge(b, L.gray.w, L.gray.h)) {
+                cut.push_back(&b);
+                continue;
+            }
             if (b.text.size() > 500 || !WorthTranslating(b.text, cfg.source)) continue;
             Found fd = { &b, b.text, b.cx + (float)L.gray.x0, b.cy + (float)L.gray.y0, 0, false, -1 };
             if (R) fd.depthKnown = StereoDepth(L.gray, le, R->gray, re, fd.px, fd.py, b.w, b.h, &fd.depth);
@@ -774,9 +805,9 @@ struct Worker {
         const DWORD now = GetTickCount();
         bool seen[kMaxLabels] = {};
         QueryPerformanceCounter(&t0);
-        LogLine(L"capture %u: %d x %d, %s, read in %.0f ms: %d lines, %d blocks, %d worth translating (distances in %.0f ms)", c.round,
-                L.gray.w, L.gray.h, R ? L"both eyes" : L"one eye", ocrMs, (int)page.lines.size(), (int)blocks.size(), (int)found.size(),
-                (double)(t0.QuadPart - t1.QuadPart) * 1000.0 / (double)f.QuadPart);
+        LogLine(L"capture %u: %d x %d, %s, read in %.0f ms: %d lines, %d blocks, %d worth translating, %d at the edge (distances in %.0f ms)",
+                c.round, L.gray.w, L.gray.h, R ? L"both eyes" : L"one eye", ocrMs, (int)page.lines.size(), (int)blocks.size(), (int)found.size(),
+                (int)cut.size(), (double)(t0.QuadPart - t1.QuadPart) * 1000.0 / (double)f.QuadPart);
 
         // Where each label is in this picture (its centre; its size is the box it was made for).
         M34 toHead;   // the standing space -> the head's
@@ -803,6 +834,44 @@ struct Worker {
                 }
             }
             if (fd.label >= 0) seen[fd.label] = true;
+        }
+        // A text that is no label's where it stands, but reads like a label that has nothing of its
+        // text where it stands itself: the same text, elsewhere in the picture. The world has moved
+        // around the user (walking or turning with the stick, which the head's pose doesn't show),
+        // and the label goes with its text.
+        for (Found &fd : found) {
+            if (fd.label >= 0) continue;
+            float most = 0;
+            for (int i = 0; i < kMaxLabels; ++i) {
+                const Label &l = labels[i];
+                if (!l.used || seen[i] || !spot[i].ahead) continue;
+                if (spot[i].px < L.gray.x0 || spot[i].px >= L.gray.x0 + L.gray.w || spot[i].py < L.gray.y0 || spot[i].py >= L.gray.y0 + L.gray.h) continue;
+                const float sim = std::max(TextSimilarity(fd.text, l.src), l.alt.empty() ? 0.0f : TextSimilarity(fd.text, l.alt));
+                if (sim >= 0.7f && sim > most) {
+                    most = sim;
+                    fd.label = i;
+                }
+            }
+            if (fd.label >= 0) {
+                seen[fd.label] = true;
+                LogLine(L"  label %d \"%ls\" has moved in the picture", fd.label, OneLine(labels[fd.label].src).c_str());
+            }
+        }
+        // A text that runs over the picture's edge was read in part. The part is no text of its own:
+        // the edge moves with the eyes from one capture to the next, and every part would be another
+        // text to ask about. It only tells that the label standing there still has its text under it.
+        for (const TextBlock *b : cut) {
+            const float px = b->cx + (float)L.gray.x0, py = b->cy + (float)L.gray.y0;
+            for (int i = 0; i < kMaxLabels; ++i) {
+                Label &l = labels[i];
+                if (!l.used || seen[i] || !spot[i].ahead) continue;
+                if (fabsf(px - spot[i].px) < 0.5f * (b->w + l.boxW) && fabsf(py - spot[i].py) < 0.5f * (b->h + l.boxH)) {
+                    seen[i] = true;
+                    l.misses = 0;
+                    l.lastSeen = now;
+                    l.seenFrom = headPos;
+                }
+            }
         }
 
         for (Found &fd : found) {
@@ -845,6 +914,17 @@ struct Worker {
                 l.boxW = boxW; l.boxH = boxH; l.lineH = b.lineH;
                 TextColours(L.bgra.data(), L.gray.w, L.gray.h, L.gray.w, b.cx, b.cy, b.w, b.h, &l.bg, &l.ink);
                 l.drawn = l.placed = false;
+                l.want = true;
+                // where a label stood before, this is its text read again if it reads much like it
+                for (size_t k = places.size(); k-- > 0;)
+                    if (Length(Sub(centre, places[k].centre)) < places[k].reach + 0.07f * fd.depth && ReadingSimilarity(places[k].text, fd.text) >= 0.7f) {
+                        if (places[k].asked) {
+                            l.key = places[k].text;
+                            l.least = 0.7f;
+                        }
+                        l.sightings += places[k].sightings;
+                        break;
+                    }
                 seen[slot] = true;
                 LogLine(L"  new %d \"%ls\" at %.2f m%s, %.0f x %.0f px, lines of %.0f px, turned %.1f", slot, OneLine(l.src).c_str(), l.depth,
                         l.depthKnown ? L"" : L" (guessed)", b.w, b.h, b.lineH, b.angle);
@@ -855,18 +935,28 @@ struct Worker {
             l.misses = 0;
             l.lastSeen = now;
             l.seenFrom = headPos;
-            // another reading of the same text is taken once it has been read that way three times running
             if (fd.text == l.src) {
+                l.confirmed = true;
+                l.alt.clear();
+                l.altSightings = 0;
+            } else if (l.key.empty() || WithoutNumbers(fd.text) == WithoutNumbers(l.src)) {
+                // Not asked about yet: the latest reading is the one to ask about. Or only its numbers
+                // have changed (a counter, a clock): the translation's change with them, if they can.
+                l.src = fd.text;
+                l.confirmed = false;
+                l.want = true;
                 l.alt.clear();
                 l.altSightings = 0;
             } else if (fd.text == l.alt) {
+                // another reading of the same text is taken once it has been read that way three times running
                 if (++l.altSightings >= 3) {
                     LogLine(L"  label %d \"%ls\" is read \"%ls\" now", best, OneLine(l.src).c_str(), OneLine(l.alt).c_str());
                     l.src = l.alt;
-                    l.text.clear();
+                    l.confirmed = true;
+                    l.least = kSameText;
+                    l.want = true;
                     l.alt.clear();
                     l.altSightings = 0;
-                    l.drawn = false;
                 }
             } else {
                 l.alt = fd.text;
@@ -907,21 +997,78 @@ struct Worker {
         }
     }
 
-    // Translations that have arrived go onto their labels; texts not asked for yet are queued.
+    // What a label shows for its reading, from a text translated before (key -> translation). False
+    // if the numbers in the reading can't be put into that translation.
+    static bool TextFrom(const std::wstring &key, const std::wstring &translation, const std::wstring &src, std::wstring *text)
+    {
+        if (translation.empty() || translation == key) {   // DeepL left it as it is: nothing to show
+            *text = src;
+            return true;
+        }
+        return CarryNumbers(key, translation, src, text);
+    }
+
+    // Each label that wants its text looked up gets it from what is translated already, if it can:
+    // the reading itself, the text the label (or the one that stood there) showed, or any text that
+    // reads much the same. Only a reading none of that covers goes to DeepL, and only once it is
+    // worth asking about. The same sign is read a little differently every few captures, and its
+    // numbers may run: asking about every reading sends one text over and over.
     void Translations(const Config &cfg)
     {
         bool wake = false;
+        const DWORD now = GetTickCount();
         Lock lock;
-        for (Label &l : labels) {
-            if (!l.used || !l.text.empty()) continue;
+        for (int i = 0; i < kMaxLabels; ++i) {
+            Label &l = labels[i];
+            if (!l.used || !l.want) continue;
+            std::wstring text, key;
+            float least = kSameText;
             auto it = g_cache.find(l.src);
             if (it != g_cache.end()) {
-                l.text = it->second.empty() ? l.src : it->second;
-                l.drawn = false;
-                LogLine(L"  translated \"%ls\" -> \"%ls\"", OneLine(l.src).c_str(), OneLine(l.text).c_str());
+                key = l.src;
+                text = it->second.empty() ? l.src : it->second;
+            } else if (!l.key.empty() && (it = g_cache.find(l.key)) != g_cache.end() && ReadingSimilarity(l.key, l.src) >= l.least &&
+                       TextFrom(l.key, it->second, l.src, &text)) {
+                key = l.key;
+                least = l.least;
+            } else {
+                float best = 0;
+                for (const auto &known : g_cache) {
+                    const size_t a = known.first.size(), b = l.src.size();
+                    if ((a > b ? a - b : b - a) > std::max(a, b) / 4 + 4) continue;   // (too different in length to be it)
+                    const float s = ReadingSimilarity(known.first, l.src);
+                    std::wstring t;
+                    if (s < kSameText || s <= best || !TextFrom(known.first, known.second, l.src, &t)) continue;
+                    best = s;
+                    key = known.first;
+                    text = t;
+                }
+            }
+            if (!key.empty()) {
+                if (key != l.src) LogLine(L"  label %d \"%ls\" is \"%ls\" read again", i, OneLine(l.src).c_str(), OneLine(key).c_str());
+                if (text != l.text) {
+                    l.text = text;
+                    l.drawn = false;
+                    LogLine(L"  translated \"%ls\" -> \"%ls\"", OneLine(l.src).c_str(), OneLine(l.text).c_str());
+                }
+                l.key = key;
+                l.least = least;
+                l.want = false;
                 continue;
             }
-            if (!(l.sightings >= 2 || l.src.size() >= 6) || g_asked.count(l.src) || g_queue.size() >= 64) continue;
+            // being asked about already, as this reading or one much like it: its answer will do
+            bool asked = false;
+            for (const std::wstring &a : g_asked)
+                asked = asked || a == l.src || a == l.key || ReadingSimilarity(a, l.src) >= kSameText;
+            if (asked) continue;
+            // Worth asking about: read the same way twice running, or four times in all (a text that
+            // is never read the same way twice). A label asks again ten seconds after it last did
+            // at the earliest: a sign whose text keeps changing a little stays cheap.
+            if (!(l.confirmed || l.sightings >= 4) || (l.asked && now - l.asked < 10000) || g_queue.size() >= 64) continue;
+            LogLine(L"  ask \"%ls\"", OneLine(l.src).c_str());
+            l.key = l.src;
+            l.least = kSameText;
+            l.asked = now | 1;
             g_asked.insert(l.src);
             g_queue.push_back(l.src);
             wake = true;
@@ -978,6 +1125,7 @@ struct Worker {
         if (cfg.gen != cfgGen) {   // another language or key: what is shown was made with the old ones
             cfgGen = cfg.gen;
             DropAllLabels();
+            places.clear();
         }
         const std::wstring pair = LanguageName(cfg.source) + L" to " + LanguageName(cfg.target);
         if (ocrLang != cfg.source || (!ocr.IsOpen() && GetTickCount() - ocrTry > 5000)) {

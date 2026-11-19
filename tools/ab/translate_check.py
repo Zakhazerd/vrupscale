@@ -35,6 +35,12 @@ L0, R0, TOP, BOTTOM, EYE_X = -1.3, 1.1, 1.2, -1.25, -0.032   # the left eye; raw
 COS, SIN = math.cos(math.radians(HEAD[3])), math.sin(math.radians(HEAD[3]))   # the head turned to the left by that
 WELCOME, FEED, EXIT = 'Welcome to the quiet world', 'Please do not feed the sleeping avatars', 'Exit this way'
 SIGNS = {WELCOME: (620, 480, 2.0, (28, 60, 110)), FEED: (800, 860, 4.0, (236, 232, 220)), EXIT: (800, 860, 4.0, (140, 30, 30))}
+# the unsteady scene (VRUPSCALE_TEST_TEXT_SCENE=unsteady): a sign read four ways, a counter, a sign that reaches over the edge
+SHIMMER = ['Mind the gap between the worlds', 'Mind the gap between the words', 'Mind the gaps between the worlds', 'Mind a gap between two worlds']
+SLIDE = 'Lanterns light the way home'
+PLACES = dict(SIGNS, shimmer=(760, 470, 2.5, (32, 84, 60)), moved=(760, 985, 2.5, (32, 84, 60)), counter=(760, 640, 3.0, (230, 226, 214)))
+out = read('out.txt')
+UNSTEADY = any('the unsteady scene' in l for l in out)
 
 
 def pixel(pos):   # a point of the standing space in the left eye's picture, and its depth
@@ -49,7 +55,13 @@ def pixel(pos):   # a point of the standing space in the left eye's picture, and
 reqs = [json.loads(l) for l in read('deepl.log') if l.strip()]
 posts = [r for r in reqs if r['method'] == 'POST']
 texts = [t for r in posts for t in (r['body'] or {}).get('text', [])]
-check(sorted(texts) == sorted(SIGNS), 'each sign\'s text went to DeepL once (also when a sign came back), and nothing else: %s' % texts)
+if UNSTEADY:
+    numbers = [t for t in texts if re.fullmatch(r'Visitors today \d+', t)]
+    check(len(texts) == 3 and len(numbers) == 1 and SLIDE in texts and len([t for t in texts if t in SHIMMER[:2]]) == 1,
+          'each sign\'s text went to DeepL once, however it was read: one reading of the first, one number of the counter, '
+          'the third whole and none of its parts: %s' % texts)
+else:
+    check(sorted(texts) == sorted(SIGNS), 'each sign\'s text went to DeepL once (also when a sign came back), and nothing else: %s' % texts)
 check(bool(reqs) and all(r['auth'] == 'DeepL-Auth-Key ' + KEY for r in reqs), 'every request carries the key in its header (%d requests)' % len(reqs))
 check(bool(posts) and all(r['path'] == '/v2/translate' and r['body'].get('source_lang') == 'EN' and r['body'].get('target_lang') == 'JA' and
                           set(r['body']) == {'text', 'source_lang', 'target_lang'} for r in posts),
@@ -58,7 +70,6 @@ check(all(r['path'] in ('/v2/translate', '/v2/usage') for r in reqs) and any(r['
       'the month\'s usage is asked for; no other address is called')
 
 # ---- what the app told "SteamVR"
-out = read('out.txt')
 phase = {int(m.group(1)): int(m.group(2)) for m in (re.match(r'phase (\d) at (\d+)', l) for l in out) if m}
 stub = read('stub.log')
 events = []   # (tick, call, label, rest)
@@ -97,16 +108,16 @@ def during(call, label, a, b):
     return [e for e in events if e[1] == call and e[2] == label and a <= e[0] < b]
 
 
-def placed(text, label, a, b):
-    """The label's last place in [a, b), checked against the sign."""
-    cx, cy, depth, bg = SIGNS[text]
+def placed(text, label, a, b, within=6, off=0.03):
+    """The label's last place in [a, b), checked against the sign (to that many pixels, and that part of its distance)."""
+    cx, cy, depth, bg = PLACES[text]
     tr = during('SetOverlayTransformAbsolute', label, 0, b)
     if not tr or not during('ShowOverlay', label, a, b):
         return False, 'not shown'
     v = [float(x) for x in re.findall(r'-?\d+\.\d+', tr[-1][3])]
     pos, right, up, back = v[0:3], v[3:6], v[6:9], v[9:12]
     px, py, d = pixel(pos)
-    ok = abs(px - cx) < 6 and abs(py - cy) < 6 and abs(d - depth) / depth < 0.03
+    ok = abs(px - cx) < within and abs(py - cy) < within and abs(d - depth) / depth < off
     want = ((COS, 0, -SIN), (0, 1, 0), (SIN, 0, COS))   # the head's right, up and back
     ok = ok and all(abs(got[i] - axis[i]) < 0.01 for got, axis in zip((right, up, back), want) for i in range(3)) and 'origin 1' in tr[-1][3]
     return ok, 'at pixel %.1f, %.1f and %.2f m; the sign at %d, %d and %.1f m' % (px, py, d, cx, cy, depth)
@@ -114,7 +125,7 @@ def placed(text, label, a, b):
 
 def picture(text, label, a, b):
     """The label's picture sent in [a, b): the sign's own background, with writing on it, under 1000 pixels a side."""
-    bg = SIGNS[text][3]
+    bg = PLACES[text][3]
     n = len(during('SetOverlayTexture', label, 0, a))
     pics = sorted(p for p in os.listdir(os.path.join(D, 'pics')) if p.startswith('label_%d_' % label))[n:n + len(during('SetOverlayTexture', label, a, b))]
     for p in pics:
@@ -134,40 +145,86 @@ def first_label(text, index=0):
     return found[index] if len(found) > index else (text, None, 0, False)
 
 
-# phase 0 and 1: the signs are read, their distance told, their labels placed and drawn
-for text, a, b in ((WELCOME, phase[0], phase[2]), (FEED, phase[0], phase[1]), (EXIT, phase[1], phase[2])):
-    _, label, got, known = first_label(text)
-    depth = SIGNS[text][2]
-    check(label is not None and known and abs(got - depth) / depth < 0.03, '"%s": its distance is told from the two eyes (%.2f m, really %.1f m)' % (text, got, depth))
-    if label is None:
-        continue
-    ok, info = placed(text, label, a, b)
-    check(ok, '"%s": its label is over the sign, facing the viewer (%s)' % (text, info))
-    ok, info = picture(text, label, a, b)
-    check(ok, '"%s": its label is drawn in the sign\'s colours (%s)' % (text, info))
+def steady():
+    # phase 0 and 1: the signs are read, their distance told, their labels placed and drawn
+    for text, a, b in ((WELCOME, phase[0], phase[2]), (FEED, phase[0], phase[1]), (EXIT, phase[1], phase[2])):
+        _, label, got, known = first_label(text)
+        depth = SIGNS[text][2]
+        check(label is not None and known and abs(got - depth) / depth < 0.03, '"%s": its distance is told from the two eyes (%.2f m, really %.1f m)' % (text, got, depth))
+        if label is None:
+            continue
+        ok, info = placed(text, label, a, b)
+        check(ok, '"%s": its label is over the sign, facing the viewer (%s)' % (text, info))
+        ok, info = picture(text, label, a, b)
+        check(ok, '"%s": its label is drawn in the sign\'s colours (%s)' % (text, info))
 
-# over time
-shows = [e for e in events if e[1] == 'ShowOverlay']
-t_first = min([e[0] for e in shows] or [0])
-_, exit_label, _, _ = first_label(EXIT)
-_, welcome_label, _, _ = first_label(WELCOME)
-t_exit = min([e[0] for e in shows if e[2] == exit_label and e[0] >= phase[1]] or [0])
-check(t_exit > 0 and t_exit - phase[1] < 1500, 'the changed sign has its new label %.2f s after it changed' % ((t_exit - phase[1]) / 1000.0))
-hides = [e for e in events if e[1] == 'HideOverlay' and phase[2] <= e[0] < phase[3]]
-t_gone = max([e[0] for e in hides] or [0])
-check({welcome_label, exit_label} <= set(e[2] for e in hides) and t_gone - phase[2] < 1500, 'with the signs gone their labels go, %.2f s after' % ((t_gone - phase[2]) / 1000.0))
-check(not [e for e in shows if t_gone < e[0] < phase[3]], 'nothing is shown while there is nothing to read')
-# phase 3: the signs again: read again, their translations still known
-back = [e for e in shows if phase[3] <= e[0] < phase[4]]
-t_back = max([e[0] for e in back] or [0])
-check(len(set(e[2] for e in back)) == 2 and t_back - phase[3] < 1200, 'the signs come back: both have their labels again %.2f s later, without asking DeepL' % ((t_back - phase[3]) / 1000.0))
-for text in (WELCOME, EXIT):
-    again = [n for n in news if n[0] == text]
-    if len(again) >= 2:
-        ok, info = placed(text, again[-1][1], phase[3], phase[4])
-        check(ok, '"%s": its label is over the sign again (%s)' % (text, info))
-    else:
-        check(False, '"%s": read again when it came back' % text)
+    # over time
+    shows = [e for e in events if e[1] == 'ShowOverlay']
+    t_first = min([e[0] for e in shows] or [0])
+    _, exit_label, _, _ = first_label(EXIT)
+    _, welcome_label, _, _ = first_label(WELCOME)
+    t_exit = min([e[0] for e in shows if e[2] == exit_label and e[0] >= phase[1]] or [0])
+    check(t_exit > 0 and t_exit - phase[1] < 1500, 'the changed sign has its new label %.2f s after it changed' % ((t_exit - phase[1]) / 1000.0))
+    hides = [e for e in events if e[1] == 'HideOverlay' and phase[2] <= e[0] < phase[3]]
+    t_gone = max([e[0] for e in hides] or [0])
+    check({welcome_label, exit_label} <= set(e[2] for e in hides) and t_gone - phase[2] < 1500, 'with the signs gone their labels go, %.2f s after' % ((t_gone - phase[2]) / 1000.0))
+    check(not [e for e in shows if t_gone < e[0] < phase[3]], 'nothing is shown while there is nothing to read')
+    # phase 3: the signs again: read again, their translations still known
+    back = [e for e in shows if phase[3] <= e[0] < phase[4]]
+    t_back = max([e[0] for e in back] or [0])
+    check(len(set(e[2] for e in back)) == 2 and t_back - phase[3] < 1200, 'the signs come back: both have their labels again %.2f s later, without asking DeepL' % ((t_back - phase[3]) / 1000.0))
+    for text in (WELCOME, EXIT):
+        again = [n for n in news if n[0] == text]
+        if len(again) >= 2:
+            ok, info = placed(text, again[-1][1], phase[3], phase[4])
+            check(ok, '"%s": its label is over the sign again (%s)' % (text, info))
+        else:
+            check(False, '"%s": read again when it came back' % text)
+
+
+def unsteady():
+    """The unsteady scene: three signs read differently from one capture to the next."""
+    shimmer = [n for n in news if n[0] in SHIMMER]
+    counter = [n for n in news if re.fullmatch(r'Visitors today \d+', n[0])]
+    slide = [n for n in news if n[0] == SLIDE]
+    parts = [n[0] for n in news if n[0].startswith('Lanterns') and n[0] != SLIDE]
+    if not (shimmer and counter and slide):
+        check(False, 'the three signs are read (%d, %d and %d times)' % (len(shimmer), len(counter), len(slide)))
+        return
+    a, b = phase[0], phase[2]
+    # the sign read several ways: one label, drawn once, which goes with the sign when the world moves
+    # (looser than the steady scene's: letters that reach below the line put the middle lower, and the distance is not this scene's subject)
+    ok, info = placed('shimmer', shimmer[0][1], a, phase[1], 10, 0.05)
+    check(ok and shimmer[0][3], 'the sign read two ways: its label is over it (%s)' % info)
+    ok, info = placed('moved', shimmer[0][1], a, b, 10, 0.05)
+    check(ok and len(shimmer) == 2, 'the world moves and the sign reads five letters off: the same label goes with it (%s; %d labels in all)' % (info, len(shimmer)))
+    drawn = len(during('SetOverlayTexture', shimmer[0][1], a, b))
+    check(drawn == 1 and not during('HideOverlay', shimmer[0][1], a, b), 'it is drawn once and stays, whichever way the sign reads (drawn %d times)' % drawn)
+    # the counter: one label, its number the sign's
+    ok, info = placed('counter', counter[0][1], a, b, 10, 0.05)
+    check(ok, 'the counter: its label is over it (%s)' % info)
+    pairs = [m.groups() for m in (re.search(r'translated "Visitors today (\d+)" -> "<<VISITORS TODAY (\d+)>>"', l) for l in tlog) if m]
+    drawn = len(during('SetOverlayTexture', counter[0][1], a, b))
+    check(len(set(pairs)) >= 5 and all(x == y for x, y in pairs) and drawn >= 5,
+          'its label shows the counter\'s number as it goes up (%d numbers, drawn %d times)' % (len(set(pairs)), drawn))
+    # the sign that reaches over the edge: a label for the whole text, none for its parts, kept while its end is cut off
+    shown = during('ShowOverlay', slide[0][1], a, b)
+    check(bool(shown) and not parts and not during('HideOverlay', slide[0][1], a, b),
+          'the sign reaching over the edge: a label once it is read whole, which stays while its end is cut off; none for a part (%s)' % parts)
+    # gone, and back read differently
+    labels = {shimmer[0][1], counter[0][1], slide[0][1]}
+    hides = [e for e in events if e[1] == 'HideOverlay' and phase[2] <= e[0] < phase[3]]
+    t_gone = max([e[0] for e in hides] or [0])
+    check(labels <= set(e[2] for e in hides) and t_gone - phase[2] < 1500, 'with the signs gone their labels go, %.2f s after' % ((t_gone - phase[2]) / 1000.0))
+    back = [e for e in events if e[1] == 'ShowOverlay' and phase[3] <= e[0] < phase[4]]
+    again = {shimmer[-1][1], counter[-1][1]} if len(shimmer) >= 2 and len(counter) >= 2 else set()
+    t_back = max([e[0] for e in back if e[2] in again] or [0])
+    check(len(again) == 2 and len(slide) >= 2 and len(set(e[2] for e in back)) == 3 and 0 < t_back - phase[3] < 1200,
+          'the signs come back, the first five letters off and the counter further on: the two have their labels again %.2f s later, '
+          'the third once it is read whole, without asking DeepL' % ((t_back - phase[3]) / 1000.0))
+
+
+(unsteady if UNSTEADY else steady)()
 # phase 4: Ctrl+F11
 destroyed = [e for e in events if e[1] == 'DestroyOverlay' and e[0] >= phase[4]]
 t_off = max([e[0] for e in destroyed] or [0])

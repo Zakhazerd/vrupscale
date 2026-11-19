@@ -32,6 +32,25 @@ bool WorthTranslating(const std::wstring &text, const std::wstring &lang);
 // How alike two readings of a text are: 1 the same, 0 nothing in common (the recogniser's reading of
 // the same sign changes by a character now and then).
 float TextSimilarity(const std::wstring &a, const std::wstring &b);
+// A text with each number in it replaced by one 0: texts that differ in their numbers alone (a
+// counter, a clock) have the same.
+std::wstring WithoutNumbers(const std::wstring &text);
+// How alike two readings are, with their numbers left out and the characters the recogniser takes
+// for one another counted as the same (voiced and plain kana, the long-vowel mark and a hyphen,
+// ni and two; spaces and commas come and go): what tells a text read again from another text.
+float ReadingSimilarity(const std::wstring &a, const std::wstring &b);
+// Two readings this alike are taken for one text, and the translator is asked about it once: they
+// differ by a character in eight at most.
+constexpr float kSameText = 0.875f;
+// The translation of `known` made to fit `now`, a reading of the same text with other numbers in
+// it: the numbers of `now` in place of the translation's. False if that can't be done: the two
+// readings hold different counts of numbers, or the translation doesn't show those of `known`, in
+// their order ("5 people" as "five people", a date turned round).
+bool CarryNumbers(const std::wstring &known, const std::wstring &translation, const std::wstring &now, std::wstring *out);
+// Does the block reach the edge of the picture it was read in (to within about a line's height,
+// and no more than a 25th of the picture)? Then its text probably goes on beyond the edge, and
+// what was read is a part of it.
+bool CutAtEdge(const TextBlock &b, int picW, int picH);
 std::wstring LanguageName(const std::wstring &tag);   // "ja" -> "Japanese" (the tag itself if not known)
 
 // ---- geometry -----------------------------------------------------------------------------------

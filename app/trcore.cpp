@@ -167,6 +167,105 @@ float TextSimilarity(const std::wstring &a0, const std::wstring &b0)
     return 1.0f - (float)prev[m] / (float)std::max(n, m);
 }
 
+namespace {
+bool IsDigit(wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= 0xFF10 && c <= 0xFF19); }
+// The text with each number replaced by one 0, and the numbers themselves (in plain digits) if asked for.
+std::wstring SplitNumbers(const std::wstring &s, std::vector<std::wstring> *numbers)
+{
+    std::wstring out;
+    for (size_t i = 0; i < s.size();) {
+        if (!IsDigit(s[i])) {
+            out += s[i++];
+            continue;
+        }
+        std::wstring n;
+        for (; i < s.size() && IsDigit(s[i]); ++i) n += (wchar_t)(s[i] >= 0xFF10 ? s[i] - 0xFF10 + L'0' : s[i]);
+        out += L'0';
+        if (numbers) numbers->push_back(n);
+    }
+    return out;
+}
+
+// One character for each set the recogniser takes for one another from one reading of a sign to
+// the next; 0 for what comes and goes between readings (spaces, light punctuation). Measured with
+// Windows' Japanese recognition on signs shifted by parts of a pixel: the long-vowel mark and the
+// hyphen, voiced and plain kana (da / ta, zu / su), kana and the kanji of the same strokes (ni /
+// two, ro / mouth) and the colon made up most of what differed.
+wchar_t FoldForComparison(wchar_t c)
+{
+    if (c == L' ' || c == 0x3000 || c == 0x3001 || c == 0x3002 || c == 0x30FB || c == L',' || c == L'.' || c == L':' || c == 0xFF1A || c == L'\'' ||
+        c == 0x2032 || c == L'^')
+        return 0;
+    if (c == 0x30FC || c == L'-' || c == L'_' || c == 0x4E00 || (c >= 0x2010 && c <= 0x2015) || c == 0x2212 || c == 0xFF0D || c == 0xFF70 || c == 0x2500)
+        return L'-';   // the long-vowel mark, dashes, the kanji "one"
+    // kanji with the strokes of a kana: two, mouth, power, evening, eight, work, divination, talent, thousand, three
+    static const wchar_t kLike[][2] = { { 0x4E8C, 0x306B }, { 0x53E3, 0x308D }, { 0x529B, 0x304B }, { 0x5915, 0x305F }, { 0x516B, 0x306F },
+                                        { 0x5DE5, 0x3048 }, { 0x535C, 0x3068 }, { 0x624D, 0x304A }, { 0x5343, 0x3061 }, { 0x4E09, 0x307F } };
+    for (const auto &k : kLike)
+        if (c == k[0]) return k[1];
+    if (c >= 0x30A1 && c <= 0x30F6) c = (wchar_t)(c - 0x60);   // katakana as hiragana (he and ri are the same shapes)
+    if (c >= 0x304C && c <= 0x3062 && !(c & 1)) return (wchar_t)(c - 1);                   // ga .. di as ka .. chi
+    if (c == 0x3065 || c == 0x3067 || c == 0x3069) return (wchar_t)(c - 1);                // du, de, do
+    if (c >= 0x306F && c <= 0x307D) return (wchar_t)(c - (c - 0x306F) % 3);                // ba, pa .. bo, po as ha .. ho
+    if (c == 0x3094) return 0x3046;                                                        // vu
+    if (c == 0x3095) return 0x304B;                                                        // small ka, ke
+    if (c == 0x3096) return 0x3051;
+    for (const wchar_t s : { 0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E })   // small kana as full size
+        if (c == (wchar_t)s) return (wchar_t)(c + 1);
+    return c;
+}
+
+std::wstring Folded(const std::wstring &s)
+{
+    std::wstring out;
+    for (const wchar_t c : s)
+        if (const wchar_t f = FoldForComparison(c)) out += f;
+    return out;
+}
+} // namespace
+
+std::wstring WithoutNumbers(const std::wstring &text) { return SplitNumbers(text, nullptr); }
+
+float ReadingSimilarity(const std::wstring &a, const std::wstring &b)
+{
+    return TextSimilarity(Folded(WithoutNumbers(a)), Folded(WithoutNumbers(b)));
+}
+
+bool CarryNumbers(const std::wstring &known, const std::wstring &translation, const std::wstring &now, std::wstring *out)
+{
+    std::vector<std::wstring> was, is, shown;
+    SplitNumbers(known, &was);
+    SplitNumbers(now, &is);
+    if (was == is) {
+        *out = translation;
+        return true;
+    }
+    SplitNumbers(translation, &shown);
+    if (was.size() != is.size() || shown != was) return false;
+    std::wstring t;
+    size_t k = 0;
+    for (size_t i = 0; i < translation.size();) {
+        if (!IsDigit(translation[i])) {
+            t += translation[i++];
+            continue;
+        }
+        while (i < translation.size() && IsDigit(translation[i])) ++i;
+        t += is[k++];
+    }
+    *out = t;
+    return true;
+}
+
+bool CutAtEdge(const TextBlock &b, int picW, int picH)
+{
+    const float a = b.angle * 0.01745329252f, ca = fabsf(cosf(a)), sa = fabsf(sinf(a));
+    const float hx = 0.5f * (b.w * ca + b.h * sa), hy = 0.5f * (b.w * sa + b.h * ca);
+    // (a character cut by the edge is read wrong or not at all, which leaves up to a character's width;
+    // large writing gets no more than small: a title that fills the picture is not cut off)
+    const float margin = std::min(1.2f * b.lineH, 0.04f * (float)std::min(picW, picH));
+    return b.cx - hx < margin || b.cx + hx > (float)picW - margin || b.cy - hy < margin || b.cy + hy > (float)picH - margin;
+}
+
 std::wstring LanguageName(const std::wstring &tag)
 {
     static const wchar_t *const names[][2] = {
@@ -561,6 +660,41 @@ int TranslateCoreSelfTest(std::wstring &report)
     check(TextSimilarity(L"abcdef", L"abcdef") == 1.0f && fabsf(TextSimilarity(L"abcdef", L"abcxef") - 5.0f / 6.0f) < 1e-4f &&
               TextSimilarity(L"abc", L"xyz") == 0.0f && TextSimilarity(L"", L"abc") == 0.0f,
           L"text: readings are compared by the characters that differ");
+    check(ReadingSimilarity(L"Visitors today 2040", L"Visitors today 2042") == 1.0f && WithoutNumbers(L"12:34 \xFF11\xFF12 a7") == L"0:0 0 a0" &&
+              ReadingSimilarity(L"Mind the gap between the worlds", L"Mind the gap between the words") >= kSameText &&
+              ReadingSimilarity(L"Mind the gap between the worlds", L"Mind a gap between two worlds") < kSameText &&
+              ReadingSimilarity(L"Mind the gap between the worlds", L"Mind a gap between two worlds") >= 0.7f &&
+              ReadingSimilarity(L"Exit this way", L"Exit that way") < kSameText && ReadingSimilarity(L"\x5165\x53E3", L"\x51FA\x53E3") < kSameText,
+          L"text: a reading a character in eight off, or with other numbers, is the same text read again; a short one has to match");
+    check(ReadingSimilarity(L"\x51FA\x53E3\x306F\x3053\x3061\x3089", L"\x51FA\x30ED\x306F\x3053\x3061\x3089") == 1.0f &&     // "exit this way": mouth read as ro
+              ReadingSimilarity(L"\x30EB\x30FC\x30EB\x3092\x5FC5\x305A", L"\x30EB-\x30EB\x3092\x5FC5\x3059") == 1.0f &&      // the long-vowel mark as a hyphen, zu as su
+              ReadingSimilarity(L"\x7B2C\x4E8C \x4F1A\x8B70", L"\x7B2C\x30CB\x4F1A\x8B70") == 1.0f &&                        // two as ni, a space more
+              ReadingSimilarity(L"\x5165\x53E3\x306F\x3053\x3061\x3089", L"\x51FA\x53E3\x306F\x3053\x3061\x3089") < 1.0f,     // entrance and exit
+          L"text: characters the recogniser takes for one another count as the same in that; other characters don't");
+    {
+        std::wstring a, b, c, d, e;
+        const bool counter = CarryNumbers(L"Visitors today 2040", L"<<VISITORS TODAY 2040>>", L"Visitors today 2042", &a) && a == L"<<VISITORS TODAY 2042>>";
+        const bool clock = CarryNumbers(L"\x6B8B\x308A\x6642\x9593 12:34", L"Time left 12:34", L"\x6B8B\x308A\x6642\x9593 12:05", &b) && b == L"Time left 12:05";
+        const bool wide = CarryNumbers(L"\x7B2C\xFF13\x7AE0", L"Chapter 3", L"\x7B2C\xFF14\x7AE0", &c) && c == L"Chapter 4";
+        const bool same = CarryNumbers(L"5\x4EBA", L"five people", L"5\x4EBA", &d) && d == L"five people";
+        const bool words = CarryNumbers(L"5\x4EBA", L"five people", L"6\x4EBA", &e);
+        const bool turned = CarryNumbers(L"2026\x5E74" L"11\x6708" L"19\x65E5", L"November 19, 2026", L"2026\x5E74" L"11\x6708" L"20\x65E5", &e);
+        const bool count = CarryNumbers(L"Room 12", L"Raum 12", L"Room 1 2", &e);
+        check(counter && clock && wide && same && !words && !turned && !count,
+              L"text: a translation takes a new reading's numbers where it shows the old ones in their order, and only there");
+    }
+    {
+        TextBlock in, right, top, turned, clear, title;
+        in.cx = 500; in.cy = 500; in.w = 400; in.h = 30; in.lineH = 30;
+        right = in; right.cx = 1024 - 200 - 30;   // its end 30 pixels from the right edge
+        clear = in; clear.cx = 1024 - 200 - 60;
+        top = in; top.cy = 40;
+        turned = in; turned.angle = 90; turned.cy = 1024 - 230;   // upright: it runs down to near the bottom edge
+        title = in; title.w = 800; title.h = 200; title.lineH = 200; title.cx = 1024 - 400 - 100;   // large writing, 100 pixels from the edge
+        check(!CutAtEdge(in, 1024, 1024) && CutAtEdge(right, 1024, 1024) && !CutAtEdge(clear, 1024, 1024) && CutAtEdge(top, 1024, 1024) &&
+                  CutAtEdge(turned, 1024, 1024) && !CutAtEdge(title, 1024, 1024),
+              L"text: a block that reaches the picture's edge is taken for cut off there; one near it, however large, is not");
+    }
 
     // ---- geometry: a headset like the Bigscreen Beyond 2e (its eyes see further down than up, and outwards than inwards)
     EyeView le, re;
