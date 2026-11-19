@@ -244,7 +244,7 @@ Measured on the owner's PC (RTX 3090, 2026-11-19, `BeyondHID.exe` running):
 - **New gaze-test checks (step 7, 7 checks), all with the owner's projection.** For straight ahead and for a gaze left and up, the area sits within 1 px of the expected place in each eye; the old reading would have put straight ahead at 0.579 / 0.592 of the height instead of 0.421 / 0.407. The calibration cross is drawn at straight ahead in each eye, and after a calibration, looking at it centres the area on it. An old `offsetY` of -0.4755 is read as -0.0842, and the area then lands as computed. An `offset` key wins over the old keys.
 - **Self-test:** 221 passed drawing directly, 223 with `deferred`, 0 failed, none skipped (the 15 gaze checks that used to skip on this PC, plus the 7 new ones). The app's `--test-update`, `--test-changelog`, `--test-steamvr-link`, `--test-game-resolution` and `--test-translate` all pass.
 - **A/B against `dev` 3b13d88 (eye tracking off):** v1 v3 v7 v8 v9 u1, all IDENTICAL.
-- **Not run:** `translate.sh` with this build. The owner's app was open, so the test's copy quit at once (see Testing); it was not rerun.
+- **`translate.sh`** with this build (control layout 6 on both sides), its folder on C:, the owner's app closed: 26 of 26. The first try failed because it was open (see Testing).
 - **App side.** On a test ini with the old keys and the owner's projection, `vrupscale.exe --settings <ini> --channel <unused> --set showGaze=0` wrote `offset=0.0011 -0.0842`. A second load left it as it was, `--set offsetY=-0.05` set it with the new meaning, and with no `projection` the value stayed at -0.4755 (the old default projection was symmetric, so it had no error).
 
 Only the headset can show:
