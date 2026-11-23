@@ -644,8 +644,9 @@ static void RunFoveationTest(Gfx &g, EyeTarget &tgt, const Sequence &mov, const 
     WriteIni(ini);
     Pump(g);
     SeqResult rb = RunSequence(g, tgt, mov, app, views, 8);
-    snprintf(ini, sizeof(ini), "%srequireShared=%s\n[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=0.5\n[temporal]\ntemporalArea=%.2f\nbilinearEdges=1\n",
-             iniBase, reqShared, F, area);
+    // (sharpnessArea=0.3: sharpened in the area only, so the edges are the plain bilinear upscale)
+    snprintf(ini, sizeof(ini), "%srequireShared=%s\n[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=0.5\nsharpnessArea=0.3\n"
+             "[temporal]\ntemporalArea=%.2f\nbilinearEdges=1\n", iniBase, reqShared, F, area);
     WriteIni(ini);
     Pump(g);
     SeqResult rvb = RunSequence(g, tgt, mov, app, views, 8);
@@ -737,7 +738,7 @@ static void RunFoveatedFsrTest(Gfx &g, EyeTarget &tgt, const Sequence &mov, cons
     // Bilinear edges: outside the area what a plain bilinear upscale gives
     Ini("bilinear", 1.0f, "", "");
     SeqResult rb = RunSequence(g, tgt, mov, app, views, 8);
-    Ini("fsr", area, "", "bilinearEdges=1\n");
+    Ini("fsr", area, "sharpnessArea=0.3\n", "bilinearEdges=1\n");   // (sharpened in the area only)
     SeqResult rvb = RunSequence(g, tgt, mov, app, views, 8);
     printf("         Bilinear edges: centre %.2f dB, blend band %.2f dB, periphery %.2f dB (plain bilinear there: %.2f)\n",
            rvb.fovCore.Psnr(), rvb.fovBand.Psnr(), rvb.fovOuter.Psnr(), rb.fovOuter.Psnr());
@@ -2940,7 +2941,9 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     const char *modeIni[kRuns] = { "enabled=0\n", "mode=bilinear\n", "mode=fsr\n", "mode=fsr\n", "mode=fsr\n", "mode=temporal\n",
                                    "mode=temporal\n", "mode=temporal\n", "mode=temporal\n", "mode=temporal\n", "mode=temporal\n" };
     const char *areaIni[kRuns] = { "1", "1", "1", "0.6", "0.6", "1", "0.6", "0.6\nbilinearEdges=1", "0.6", "0.6", "0.6" };
-    const char *sharpIni[kRuns] = { "", "", "", "", "sharpnessArea=1\n", "", "", "", "sharpnessArea=1\n", "", "" };
+    // (sharpnessArea=0.3: sharpened in the area only; the default is all, timed in the rows that say so)
+    const char *a6 = "sharpnessArea=0.3\n";
+    const char *sharpIni[kRuns] = { "", "", "", a6, "sharpnessArea=1\n", "", a6, a6, "sharpnessArea=1\n", a6, a6 };
     double mean[kRuns] = {}, med[kRuns] = {};
     uint64_t newFrames[kRuns] = {};
     uint32_t serial = 1;

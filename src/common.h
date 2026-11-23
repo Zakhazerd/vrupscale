@@ -97,13 +97,13 @@ struct Config {
     // [temporal]
     float maxWeight = 1.0f;          // history weight cap (current sample = 1); more = steadier but softer
     float clipGamma = 1.25f;         // variance-clip box size in standard deviations
-    float residualTol = 1.5f;        // contrast-normalised flow residual at which history is dropped
+    float residualTol = 0.3f;        // contrast-normalised flow residual at which history is dropped
     float sampleSigma = 0.35f;       // input-pixel radius over which a new sample counts as "direct"
     float minNewWeight = 0.05f;      // floor on the current frame's contribution
     float lkEps = 0.001f;            // Lucas-Kanade regulariser (flat areas -> no motion)
     float searchLambda = 0.002f;     // coarse search bias towards small / predicted motion
     float clipReject = 1.0f;         // how fast history far outside the clip box is dropped
-    float localTrust = 1.0f;         // history trust where motion differs from the global model (0 = spatial there)
+    float localTrust = 0.8f;         // history trust where motion differs from the global model (0 = spatial there)
     float localGate = 0.6f;          // normalised global-model residual above which local motion is searched
     float localRatio = 0.7f;         // a local candidate must fit this much better than the global model
     int localCheck = 47;             // checks on local motion before history is trusted on it (bits): 1 well-determined
@@ -128,8 +128,8 @@ struct Config {
     float gazeDeadzone = 0.02f;      // the area moves once the gaze is this far (fraction of the width) from its centre
     float temporalArea = 0.6f;       // width and height of the part with history / FSR 1 (1 = everything) ...
     float gazeArea = 0.4f;           // ... and the same while it follows the gaze (it is where you look: smaller does)
-    float sharpArea = 0.6f;          // [upscale] width and height of the part RCAS sharpens (at least the area above) ...
-    float gazeSharpArea = 0.4f;      // ... and the same while the area follows the gaze
+    float sharpArea = 1.0f;          // [upscale] width and height of the part RCAS sharpens (at least the area above) ...
+    float gazeSharpArea = 1.0f;      // ... and the same while the area follows the gaze
     int maxStreams = 4;              // temporal histories (one per eye texture lineage)
     bool linkPools = true;           // let rotating swap-chain textures of one eye share history
     float linkGapMs = 2.0f;          // never link textures bound closer together than this

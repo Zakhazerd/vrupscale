@@ -1879,8 +1879,8 @@ std::wstring TipText(int id, int part, std::wstring &title)
         return L"The width and height of the part of each eye's picture that is sharpened, centred on the Temporal area (and "
                L"moving with it when it follows your gaze). It is never smaller than the Temporal area: at that size, only the "
                L"area is sharpened, as before. Larger also sharpens the fast spatial upscale around the area, fading out at the "
-               L"edge, for a little GPU time; all sharpens everything.\n\nLike the area, it has two values: 60% by default, "
-               L"and 40% while Follow gaze is on. Raising the Temporal area past it raises it too. Greyed out in Bilinear "
+               L"edge, for a little GPU time; all sharpens everything.\n\nLike the area, it has two values, one for while "
+               L"Follow gaze is on; both are all by default. Raising the Temporal area past it raises it too. Greyed out in Bilinear "
                L"mode, with Sharpness off, or when the Temporal area is all.";
     case IDC_TINT:
         title = L"Debug tint";
@@ -1919,14 +1919,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
         return L"How far history is trusted on things that move differently from your head: avatars, hands, near objects "
                L"while you walk. Their own motion is searched for and checked first.\n\n1: they get temporal smoothing too, "
                L"with a little smearing on fast movement. 0: they get the spatial upscale, with no smearing and no temporal "
-               L"gain there. Default 1.00.";
+               L"gain there. Default 0.80.";
     case IDC_TOL:
         title = L"Motion tolerance";
         return L"How wrong the motion may look before history is dropped. vrupscale compares this frame with the previous "
                L"one moved by the motion it found, relative to the local contrast: that comes out around 0.3 to 0.6 where the "
                L"motion is right and about 1.4 where it is not. History counts fully below half this value and not at all "
                L"at it.\n\nHigher: history survives doubtful motion (more ghosting). Lower: dropped sooner (shimmer comes "
-               L"back). Default 1.50.";
+               L"back). Default 0.30.";
     case IDC_SHARPHIST:
         title = L"Sharp history";
         return L"Resamples the history with a Lanczos-3 filter instead of Catmull-Rom. The history is resampled every frame, "
