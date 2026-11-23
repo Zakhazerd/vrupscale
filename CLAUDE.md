@@ -27,6 +27,22 @@ The `u1` variant in `tools/ab/run.sh` uses these settings.
 - **Translation's network use.** The owner chose DeepL, with a key of their own (2026-11-18). The recognised texts go there and nothing else goes anywhere: no pictures, no other service, no telemetry. Ask the owner before adding a provider or sending anything more. Never put a real key in a test, a log or a commit; tests use `test/fake_deepl.py` on 127.0.0.1.
 - **Working with the owner.** No flattery. Don't ask them for what you can work out or look up. Report when something is done rather than sending progress updates. Give a plain account of what was measured and what wasn't.
 
+## Writing for users
+
+These rules are for the README, the change log, tooltips and other text in the app. They come from the owner's own edits of the 0.7.0 README (2026-11-23).
+
+1. No status disclaimers or notes on how something was tested: not "tried in a headset only briefly", "not measured", or "that is reasoning, not a promise".
+2. No internals or measurements. How it works, dB figures and test results belong in this file and in commit messages.
+3. Say what the user sees and does, not the steps behind it. Leave out the update's checksum steps and the crop's size in pixels.
+4. No repeated sections and no reassurance lines, such as "the defaults are a good start".
+5. Everyday PC words: "mouse over", "toggles", "space bar", "desktop app". Not "point at", "hold the pointer still" or "Space flips switches".
+6. Name the thing, then use the name. Don't describe it the long way to avoid a term. Not "keeps, for each eye, the picture it has built up from earlier frames", but "accumulates past frames … this history".
+7. Start a sentence with its subject, not a back-reference. Not "Started this way, the app has no window."
+8. Version history goes in the change log, not the README.
+9. A short plain reason beats full precision when the detail doesn't change what the user does: "100% due to a very obvious gap in sharpening".
+
+Check a draft against these before handing it over. In the owner's own drafts, fix the typos but keep their wording.
+
 ## Building
 
 The compiled shaders are committed (`src/gen/shaders.bin`), so a plain build needs only MinGW-w64. After editing `shaders/*.hlsl`, regenerate `shaders.bin` and commit it with the change.
