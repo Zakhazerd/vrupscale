@@ -38,7 +38,9 @@ SIGNS = {WELCOME: (620, 480, 2.0, (28, 60, 110)), FEED: (800, 860, 4.0, (236, 23
 # the unsteady scene (VRUPSCALE_TEST_TEXT_SCENE=unsteady): a sign read four ways, a counter, a sign that reaches over the edge
 SHIMMER = ['Mind the gap between the worlds', 'Mind the gap between the words', 'Mind the gaps between the worlds', 'Mind a gap between two worlds']
 SLIDE = 'Lanterns light the way home'
-PLACES = dict(SIGNS, shimmer=(760, 470, 2.5, (32, 84, 60)), moved=(760, 985, 2.5, (32, 84, 60)), counter=(760, 640, 3.0, (230, 226, 214)))
+FAINT = 'Quiet hours begin at dusk'
+PLACES = dict(SIGNS, shimmer=(760, 470, 2.5, (32, 84, 60)), moved=(760, 985, 2.5, (32, 84, 60)), counter=(760, 640, 3.0, (230, 226, 214)),
+              quiet=(760, 735, 3.0, (52, 56, 96)))
 out = read('out.txt')
 UNSTEADY = any('the unsteady scene' in l for l in out)
 
@@ -57,9 +59,9 @@ posts = [r for r in reqs if r['method'] == 'POST']
 texts = [t for r in posts for t in (r['body'] or {}).get('text', [])]
 if UNSTEADY:
     numbers = [t for t in texts if re.fullmatch(r'Visitors today \d+', t)]
-    check(len(texts) == 3 and len(numbers) == 1 and SLIDE in texts and len([t for t in texts if t in SHIMMER[:2]]) == 1,
+    check(len(texts) == 4 and len(numbers) == 1 and SLIDE in texts and FAINT in texts and len([t for t in texts if t in SHIMMER[:2]]) == 1,
           'each sign\'s text went to DeepL once, however it was read: one reading of the first, one number of the counter, '
-          'the third whole and none of its parts: %s' % texts)
+          'the third whole and none of its parts, the fourth: %s' % texts)
 else:
     check(sorted(texts) == sorted(SIGNS), 'each sign\'s text went to DeepL once (also when a sign came back), and nothing else: %s' % texts)
 check(bool(reqs) and all(r['auth'] == 'DeepL-Auth-Key ' + KEY for r in reqs), 'every request carries the key in its header (%d requests)' % len(reqs))
@@ -188,8 +190,9 @@ def unsteady():
     counter = [n for n in news if re.fullmatch(r'Visitors today \d+', n[0])]
     slide = [n for n in news if n[0] == SLIDE]
     parts = [n[0] for n in news if n[0].startswith('Lanterns') and n[0] != SLIDE]
-    if not (shimmer and counter and slide):
-        check(False, 'the three signs are read (%d, %d and %d times)' % (len(shimmer), len(counter), len(slide)))
+    quiet = [n for n in news if n[0] == FAINT]
+    if not (shimmer and counter and slide and quiet):
+        check(False, 'the four signs are read (%d, %d, %d and %d times)' % (len(shimmer), len(counter), len(slide), len(quiet)))
         return
     a, b = phase[0], phase[2]
     # the sign read several ways: one label, drawn once, which goes with the sign when the world moves
@@ -211,17 +214,24 @@ def unsteady():
     shown = during('ShowOverlay', slide[0][1], a, b)
     check(bool(shown) and not parts and not during('HideOverlay', slide[0][1], a, b),
           'the sign reaching over the edge: a label once it is read whole, which stays while its end is cut off; none for a part (%s)' % parts)
+    # the sign too faint to read for 1.4 s in every 4.2, and there all the while: its label stays
+    ok, info = placed('quiet', quiet[0][1], a, b, 10, 0.05)
+    stays = len([l for l in tlog if ('"%s" stays: unread' % FAINT) in l])
+    hidden = len(during('HideOverlay', quiet[0][1], a, b))
+    check(ok and stays >= 6 and hidden == 0 and len(quiet) == 2,
+          'the sign too faint to read now and then: its label is over it (%s) and stays while it is not read (%d captures; hidden %d times, '
+          '%d labels in all)' % (info, stays, hidden, len(quiet)))
     # gone, and back read differently
-    labels = {shimmer[0][1], counter[0][1], slide[0][1]}
+    labels = {shimmer[0][1], counter[0][1], slide[0][1], quiet[0][1]}
     hides = [e for e in events if e[1] == 'HideOverlay' and phase[2] <= e[0] < phase[3]]
     t_gone = max([e[0] for e in hides] or [0])
     check(labels <= set(e[2] for e in hides) and t_gone - phase[2] < 1500, 'with the signs gone their labels go, %.2f s after' % ((t_gone - phase[2]) / 1000.0))
     back = [e for e in events if e[1] == 'ShowOverlay' and phase[3] <= e[0] < phase[4]]
     again = {shimmer[-1][1], counter[-1][1]} if len(shimmer) >= 2 and len(counter) >= 2 else set()
     t_back = max([e[0] for e in back if e[2] in again] or [0])
-    check(len(again) == 2 and len(slide) >= 2 and len(set(e[2] for e in back)) == 3 and 0 < t_back - phase[3] < 1200,
+    check(len(again) == 2 and len(slide) >= 2 and len(set(e[2] for e in back)) == 4 and 0 < t_back - phase[3] < 1200,
           'the signs come back, the first five letters off and the counter further on: the two have their labels again %.2f s later, '
-          'the third once it is read whole, without asking DeepL' % ((t_back - phase[3]) / 1000.0))
+          'the third once it is read whole and the fourth too, without asking DeepL' % ((t_back - phase[3]) / 1000.0))
 
 
 (unsteady if UNSTEADY else steady)()

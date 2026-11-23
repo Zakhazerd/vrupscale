@@ -19,7 +19,10 @@
 //     with the stick: the world moves, the head's pose doesn't); after t3 it starts five letters off;
 //   - a counter that goes up every 1.3 s;
 //   - one that moves, every 0.7 s, between lying inside the part the app is handed and reaching up
-//     to 200 pixels over its right edge, where its end is cut off.
+//     to 200 pixels over its right edge, where its end is cut off;
+//   - one whose writing is too faint to read for 1.4 s in every 4.2, and there all the while (as
+//     Windows' recogniser returns nothing for a short word in many of the pictures of it): its
+//     label must stay.
 
 struct TextSign {
     const wchar_t *text;
@@ -40,6 +43,7 @@ static const TextSign kSignExit = { L"Exit this way", 800, 860, 4.0f, 40, RGB(14
 static const wchar_t *const kShimmerText[4] = { L"Mind the gap between the worlds", L"Mind the gap between the words",
                                                 L"Mind the gaps between the worlds", L"Mind a gap between two worlds" };
 static const wchar_t kSlideText[] = L"Lanterns light the way home";
+static const wchar_t kFaintText[] = L"Quiet hours begin at dusk";
 static const int kSlideFont = 32;
 static const float kSlideOver[6] = { -70, 60, 130, 200, 130, 60 };   // its writing's right end, from the part's right edge
 
@@ -162,7 +166,8 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
             const int reading = phase == 0 ? flip : (phase == 1 ? (flip ? 3 : 1) : (sinceBack < 1500 || flip ? 3 : 2));
             const int count = 2040 + 2 * (ms / 1300 % 28);   // (no 1 in it: the recogniser takes one for an l now and then)
             const int step = ms / 700 % 6;
-            const int state = phase + 8 * (reading + 4 * (step + 6 * (ms / 1300 % 28)));
+            const bool faint = ms % 4200 >= 2800;
+            const int state = (faint ? 1 : 0) + 2 * (phase + 8 * (reading + 4 * (step + 6 * (ms / 1300 % 28))));
             if (state != drawn) {
                 drawn = state;
                 wchar_t number[64];
@@ -171,9 +176,10 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
                 const TextSign counter = { number, 760, 640, 3.0f, 34, RGB(230, 226, 214), RGB(36, 36, 40) };
                 const TextSign slide = { kSlideText, (int)lroundf(edge + kSlideOver[step] - 0.5f * slideW), 830, 3.5f, kSlideFont, RGB(96, 40, 110),
                                          RGB(245, 240, 250) };
-                const TextSign *signs[3] = { &shimmer, &counter, &slide };
+                const TextSign quiet = { kFaintText, 760, 735, 3.0f, 32, RGB(52, 56, 96), faint ? RGB(64, 68, 108) : RGB(238, 236, 226) };
+                const TextSign *signs[4] = { &shimmer, &counter, &slide, &quiet };
                 for (int e = 0; e < 2; ++e) {
-                    const std::vector<uint32_t> px = DrawTextScene(signs, phase == 2 ? 0 : 3, e);
+                    const std::vector<uint32_t> px = DrawTextScene(signs, phase == 2 ? 0 : 4, e);
                     g.ctx->UpdateSubresource(tex[e], 0, nullptr, px.data(), kTextW * 4, 0);
                 }
             }

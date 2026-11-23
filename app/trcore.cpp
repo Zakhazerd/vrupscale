@@ -433,6 +433,110 @@ bool StereoDepth(const Gray &left, const EyeView &le, const Gray &right, const E
     return true;
 }
 
+Patch TakePatch(const Gray &g, float picW, float cx, float cy, float w, float h)
+{
+    Patch p;
+    if (g.w <= 0 || w < 6 || h < 4) return p;
+    const float x0 = cx - 0.5f * w - (float)g.x0, y0 = cy - 0.5f * h - (float)g.y0;
+    if (x0 < 0 || y0 < 0 || x0 + w > (float)g.w || y0 + h > (float)g.h) return p;
+    p.cell = std::max(1.0f, sqrtf(w * h / 3000.0f));   // at most about 3000 cells
+    p.w = std::max(4, (int)lroundf(w / p.cell));
+    p.h = std::max(2, (int)lroundf(h / p.cell));
+    p.picW = picW;
+    p.boxW = w;
+    p.boxH = h;
+    p.v.resize((size_t)p.w * p.h);
+    for (int j = 0; j < p.h; ++j)
+        for (int i = 0; i < p.w; ++i) {
+            const int ax = std::min(g.w - 1, (int)lroundf(x0 + (float)i * p.cell)), ay = std::min(g.h - 1, (int)lroundf(y0 + (float)j * p.cell));
+            const int bx = std::min(g.w, std::max(ax + 1, (int)lroundf(x0 + (float)(i + 1) * p.cell)));
+            const int by = std::min(g.h, std::max(ay + 1, (int)lroundf(y0 + (float)(j + 1) * p.cell)));
+            uint32_t sum = 0;
+            for (int y = ay; y < by; ++y)
+                for (int x = ax; x < bx; ++x) sum += g.at(x, y);
+            p.v[(size_t)j * p.w + i] = (float)sum / (float)((bx - ax) * (by - ay));
+        }
+    return p;
+}
+
+float FindPatch(const Gray &g, float picW, const Patch &p, float cx, float cy, float reach, float enough)
+{
+    if (!p.Any() || g.w <= 0 || p.picW <= 0 || picW <= 0) return 0;
+    const float scale = picW / p.picW, cell = p.cell * scale;
+    const float x0 = cx - 0.5f * p.boxW * scale - (float)g.x0, y0 = cy - 0.5f * p.boxH * scale - (float)g.y0;   // the box in g, not shifted
+    const int R = std::max(1, (int)ceilf(reach));
+    // the part of g the search can touch, as a table of sums (any cell's mean in four lookups)
+    const int rx0 = std::max(0, (int)floorf(x0) - R - 1), ry0 = std::max(0, (int)floorf(y0) - R - 1);
+    const int rx1 = std::min(g.w, (int)ceilf(x0 + (float)p.w * cell) + R + 2), ry1 = std::min(g.h, (int)ceilf(y0 + (float)p.h * cell) + R + 2);
+    if (rx1 - rx0 < 4 || ry1 - ry0 < 2) return 0;
+    const int rw = rx1 - rx0, rh = ry1 - ry0;
+    std::vector<uint32_t> sum((size_t)(rw + 1) * (rh + 1), 0);
+    for (int y = 0; y < rh; ++y) {
+        uint32_t row = 0;
+        for (int x = 0; x < rw; ++x) {
+            row += g.at(rx0 + x, ry0 + y);
+            sum[(size_t)(y + 1) * (rw + 1) + x + 1] = sum[(size_t)y * (rw + 1) + x + 1] + row;
+        }
+    }
+    const int cells = p.w * p.h;
+    // each cell's edges in g, not shifted (a shift is whole pixels and adds to them)
+    std::vector<int> x1s(p.w), x2s(p.w), y1s(p.h), y2s(p.h);
+    for (int i = 0; i < p.w; ++i) {
+        x1s[i] = (int)lroundf(x0 + (float)i * cell) - rx0;
+        x2s[i] = std::max(x1s[i] + 1, (int)lroundf(x0 + (float)(i + 1) * cell) - rx0);
+    }
+    for (int j = 0; j < p.h; ++j) {
+        y1s[j] = (int)lroundf(y0 + (float)j * cell) - ry0;
+        y2s[j] = std::max(y1s[j] + 1, (int)lroundf(y0 + (float)(j + 1) * cell) - ry0);
+    }
+    auto score = [&](int dx, int dy) -> float {
+        double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+        int n = 0;
+        for (int j = 0; j < p.h; ++j) {
+            const int y1 = y1s[j] + dy, y2 = y2s[j] + dy;
+            if (y1 < 0 || y2 > rh) continue;   // (this row of cells is not in the picture)
+            const uint32_t *top = &sum[(size_t)y1 * (rw + 1)], *bottom = &sum[(size_t)y2 * (rw + 1)];
+            const float *v = &p.v[(size_t)j * p.w];
+            for (int i = 0; i < p.w; ++i) {
+                const int x1 = x1s[i] + dx, x2 = x2s[i] + dx;
+                if (x1 < 0 || x2 > rw) continue;
+                const double b = (double)(bottom[x2] - bottom[x1] - top[x2] + top[x1]) / (double)((x2 - x1) * (y2 - y1)), a = v[i];
+                sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+                ++n;
+            }
+        }
+        if (n * 10 < cells * 6) return -2;   // too little of the place is in the picture
+        const double va = saa - sa * sa / n, vb = sbb - sb * sb / n;
+        if (va < 1e-3 || vb < 1.0 * n) return 0;   // plain: the picture there varies by under one grey level
+        return (float)((sab - sa * sb / n) / sqrt(va * vb));
+    };
+    float best = -2;
+    // The shifts from `from` to `to` pixels: every second pixel, then the pixels around the best.
+    auto look = [&](int from, int to) {
+        int atX = 0, atY = 0;
+        float found = -2;
+        for (int dy = -to; dy <= to; dy += 2)
+            for (int dx = -to; dx <= to; dx += 2) {
+                if (std::max(abs(dx), abs(dy)) < from) continue;
+                const float s = score(dx, dy);
+                if (s > found) {
+                    found = s;
+                    atX = dx;
+                    atY = dy;
+                }
+            }
+        for (int dy = atY - 1; dy <= atY + 1; ++dy)
+            for (int dx = atX - 1; dx <= atX + 1; ++dx)
+                if (dx != atX || dy != atY) found = std::max(found, score(dx, dy));
+        best = std::max(best, found);
+    };
+    // near its place first: a text that is still there is rarely more than a few pixels off
+    const int nearBy = std::min(R, 6);
+    look(0, nearBy);
+    if (best < enough && R > nearBy) look(nearBy + 1, R);
+    return std::max(0.0f, best);
+}
+
 Placement PlaceBlock(const EyeView &le, float cx, float cy, float w, float h, float angleDeg, float depth)
 {
     Placement p;
@@ -756,6 +860,39 @@ int TranslateCoreSelfTest(std::wstring &report)
         check(!StereoDepth(L, le, R, re, 2128, 2128, 120, 40, &d), L"geometry: a plain patch has no distance");
         DrawPattern(L, 2128, 2128, 120, 40, 3);   // in the left eye only
         check(!StereoDepth(L, le, R, re, 2128, 2128, 120, 40, &d), L"geometry: a patch one eye alone sees has no distance");
+    }
+    {
+        // what a text looks like, found again in a later picture: the same writing a little off and fainter,
+        // twice the size in a picture twice as wide, with part of it out of the picture; not a plain wall,
+        // other writing, or the place mostly out of the picture
+        auto blank = [](int w, int h, int x0, int y0) {
+            Gray g;
+            g.w = w; g.h = h; g.x0 = x0; g.y0 = y0;
+            g.px.assign((size_t)w * h, 128);
+            return g;
+        };
+        Gray first = blank(400, 200, 1000, 2000), off = first, plain = first, other = first;
+        DrawPattern(first, 1200, 2100, 150, 36, 21);
+        DrawPattern(off, 1205, 2097, 150, 36, 21);   // 5 pixels right, 3 up, at a quarter of the contrast
+        for (uint8_t &v : off.px) v = (uint8_t)(128 + ((int)v - 128) / 4);
+        DrawPattern(other, 1200, 2100, 150, 36, 22);
+        Gray twice = blank(800, 400, 2000, 4000);
+        for (int y = 0; y < 400; ++y)
+            for (int x = 0; x < 800; ++x) twice.px[(size_t)y * 800 + x] = first.at(x / 2, y / 2);
+        Gray most = blank(200, 200, 1180, 2000), little = blank(200, 200, 1230, 2000);   // 63% and 30% of the text's place in them
+        for (Gray *g : { &most, &little })
+            for (int y = 0; y < 200; ++y)
+                for (int x = 0; x < 200; ++x) g->px[(size_t)y * 200 + x] = first.at(x + g->x0 - 1000, y);
+        const Patch p = TakePatch(first, 4572, 1200, 2100, 150, 36);
+        const float fSame = FindPatch(first, 4572, p, 1200, 2100, 8), fOff = FindPatch(off, 4572, p, 1200, 2100, 8),
+                    fTwice = FindPatch(twice, 9144, p, 2400, 4200, 16), fMost = FindPatch(most, 4572, p, 1200, 2100, 8),
+                    fPlain = FindPatch(plain, 4572, p, 1200, 2100, 8), fOther = FindPatch(other, 4572, p, 1200, 2100, 8),
+                    fLittle = FindPatch(little, 4572, p, 1200, 2100, 8);
+        check(p.Any() && !TakePatch(most, 4572, 1200, 2100, 150, 36).Any() && fSame > 0.99f && fOff >= 0.9f && fTwice >= 0.9f && fMost >= 0.9f &&
+                  fPlain < 0.2f && fOther < 0.3f && fLittle == 0.0f && kSamePicture > 0.3f && kSamePicture < 0.9f,
+              L"picture: a text's place is found again (itself " + Fmt(L"%.2f, off and faint %.2f, twice the size %.2f, part of it %.2f) and "
+              L"told from a plain wall (%.2f), other writing (%.2f) and a place mostly out of the picture (%.2f)", fSame, fOff, fTwice, fMost, fPlain,
+                                                                    fOther, fLittle));
     }
 
     // ---- colours and labels

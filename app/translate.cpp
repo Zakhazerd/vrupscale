@@ -339,6 +339,10 @@ struct Label {
     int altSightings = 0;          // ... that many captures in a row
     int sightings = 0, misses = 0;
     DWORD lastSeen = 0;
+    // What its text looked like when it was last read, and when that was: while the picture there is
+    // the same, the label stays though the recogniser reads nothing (Process).
+    Patch patch;
+    DWORD lastRead = 0;
     // where the text is, in SteamVR's standing space: its own box
     V3 centre, right, up;
     float width = 0, height = 0, depth = 0;
@@ -820,6 +824,21 @@ struct Worker {
         struct Spot { bool ahead; float px, py; } spot[kMaxLabels] = {};
         for (int i = 0; i < kMaxLabels; ++i)
             if (labels[i].used) spot[i].ahead = ProjectToPixel(le, Apply(toHead, labels[i].centre), &spot[i].px, &spot[i].py);
+        // Is the picture under a label still what it was when its text was last read? Windows' recogniser
+        // returns nothing for a short word in a third to three quarters of the pictures of it, and now
+        // and then something else for any text: neither says the text has gone. For ten seconds after
+        // the last reading the picture is believed instead (a wall's pattern might match for ever).
+        float same[kMaxLabels];
+        for (float &s : same) s = -1;
+        auto Same = [&](int i) {
+            Label &l = labels[i];
+            if (same[i] < 0) {
+                same[i] = 0;
+                if (l.used && l.patch.Any() && spot[i].ahead && now - l.lastRead < 10000)
+                    same[i] = FindPatch(L.gray, le.picW, l.patch, spot[i].px, spot[i].py, std::max(0.005f * le.picW, 0.5f * l.lineH), kSamePicture);
+            }
+            return same[i] >= kSamePicture;
+        };
         // First the blocks that are a label's text again: the same text (or nearly: a reading differs
         // by a character now and then) about where the label is. "About" allows for the label having
         // been placed with the head's pose a moment off.
@@ -852,7 +871,7 @@ struct Worker {
                 if (!l.used || seen[i] || !spot[i].ahead) continue;
                 if (spot[i].px < L.gray.x0 || spot[i].px >= L.gray.x0 + L.gray.w || spot[i].py < L.gray.y0 || spot[i].py >= L.gray.y0 + L.gray.h) continue;
                 const float sim = std::max(TextSimilarity(fd.text, l.src), l.alt.empty() ? 0.0f : TextSimilarity(fd.text, l.alt));
-                if (sim >= 0.7f && sim > most) {
+                if (sim >= 0.7f && sim > most && !Same(i)) {   // (its own text still under it: this is another sign that reads alike)
                     most = sim;
                     fd.label = i;
                 }
@@ -889,17 +908,34 @@ struct Worker {
             const Placement p = PlaceBlock(le, fd.px, fd.py, boxW, boxH, b.angle, fd.depth);
             const V3 centre = Apply(head, p.centre), right = Rotate(head, p.right), up = Rotate(head, p.up);
             const int best = fd.label;
+            // what the text looks like here, for Same() at later captures (its box in the upright picture)
+            const float turn = b.angle * 0.01745329252f;
+            const float patchW = b.w * fabsf(cosf(turn)) + b.h * fabsf(sinf(turn)), patchH = b.w * fabsf(sinf(turn)) + b.h * fabsf(cosf(turn));
             if (best < 0) {
-                // a text that is no label's: a label that was not read again and has this text's
-                // middle inside it showed what was written there before
+                // A text that is no label's: a label that was not read again and has this text's
+                // middle inside it showed what was written there before. Unless the picture there
+                // is what it was: then this is that label's text read wrongly, and the label stays.
+                bool misread = false;
                 for (int i = 0; i < kMaxLabels; ++i) {
                     Label &l = labels[i];
                     if (!l.used || seen[i] || !spot[i].ahead) continue;
                     if (fabsf(fd.px - spot[i].px) < 0.5f * l.boxW && fabsf(fd.py - spot[i].py) < 0.5f * l.boxH) {
-                        LogLine(L"  label %d \"%ls\" is now \"%ls\"", i, OneLine(l.src).c_str(), OneLine(fd.text).c_str());
-                        DropLabel(l);
+                        if (Same(i)) {
+                            LogLine(L"  label %d \"%ls\" stays: read as \"%ls\", but the picture there is the same (%.2f)", i, OneLine(l.src).c_str(),
+                                    OneLine(fd.text).c_str(), same[i]);
+                            seen[i] = true;
+                            ++inPlace;
+                            l.misses = 0;
+                            l.lastSeen = now;
+                            l.seenFrom = headPos;
+                            misread = true;
+                        } else {
+                            LogLine(L"  label %d \"%ls\" is now \"%ls\"", i, OneLine(l.src).c_str(), OneLine(fd.text).c_str());
+                            DropLabel(l);
+                        }
                     }
                 }
+                if (misread) continue;
                 int slot = -1;
                 for (int i = 0; i < kMaxLabels && slot < 0; ++i)
                     if (!labels[i].used) slot = i;
@@ -920,6 +956,8 @@ struct Worker {
                 l.seenFrom = headPos;
                 l.boxW = boxW; l.boxH = boxH; l.lineH = b.lineH;
                 TextColours(L.bgra.data(), L.gray.w, L.gray.h, L.gray.w, b.cx, b.cy, b.w, b.h, &l.bg, &l.ink);
+                l.patch = TakePatch(L.gray, le.picW, fd.px, fd.py, patchW, patchH);
+                l.lastRead = now;
                 l.drawn = l.placed = false;
                 l.want = true;
                 // where a label stood before, this is its text read again if it reads much like it
@@ -942,6 +980,11 @@ struct Worker {
             l.misses = 0;
             l.lastSeen = now;
             l.seenFrom = headPos;
+            l.lastRead = now;
+            {
+                Patch seenNow = TakePatch(L.gray, le.picW, fd.px, fd.py, patchW, patchH);
+                if (seenNow.Any()) l.patch = std::move(seenNow);
+            }
             if (fd.text == l.src) {
                 l.confirmed = true;
                 l.alt.clear();
@@ -986,7 +1029,8 @@ struct Worker {
         }
 
         // labels not found this time: one that should have been in the picture goes after two captures
-        // without it; one out of the picture stays for ten seconds, unless the head has moved away
+        // without it, unless the picture there is what it was (Same); one out of the picture stays for
+        // ten seconds, unless the head has moved away
         bool out[kMaxLabels] = {};
         int lost = 0;
         for (int i = 0; i < kMaxLabels; ++i) {
@@ -998,6 +1042,14 @@ struct Worker {
             const bool inPicture = ahead && px > L.gray.x0 + mx && px < L.gray.x0 + L.gray.w - mx && py > L.gray.y0 + my && py < L.gray.y0 + L.gray.h - my;
             bool gone = false;
             if (inPicture) {
+                if (Same(i)) {   // not read, but the picture there is what it was: its text is still under it
+                    LogLine(L"  label %d \"%ls\" stays: unread, the picture there the same (%.2f)", i, OneLine(l.src).c_str(), same[i]);
+                    l.misses = 0;
+                    l.lastSeen = now;
+                    l.seenFrom = headPos;
+                    ++inPlace;
+                    continue;
+                }
                 gone = ++l.misses >= 2;
                 lost += gone ? 1 : 0;
             } else {

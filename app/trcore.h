@@ -98,6 +98,28 @@ struct Gray {
 bool StereoDepth(const Gray &left, const EyeView &le, const Gray &right, const EyeView &re, float cx, float cy, float w, float h,
                  float *depth, float *score = nullptr);
 
+// A small copy of what a text looks like in the picture, to tell later whether the picture there is
+// still the same. The recogniser can't be asked: of a short word (three to five characters) Windows'
+// reads nothing in a third to three quarters of the pictures, with the word there all the while.
+struct Patch {
+    int w = 0, h = 0;       // cells
+    float cell = 1;         // how many of the picture's pixels a cell is across
+    float boxW = 0, boxH = 0;   // the box it was taken from, in those pixels
+    float picW = 0;         // the eye picture's width when it was taken (a game changes its render size)
+    std::vector<float> v;   // the cells' brightness
+    bool Any() const { return w > 0; }
+};
+// The box (cx, cy, w, h; the eye picture's pixels) as it shows in the captured part `g` of a picture
+// picW wide. Empty if the box is not all in `g`.
+Patch TakePatch(const Gray &g, float picW, float cx, float cy, float w, float h);
+// How well the patch is found again about (cx, cy) in another capture: the best zero-mean correlation
+// over shifts of up to `reach` pixels, over the cells that are in `g` (six in ten have to be). 0 if
+// the picture there is plain, or too little of the place is in `g`. It looks within 6 pixels first,
+// and no further if that gives `enough`.
+float FindPatch(const Gray &g, float picW, const Patch &p, float cx, float cy, float reach, float enough = 2.0f);
+// From this correlation on, the picture under a label is taken to be what it was when its text was read.
+constexpr float kSamePicture = 0.6f;
+
 // Where a label goes: a flat rectangle in the head's space.
 struct Placement {
     V3 centre, right, up;   // unit axes; it faces along right x up
