@@ -853,15 +853,15 @@ int main(int argc, char **argv)
             PFN_Hotkey hotkey = dxgi ? (PFN_Hotkey)GetProcAddress(dxgi, "VrUpscaleDebugHotkey") : nullptr;
             CHECK(hotkey != nullptr, "shortcut test export present");
             if (hotkey) {
-                struct Before { float f; int32_t fast, bil, on; };
+                struct Before { float f; int32_t fast, bil, on, flow; };
                 auto press = [&](int idx) {   // until the status shows the change
                     const Before before = { st.current.upscaleFactor, st.current.fastHistory, st.current.bilinearEdges,
-                                            st.current.enabled };
+                                            st.current.enabled, st.current.fsrFlow };
                     hotkey(idx);
                     WaitStatus(g, sh, st, [](const VuStatus &x, const void *p) {
                         const Before *b = (const Before *)p;
                         return fabsf(x.current.upscaleFactor - b->f) > 0.001f || x.current.fastHistory != b->fast ||
-                               x.current.bilinearEdges != b->bil || x.current.enabled != b->on;
+                               x.current.bilinearEdges != b->bil || x.current.enabled != b->on || x.current.fsrFlow != b->flow;
                     }, &before);
                 };
                 auto factorNow = [&]() { return st.current.upscaleFactor; };
@@ -908,6 +908,27 @@ int main(int argc, char **argv)
                 press(6);
                 CHECK(bil0 == 0 && bil1 == 1 && st.current.bilinearEdges == 0,
                       "Ctrl+F7 switches Bilinear edges on and off again (off by default: %d %d %d)", bil0, bil1, st.current.bilinearEdges);
+                // FSR 3 optical flow: Ctrl+F10, published so the app's switch follows; and the app's switch
+                const int32_t flow0 = st.current.fsrFlow;
+                press(9);
+                const int32_t flow1 = st.current.fsrFlow;
+                press(9);
+                CHECK(flow0 == 0 && flow1 == 1 && st.current.fsrFlow == 0,
+                      "Ctrl+F10 switches FSR 3 optical flow on and off again, and the status shows it (off by default: %d %d %d)",
+                      flow0, flow1, st.current.fsrFlow);
+                {
+                    int32_t flowApp[2] = {};
+                    for (int k = 0; k < 2; ++k) {
+                        s = st.current;
+                        s.fsrFlow = 1 - k;
+                        seq = WriteSettings(sh, s);
+                        WaitStatus(g, sh, st, [](const VuStatus &x, const void *p) { return (int32_t)x.appliedSeq == *(const int32_t *)p; },
+                                   &seq);
+                        flowApp[k] = st.current.fsrFlow;
+                    }
+                    CHECK(flowApp[0] == 1 && flowApp[1] == 0, "FSR 3 optical flow from the app switches on and off (%d %d)", flowApp[0],
+                          flowApp[1]);
+                }
 
                 // A shortcut pressed twice in quick succession while the app saves the settings file in
                 // between: the app mirrors each change and saves it a moment later, so the file lags a
@@ -940,6 +961,25 @@ int main(int argc, char **argv)
                 CHECK(bil2 == 0 && st.current.bilinearEdges == 0 && st.current.enabled == 1,
                       "Ctrl+F7 twice: off again, though the app saved the moment it was on (%d, then %d)", bil2,
                       st.current.bilinearEdges);
+                press(9);   // FSR 3 optical flow on
+                press(9);   // and off again before the app saved "fsr3"
+                WritePrivateProfileStringA("temporal", "opticalFlow", "fsr3", g_iniPath.c_str());
+                WritePrivateProfileStringA(nullptr, nullptr, nullptr, g_iniPath.c_str());
+                settle();
+                const int32_t flowLag = st.current.fsrFlow;
+                WritePrivateProfileStringA("temporal", "opticalFlow", "default", g_iniPath.c_str());
+                WritePrivateProfileStringA(nullptr, nullptr, nullptr, g_iniPath.c_str());
+                settle();
+                WritePrivateProfileStringA("temporal", "opticalFlow", "fsr3", g_iniPath.c_str());   // by hand
+                WritePrivateProfileStringA(nullptr, nullptr, nullptr, g_iniPath.c_str());
+                settle();
+                const int32_t flowEdit = st.current.fsrFlow;
+                WritePrivateProfileStringA("temporal", "opticalFlow", "default", g_iniPath.c_str());
+                WritePrivateProfileStringA(nullptr, nullptr, nullptr, g_iniPath.c_str());
+                settle();
+                CHECK(flowLag == 0 && flowEdit == 1 && st.current.fsrFlow == 0,
+                      "Ctrl+F10 twice: off again, though the app saved the moment it was on; opticalFlow edited by hand applies "
+                      "(%d, then %d %d)", flowLag, flowEdit, st.current.fsrFlow);
                 // an edit by hand still counts
                 WritePrivateProfileStringA("upscale", "debugTint", "1", g_iniPath.c_str());
                 WritePrivateProfileStringA("temporal", "bilinearEdges", "0", g_iniPath.c_str());

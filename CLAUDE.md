@@ -94,7 +94,7 @@ sh tools/shaders.sh           # after shader edits (runs Microsoft's compiler un
 
 | Script | What it does |
 |---|---|
-| `selftest.sh <dll> <dir> [deferred]` | The full self-test, the same as the release's `selftest\selftest.cmd`: 221 checks drawing directly, 223 with `deferred` (command lists, like SteamVR). Expect `0 failed`. Its performance section gives real GPU times only on Windows. `VRUPSCALE_TEST_ONLY=capture` (or `gaze`, `switch`, …) in the environment runs one test. |
+| `selftest.sh <dll> <dir> [deferred]` | The full self-test, the same as the release's `selftest\selftest.cmd`: 224 checks drawing directly, 226 with `deferred` (command lists, like SteamVR). Expect `0 failed`. Its performance section gives real GPU times only on Windows. `VRUPSCALE_TEST_ONLY=capture` (or `gaze`, `switch`, …) in the environment runs one test. |
 | `build-at.sh <commit> <out.dll>` | Builds `dxgi.dll` at any commit in a temporary worktree: the "before" side of an A/B. |
 | `run.sh <dll> <dir>` | The A/B variants (v1–v14 scaled, u1–u3 at 1×, w1/w3/w8/x1 with `opticalFlow=fsr3`). Writes every frame of both eyes as raw RGBA. Options: `VARIANTS="v1 v3 v8 u1"`, `NOTIME=1`, `STATS=1` (per-pass GPU ms), `TOGA=n TOGB=n` (Ctrl+F10 before frame n), `W H FACTOR FRAMES MOTION`. |
 | `cmp.py <dirA>[:tag] <dirB>[:tag] [-v]` | Compares two runs per variant: IDENTICAL, or the differing values and PSNR. Exits 0 only if everything is identical. On Windows run it as `python tools/ab/cmp.py`. |
@@ -202,7 +202,7 @@ Adding a temporal pass touches:
 
 ## Open: the FSR 3 optical flow experiment (`dev` 0bfbb15)
 
-`[temporal] opticalFlow=fsr3` (Ctrl+F10 in VR switches it, and each switch restarts the history) replaces SEARCH with a port of FSR 3's optical flow. The source is the AMD FidelityFX SDK's `framegeneration/fsr3` `ffx_opticalflow_*` files: search, filter, scale. The port:
+`[temporal] opticalFlow=fsr3` (the app's **FSR 3 optical flow** switch in the Temporal card, or Ctrl+F10 in VR; each switch restarts the history) replaces SEARCH with a port of FSR 3's optical flow. The source is the AMD FidelityFX SDK's `framegeneration/fsr3` `ffx_opticalflow_*` files: search, filter, scale. The port:
 - **Levels:** our L1–L7 (L1 = FSR 3's level 0). L5–L7 are built only for it, and each level is limited to the work area.
 - **Per level, from the top:**
   - OFSEARCH: 8×8 blocks, ±8 px SAD search around the upscaled vector from the level above, with FSR 3's top-left-bias fix and its zero-motion fallback at L1.
@@ -238,8 +238,8 @@ GPU cost in the harness (RTX 3090, self-test performance section, area 0.6, GPU 
 LK, global fit and refine don't change. The search cost grows roughly with the pixel count, which suggests about 1 ms per eye at 4572² (not measured).
 
 What happens next depends on the answer:
-- **If kept:** decide whether it becomes the default or an app option, add a CHANGELOG entry, and consider `msad4` (FSR 3's default path; on NVIDIA it's emulated anyway).
-- **If rejected:** revert 0bfbb15, which takes its README lines and licence file with it.
+- **If kept:** decide whether it becomes the default (it has had an app switch since 2026-11-27, and a CHANGELOG line in 0.7.0), and consider `msad4` (FSR 3's default path; on NVIDIA it's emulated anyway).
+- **If rejected:** revert 0bfbb15, which takes its README lines and licence file with it, and the commit "FSR 3 optical flow: a switch in the app" (the switch, the channel's `fsrFlow` and the app saving `opticalFlow`). Drop its CHANGELOG line.
 
 Not tried yet: a temporal predictor for the top level, and robustness to extreme motion.
 

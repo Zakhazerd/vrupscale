@@ -1386,8 +1386,6 @@ void PollHotkeys()
 // The settings file as read (path), applied. merge: the file changed on its own (the app saved it, or
 // an edit by hand), so it is taken field by field against what is running (ControlMergeFile);
 // otherwise (asked to, or another file) as it is.
-bool g_fileFsrFlow = false;   // [temporal] opticalFlow as last read from the file (the app does not save it)
-
 void ApplyFileConfig(Config &nc, bool found, bool merge, const std::wstring &path)
 {
     LOGI("config: settings file %ls%s", path.c_str(), found ? "" : " (missing: defaults)");
@@ -1400,9 +1398,7 @@ void ApplyFileConfig(Config &nc, bool found, bool merge, const std::wstring &pat
         char kept[192];
         if (ControlMergeFile(nc, cur, kept, sizeof(kept)) > 0)
             LOGI("config: the file holds an earlier value of %s (saved after it changed again): keeping the current one", kept);
-        if (nc.fsrFlow == g_fileFsrFlow) nc.fsrFlow = cur.fsrFlow;   // not changed in the file: Ctrl+F10's stays
     }
-    g_fileFsrFlow = fromFile.fsrFlow;
     ControlFileRead(fromFile);
     ApplyConfig(nc, "the settings file");
     PrintConfig(nc);

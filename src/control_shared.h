@@ -120,7 +120,9 @@ typedef struct VuSettings {
                                   // older app = off)
     int32_t translate;            // [translate] 1 = the DLL hands the app pictures of where the user looks (VuCapture),
                                   // which the app reads text from and translates (layout 5)
-    int32_t reserved[11];
+    int32_t fsrFlow;              // [temporal] opticalFlow: 1 = FSR 3's optical flow (an experiment, since 0.7.0; 0 from
+                                  // an older app = the default flow)
+    int32_t reserved[10];
 } VuSettings;
 
 typedef struct VuTexInfo {
