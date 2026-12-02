@@ -99,6 +99,7 @@ sh tools/shaders.sh           # after shader edits (runs Microsoft's compiler un
 | `run.sh <dll> <dir>` | The A/B variants (v1–v14 scaled, u1–u3 at 1×, w1/w3/w8/x1 with `opticalFlow=fsr3`). Writes every frame of both eyes as raw RGBA. Options: `VARIANTS="v1 v3 v8 u1"`, `NOTIME=1`, `STATS=1` (per-pass GPU ms), `TOGA=n TOGB=n` (Ctrl+F10 before frame n), `W H FACTOR FRAMES MOTION`. |
 | `cmp.py <dirA>[:tag] <dirB>[:tag] [-v]` | Compares two runs per variant: IDENTICAL, or the differing values and PSNR. Exits 0 only if everything is identical. On Windows run it as `python tools/ab/cmp.py`. |
 | `quality.sh <dll> <dir> ["extra settings"]` | The quality table: FSR 1 vs temporal against ground truth per region (background, grating, trail, object, whole, steadiness), plus flow error against the true motion. `MOTION=40` is fast and `100` very fast and jerky. `W=1000 H=1100 FACTOR=1.0 FRAMES=16` is closer to a headset. `FULL=1` adds all the quality checks. |
+| `depth.sh <dll> <dir> ["extra settings"]` | The depth-from-alpha table (see "Open: depth from alpha"): a depth scene (panels at four distances in front of the world, the head moving sideways as well as turning, 8-bit inverse depth in alpha) through FSR 1, temporal, and temporal with `depth=alpha`, per region (far, near, edges, revealed, object, steadiness), plus each layer's per-cell motion error and confidence. `PARALLAX=1` (sideways movement; 0 none), `MOTION`, `W H FACTOR FRAMES`. |
 | `translate.sh <dll> <dir>` | Translation end to end, Windows only (it needs Windows' English OCR): the harness shows signs with text in stereo, `build/vrupscale.exe` reads them against the OpenVR stub and `test/fake_deepl.py`, and `translate_check.py` checks what was sent, drawn and placed: 26 checks. `VRUPSCALE_TEST_TEXT_SCENE=unsteady` in the environment shows the unsteady scene instead (four signs read differently, or not at all, from one capture to the next; each text must reach DeepL once and its label must stay): 20 checks. Options: `FACTOR=1.3`, `HEAD="x y z yaw"`, `VRUPSCALE_TEST_DEFERRED=1`. Needs `CC` for the stub and `python3`. Put `<dir>` on C: (the scratchpad): on F: the logs' writes stall for up to 1.5 s now and then, which fails its timing checks. It refuses to start (exit 2) while any vrupscale.exe is open: the app runs as one instance, so the test's copy would quit at once. If its copy doesn't close when asked, it kills that one by its Windows process id. (Until 2026-11-19 it ran anyway and killed every vrupscale.exe, which closed the owner's open app once.) |
 | `speech.sh <dir>` | Speech captions end to end, Windows only: a sound file stands in for VRChat's sound, `test/fake_speech.py` for the speech runtime (it "hears" a short conversation in it), `test/fake_deepl.py` for DeepL and the OpenVR stub for SteamVR; `speech_check.py` checks what the app sent, asked and showed: 19 checks. Needs `build/vrupscale.exe`, `CC` for the stub and `python3`; no model and no runtime. Put `<dir>` on C:. Like `translate.sh` it refuses to start while a vrupscale.exe is open. |
 
@@ -248,6 +249,46 @@ What happens next depends on the answer:
 - **If rejected:** revert 0bfbb15, which takes its README lines and licence file with it, and the commit "FSR 3 optical flow: a switch in the app" (the switch, the channel's `fsrFlow` and the app saving `opticalFlow`). Drop its CHANGELOG line.
 
 Not tried yet: a temporal predictor for the top level, and robustness to extreme motion.
+
+## Open: depth from alpha (`[temporal] depth=alpha`, an experiment, harness only)
+
+Where it comes from (2026-12-02): another VRChat user described on Twitter (the code is private) an avatar shader, seen by its wearer alone, that writes depth into the eye texture's alpha, and masks beside it (with a light of the avatar's and one more shader). A program outside VRChat decodes it, makes motion vectors from it for DLSS, and reprojects by it. The question was whether our TAA (or FSR 3's upscaler, whose source is MIT in the FidelityFX SDK, like FSR 2's) could use the same. Nothing is loaded into VRChat's process: an avatar shader is content VRChat runs itself, so the EAC rule doesn't apply; the cost is that it works only while the user wears an avatar with the shader.
+
+What it does, with the source's alpha read as each pixel's inverse depth w (anything proportional to 1/distance: the scale cancels in the motion model, so near and far planes are not needed; VRChat can force them anyway, and then Unity's reversed-Z depth is itself about near/distance):
+- **GLOBAL** (`TP_GLOBAL`, `DEPTH=1`): nine parameters instead of six. The affine model (turning) plus w·(tx, ty) and w·tz·(distance from the centre), fitted together (29 sums, a 9×9 solve with pivoting in one thread, a small ridge so a flat depth leaves the translation at 0). tx, ty, tz go to `Model` at +32.
+- **REFINE**: the global model at the cell centre's own depth.
+- **ACCUM**: a pixel whose nearest L2 cell follows the global model takes the model's motion at its own depth (the nearest input pixel's). A second history (`dhist[2]`, R16F, region size, ping-ponged with `hist`, made only when the setting is on) holds the depth each history pixel was made at; if none of the four history pixels round the reprojected point is within 10% (+2.5/255) of this pixel's depth, the history there was something else and is dropped (disocclusion).
+- Off (the default), the passes and their output are unchanged (see below). The setting is file-only (not in the app or the channel); changing it re-plans the streams.
+
+The harness scene (`VRUPSCALE_TEST_ONLY=depth`, `test/depth_test.inc`, `SceneAtD` in `temporal_tests.inc`): the world as background (w 0.1) and four panels with brick-and-speckle textures (w 0.45, 0.7, 1.1, 1.6) in front of it, the moving object at w 0.8, eye 1's disparity 64·w px, the head moving sideways by (0.5 ± 0.9, 0.15 ± 0.6)·`PARALLAX` px at w = 1 per frame as well as turning. Regions are exact: a pixel is "revealed" if its point was behind something nearer in any of the last 4 frames.
+
+Measured (RTX 3090, 2026-12-02, PSNR in dB, temporal → with depth; 400×440 → 520×572 at 1.3, 24 frames, unless noted):
+
+| Case | far | near | edges | revealed | object | whole | steadiness |
+|---|---|---|---|---|---|---|---|
+| ×1, Motion tolerance 0.3 (default) | 22.56 → 23.74 | 21.72 → 21.81 | 22.54 → 22.83 | 21.20 → 21.63 | 20.55 → 20.55 | 22.18 → 22.82 | 23.95 → 24.36 |
+| ×4, 0.3 | 22.23 → 22.85 | 21.48 → 21.53 | 22.71 → 22.92 | 21.72 → 22.35 | 20.55 → 20.59 | 21.91 → 22.28 | 23.18 → 23.64 |
+| ×1, 0.9 (the owner's) | 21.93 → 23.89 | 21.17 → 22.28 | 20.71 → 21.94 | 20.58 → 21.49 | 20.21 → 20.24 | 21.54 → 23.04 | 24.39 → 25.91 |
+| ×4, 0.9 | 21.61 → 22.56 | 21.01 → 21.68 | 20.87 → 21.99 | 21.16 → 22.13 | 19.71 → 20.05 | 21.30 → 22.14 | 23.33 → 24.96 |
+| ×0 (no parallax), 0.3 | 23.84 → 23.86 | 21.71 → 21.71 | 23.11 → 23.10 | 21.82 → 21.83 | 20.53 → 20.53 | 22.83 → 22.84 | 24.73 → 24.73 |
+| 1000×1100 at 1×, ×2, 0.3 | 42.10 → 43.05 | 33.71 → 33.79 | 34.79 → 35.17 | 39.71 → 40.00 | 36.83 → 36.90 | 36.90 → 37.14 | 39.69 → 40.19 |
+| 1000×1100 at 1×, ×2, 0.9 | 38.26 → 43.30 | 29.12 → 31.35 | 26.57 → 29.18 | 35.51 → 38.79 | 32.56 → **25.05** | 32.22 → 34.69 | 31.40 → 33.61 |
+
+FSR 1 for reference: 23.06 far / 22.27 whole at ×1, 22.80 / 22.06 at ×4, 39.79 / 34.22 on the large scene. Without depth, parallax pulls the affine model off (the panels are 36% of the picture), and temporal falls behind FSR 1 on the far background; at tolerance 0.9 more so (smearing).
+
+The motion itself (per L2 cell against the true motion, cells away from edges): far background 0.63 → 0.19 px at ×1, 1.78 → 0.48 px at ×4 (cells on the global model: 2.09 → 0.22); panels 0.34 → 0.11 and 0.54 → 0.16. The rest of the far error at ×4 is the 4% of cells that switched to a local motion. At the default Motion tolerance the panels' confidence stays at 0.08–0.12 with depth too: their speckle is finer than an input pixel and doesn't match from frame to frame even with exact motion, so 0.3 rejects it; that is why near gains little there.
+
+GPU cost (self-test performance section, area 0.6, per eye; the test's alpha is flat, so this is the cost, not the quality): 0.295 → 0.459 ms at 1561², 0.63 → 1.0–1.27 ms at 2756². Nearly all of it is GLOBAL (0.025 → 0.170 ms at 1561²): one thread solves the 9×9 system four times with indexed arrays (local memory), and 29 sums are reduced instead of 13. Not optimised; the system's block structure (x and y blocks of 4 joined only by tz) would allow a closed form. ACCUM 0.075 → 0.087.
+
+Problems found, not solved:
+- **Moving things at a high Motion tolerance.** On the large scene at 0.9 the object fell from 32.56 to 25.05 dB: more of its cells follow the head model at the object's own depth, and the depth check can't see wrong motion inside an object (the history there has the object's depth too). Depth says nothing about things that move on their own; something has to tell them apart (the user's own avatar via a mask, as the Twitter user does, or the local search winning more easily where the model's residual is high).
+- **Edges at 0.9** stay well under FSR 1 (29.18 against 34.75 on the large scene).
+- With FXAA before the upscale, the passes read FXAA's copy; whether it keeps alpha was not checked.
+
+Not tried or not verified:
+- Anything in VRChat: the shader (depth only into the VR eye cameras, not mirrors or VRChat's cameras, local only, a marker so the DLL knows the alpha holds depth this frame), what a depth texture costs VRChat in heavy worlds (usually a depth light: the scene drawn once more), and whether the alpha survives worlds with post-processing. VRChat's eye textures are R8G8B8A8_UNORM_SRGB (the headset log), so 8 bits of alpha; 1/distance spends them where parallax is.
+- The dilated depth at edges (the nearest surface of the 3×3, as FSR 2 does) instead of the nearest input pixel's.
+- FSR 3's upscaler fed with this depth and these motion vectors.
 
 ## Open: the gaze read the right way up (`dev`, not released, not tried in a headset)
 

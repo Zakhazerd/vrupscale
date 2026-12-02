@@ -106,7 +106,8 @@ static_assert(A_DOWN5 == 17 && A_OFS1 == 20 && A_OFF1 == 27 && A_OFU2 == 34, "mu
 constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OUTER = 16, SHAPE_MARGIN = 32, SHAPE_LOCAL = 64,
                    SHAPE_FXPRE = 128, SHAPE_FXPOST = 256,   // FXAA before / after the upscale
                    SHAPE_SHARPHIST = 512,                    // Lanczos-3 history resampling
-                   SHAPE_FSRFLOW = 1024;                     // FSR 3's optical flow in place of SEARCH
+                   SHAPE_FSRFLOW = 1024,                     // FSR 3's optical flow in place of SEARCH
+                   SHAPE_DEPTH = 2048;                       // [temporal] depth=alpha: the depth variants, and the depth history
 constexpr UINT TF_TINT = 1, TF_FORCE = 2, TF_RESET = 4, TF_PROBE = 8, TF_PRIME = 16, TF_BILINEAR = 32, TF_MARGIN = 64,
                TF_SHARPOUT = 128;
 constexpr UINT kStateBytes = 64;
@@ -166,6 +167,7 @@ public:
     int side = -1;                 // which eye it shows (StreamSide), as of its last run
     OutSig sig;
     Tex cur[8], prev[8], pack[4], flow4, flowLoc, flow2, flowPrev, hist[2];   // cur/prev [0] unused
+    Tex dhist[2];   // [temporal] depth=alpha: the depth each history pixel was made at (beside hist; made only then)
     Tex ofT1[7], ofT2[7];   // FSR 3's flow, level 1..7's vectors (8x8-pixel blocks): the prediction, then the
                             // filtered result | the search's result
     Buf fp, state, ctrl, args, model;
@@ -198,6 +200,8 @@ protected:
         flowPrev.Drop();
         model.Drop();
         hist[0].Drop();
+        dhist[0].Drop();
+        dhist[1].Drop();
         hist[1].Drop();
         fp.Drop();
         state.Drop();
@@ -402,6 +406,9 @@ Stream *CreateStream(DevState *ds, const TexState *ts, UINT count, const OutSig 
          CreateRaw(dev, s->fp, 16, false, false) && CreateRaw(dev, s->state, kStateBytes, false, false) &&
          CreateRaw(dev, s->ctrl, 16, true, false) && CreateRaw(dev, s->args, A_COUNT * 12, false, true) &&
          CreateStaging(dev, s->staging) && CreateStaging(dev, s->debugStaging);
+    if (ok && g_cfg.depthAlpha)
+        ok = CreateTex(dev, s->dhist[0], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b) &&
+             CreateTex(dev, s->dhist[1], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b);
     if (!ok) {
         LOGE("temporal: could not allocate a %ux%u x%u -> %ux%u history (out of video memory?); using FSR 1",
              s->w, s->h, count, s->outW, s->outH);
@@ -1156,7 +1163,7 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
     r.shape = (uint32_t)x | (sharp > 0.0f ? SHAPE_RCAS : 0u) | (sharpOut ? SHAPE_SHARPOUT : 0u) |
               ((s->foveated || !geo.full) ? SHAPE_OUTER : 0u) | (!geo.full ? SHAPE_MARGIN : 0u) |
               (g_cfg.localTrust > 0.0f ? SHAPE_LOCAL : 0u) | (g_cfg.sharpHistory ? SHAPE_SHARPHIST : 0u) |
-              (g_cfg.fsrFlow ? SHAPE_FSRFLOW : 0u);
+              (g_cfg.fsrFlow ? SHAPE_FSRFLOW : 0u) | (g_cfg.depthAlpha && s->dhist[0].tex ? SHAPE_DEPTH : 0u);
     const int fx = EnsureFxaa(ds, ts, g_cfg.fxaa);
     if (fx == kFxaaBefore) r.shape |= SHAPE_FXPRE;
     if (fx == kFxaaAfter) r.shape |= SHAPE_FXPOST;
@@ -1268,23 +1275,35 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
                { s->prev[1].uav.Get(), s->prev[2].uav.Get(), s->prev[3].uav.Get(), s->prev[4].uav.Get(), s->flowPrev.uav.Get() });
         Indirect(SH_T_COPY, A_COPY);
     };
-    BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get() }, { s->model.uav.Get() });
-    Indirect(SH_T_GLOBAL, A_GLOBAL);
+    const bool depth = (r.shape & SHAPE_DEPTH) != 0;
+    BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), depth ? src : nullptr }, { s->model.uav.Get() });
+    Indirect(depth ? SH_T_GLOBAL_D : SH_T_GLOBAL, A_GLOBAL);
     if (overlap) Outer();
     Mark();
     BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
-                  s->ctrl.srv.Get() },
+                  s->ctrl.srv.Get(), depth ? src : nullptr },
            { s->flow2.uav.Get() });
-    Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE : SH_T_REFINE_G, A_REFINE);
+    if (depth) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_D : SH_T_REFINE_G_D, A_REFINE);
+    else Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE : SH_T_REFINE_G, A_REFINE);
     Mark();
 
     // 5. accumulate into whichever history is not current (the GPU knows which)
     if (overlap) CopyPyramid();   // (nothing after this reads the previous pyramid)
-    const int accShader = ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3_X0 : SH_T_ACCUM_X0) + x;
-    BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[0].srv.Get(), s->ctrl.srv.Get() }, { s->hist[1].uav.Get() });
-    Indirect(accShader, A_ACC01);
-    BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[1].srv.Get(), s->ctrl.srv.Get() }, { s->hist[0].uav.Get() });
-    Indirect(accShader, A_ACC10);
+    if (depth) {   // the depth history goes with the colour history, the same way round
+        const int accShader = ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3D_X0 : SH_T_ACCUMD_X0) + x;
+        BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[0].srv.Get(), s->ctrl.srv.Get(), s->model.srv.Get(), s->dhist[0].srv.Get() },
+               { s->hist[1].uav.Get(), s->dhist[1].uav.Get() });
+        Indirect(accShader, A_ACC01);
+        BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[1].srv.Get(), s->ctrl.srv.Get(), s->model.srv.Get(), s->dhist[1].srv.Get() },
+               { s->hist[0].uav.Get(), s->dhist[0].uav.Get() });
+        Indirect(accShader, A_ACC10);
+    } else {
+        const int accShader = ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3_X0 : SH_T_ACCUM_X0) + x;
+        BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[0].srv.Get(), s->ctrl.srv.Get() }, { s->hist[1].uav.Get() });
+        Indirect(accShader, A_ACC01);
+        BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[1].srv.Get(), s->ctrl.srv.Get() }, { s->hist[0].uav.Get() });
+        Indirect(accShader, A_ACC10);
+    }
     Mark();
 
     // 6. output into this texture's proxy (RCAS or copy)

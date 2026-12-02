@@ -119,6 +119,10 @@ struct Config {
     bool bilinearEdges = false;      // outside temporalArea: bilinear instead of Catmull-Rom (cheaper, softer)
     bool fsrFlow = false;            // opticalFlow=fsr3 (an experiment; the app's FSR 3 optical flow switch): FSR 3's
                                      // block-matching flow in place of the coarse search (where Lucas-Kanade starts from)
+    bool depthAlpha = false;         // depth=alpha (an experiment): the eye texture's alpha holds each pixel's inverse depth
+                                     // (anything proportional to 1/distance), as a VRChat avatar shader could write it: head
+                                     // movement with parallax in the global fit, each pixel's motion from its own depth, and
+                                     // history dropped where the depth it was made at doesn't match (something was in front)
 
     // [eyes] eye tracking (Bigscreen Beyond 2e)
     bool gazeFollow = false;         // the temporal area follows the gaze

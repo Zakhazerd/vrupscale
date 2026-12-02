@@ -165,6 +165,7 @@ static World MakeWorld(int w, int h)
 struct SceneFrame {
     float ox, oy;       // camera offset, input px
     float objX, objY;   // object top-left, input px (screen space)
+    float tx = 0, ty = 0;   // depth scene only: the head's sideways and upward movement (input px of shift at w = 1)
 };
 static const float kObjSize = 64.0f;
 static const float kDisparityBg = 6.4f, kDisparityObj = 9.1f;   // eye 1 offsets, input px
@@ -179,8 +180,87 @@ static V3 ObjectColor(float u, float v)   // object-local, input px
     return c;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Depth scene (VRUPSCALE_TEST_ONLY=depth, depth_test.inc): the world as a far background, panels at
+// several distances in front of it, and the moving object, with the head moving sideways as well as
+// turning, so that nearer things move further (parallax) and uncover what is behind them. Each
+// pixel's inverse depth w (1/m) at its centre goes into alpha as w / kWMax, 8 bits, the way an
+// avatar shader could write it into VRChat's eye textures. Off: the scene above, unchanged.
+struct DepthLayer {
+    float x0, y0, x1, y1;   // the panel, as fractions of the input size (where it starts out on screen)
+    float w;                // inverse depth, 1/m
+    float brick;            // its texture: bricks this wide (input px), half as high, with fine speckle
+    V3 tint;
+};
+static bool g_depthScene = false;
+static float g_depthW = 400, g_depthH = 440;   // the input size the panels are placed in
+static const float kWMax = 2.0f, kWBg = 0.1f, kWObj = 0.8f;
+static const float kStereoPx = 64.0f;          // eye 1's disparity per unit of w (input px): 6.4 for the background, as before
+static const DepthLayer kLayers[] = {
+    { 0.12f, 0.08f, 0.36f, 0.75f, 0.45f, 7.0f, { 0.55f, 0.65f, 0.85f } },    // a panel about 2.2 m away
+    { 0.55f, 0.18f, 0.68f, 0.96f, 1.10f, 5.0f, { 0.85f, 0.60f, 0.45f } },    // a post, 0.9 m
+    { 0.72f, 0.42f, 1.02f, 0.66f, 0.70f, 9.0f, { 0.60f, 0.80f, 0.55f } },    // a box, 1.4 m
+    { 0.25f, 0.78f, 0.82f, 0.88f, 1.60f, 6.0f, { 0.85f, 0.80f, 0.50f } },    // a rail, 0.6 m
+};
+
+static float Hash01(int x, int y, int k)
+{
+    uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ (uint32_t)k * 83492791u;
+    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+    return (h & 0xffffff) * (1.0f / 16777216.0f);
+}
+
+// A panel's texture at panel point (lx, ly): bricks with dark mortar, each its own shade, and speckle
+// finer than an input pixel (as fine detail in a game is).
+static V3 PanelColor(int i, float lx, float ly)
+{
+    const DepthLayer &L = kLayers[i];
+    const float bw = L.brick, bh = 0.5f * L.brick;
+    const int row = (int)floorf(ly / bh);
+    const float x = lx + ((row & 1) ? 0.5f * bw : 0.0f);
+    const int col = (int)floorf(x / bw);
+    const float bx = x - col * bw, by = ly - row * bh;
+    if (bx < 0.8f || by < 0.8f) return { 0.12f, 0.11f, 0.10f };
+    const float s = 0.55f + 0.45f * Hash01(col, row, i) + 0.25f * (Hash01((int)floorf(lx * 1.6f), (int)floorf(ly * 1.6f), i + 7) - 0.5f);
+    return { fminf(1.0f, L.tint.r * s), fminf(1.0f, L.tint.g * s), fminf(1.0f, L.tint.b * s) };
+}
+static const int kLayerCount = (int)(sizeof(kLayers) / sizeof(kLayers[0]));   // ids: 0 background, 1.. panels, then the object
+static const int kObjId = kLayerCount + 1;
+
+static float LayerW(int id) { return id == 0 ? kWBg : (id <= kLayerCount ? kLayers[id - 1].w : kWObj); }
+
+// The colour at screen point (sx, sy) of the depth scene; its w and layer id.
+static V3 SceneAtD(const World &Wd, const SceneFrame &f, int eye, float sx, float sy, float *wOut, int *idOut)
+{
+    const float st = eye ? kStereoPx : 0.0f;
+    int id = 0;
+    float w = kWBg;
+    V3 c = {};
+    {   // the moving object: screen space, moving on its own
+        float u = sx - (f.objX + st * kWObj), v = sy - f.objY;
+        if (u >= 0 && v >= 0 && u < kObjSize && v < kObjSize) { id = kObjId; w = kWObj; c = ObjectColor(u, v); }
+    }
+    for (int i = 0; i < kLayerCount; ++i) {   // the nearest wins
+        const DepthLayer &L = kLayers[i];
+        if (L.w <= w) continue;
+        // a point of the panel keeps its panel coordinate: screen + turn + (head movement + eye) * w
+        const float lx = sx + (f.ox - 40.0f) + (f.tx + st) * L.w, ly = sy + (f.oy - 30.0f) + f.ty * L.w;
+        const float x0 = L.x0 * g_depthW, y0 = L.y0 * g_depthH, x1 = L.x1 * g_depthW, y1 = L.y1 * g_depthH;
+        if (lx < x0 || ly < y0 || lx >= x1 || ly >= y1) continue;
+        c = PanelColor(i, lx - x0, ly - y0);
+        if (fminf(fminf(lx - x0, x1 - lx), fminf(ly - y0, y1 - ly)) < 1.5f) c = { 0.05f, 0.05f, 0.06f };   // a dark outline
+        id = i + 1;
+        w = L.w;
+    }
+    if (id == 0) c = Wd.At((sx + f.ox + (f.tx + st) * kWBg) * kWorldScale, (sy + f.oy + f.ty * kWBg) * kWorldScale);
+    if (wOut) *wOut = w;
+    if (idOut) *idOut = id;
+    return c;
+}
+
 static V3 SceneAt(const World &Wd, const SceneFrame &f, int eye, float sx, float sy)
 {
+    if (g_depthScene) return SceneAtD(Wd, f, eye, sx, sy, nullptr, nullptr);
     float ox = eye ? kDisparityObj : 0.0f;
     float u = sx - (f.objX + ox), v = sy - f.objY;
     if (u >= 0 && v >= 0 && u < kObjSize && v < kObjSize) return ObjectColor(u, v);
@@ -204,6 +284,11 @@ static Image RenderScene(const World &Wd, const SceneFrame &f, int eye, int w, i
                 }
             float *p = im.at(x, y);
             p[0] = r / 16; p[1] = g / 16; p[2] = b / 16; p[3] = 1.0f;
+            if (g_depthScene) {   // the depth at the pixel's centre, as a depth buffer holds it
+                float w = kWBg;
+                SceneAtD(Wd, f, eye, (x + 0.5f) * scale, (y + 0.5f) * scale, &w, nullptr);
+                p[3] = w / kWMax;
+            }
         }
     return Quantize8(im);
 }
@@ -435,6 +520,11 @@ static Sequence MakeSequence(const World &Wd, int w, int h, int ow, int oh, int 
             cur.oy += (0.13f + 0.45f * rng.N()) * k;
             cur.objX += 3.3f;                    // object moves on its own
             cur.objY -= 1.7f;
+            if (g_depthScene) {   // the head also moves sideways: VRUPSCALE_TEST_PARALLAX scales it
+                static const float kt = EnvStr("VRUPSCALE_TEST_PARALLAX")[0] ? (float)atof(EnvStr("VRUPSCALE_TEST_PARALLAX")) : 1.0f;
+                cur.tx += (0.5f + 0.9f * rng.N()) * kt;
+                cur.ty += (0.15f + 0.6f * rng.N()) * kt;
+            }
         }
     }
     const float r = (float)w / (float)ow;
@@ -2380,6 +2470,7 @@ static void RunAbDump(Gfx &g, const Sequence &mov, const char *iniBase, const ch
 }
 
 #include "capture_test.inc"
+#include "depth_test.inc"
 
 static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, bool sharedOk, bool qualityOnly)
 {
@@ -2405,6 +2496,10 @@ static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, 
 
     printf("[temporal: building test scene]\n");
     World world = MakeWorld(2200, 2000);
+    if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "depth") == 0) {   // depth from alpha (tools/ab/depth.sh)
+        RunDepthTest(g, world, tIniBase, reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
+        return;
+    }
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "switch") == 0) {   // one test alone (while working on it)
         RunResolutionSwitchTest(g, world, tIniBase, reqShared, F, misc);
         return;

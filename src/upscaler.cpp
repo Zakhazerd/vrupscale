@@ -1616,7 +1616,8 @@ void ApplyConfig(const Config &nc, const char *source)
                         !SameSizes(old.excludeSizes, nc.excludeSizes) || old.requireShared != nc.requireShared ||
                         old.followCopies != nc.followCopies || old.maxArraySize != nc.maxArraySize ||
                         old.maxStreams != nc.maxStreams || old.linkPools != nc.linkPools || old.linkGapMs != nc.linkGapMs ||
-                        RegionArea(old) != RegionArea(nc) || old.detectContent != nc.detectContent;
+                        RegionArea(old) != RegionArea(nc) || old.detectContent != nc.detectContent ||
+                        old.depthAlpha != nc.depthAlpha;   // (depth=alpha: its streams keep a depth history)
     AcquireSRWLockExclusive(&g_cfgLock);
     g_cfg = nc;
     g_cfg.active = old.active;   // read once at startup

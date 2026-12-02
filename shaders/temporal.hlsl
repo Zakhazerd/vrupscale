@@ -100,6 +100,9 @@
 #ifndef SHARPHIST    // ACCUM: 1 = Lanczos-3 history resampling ([temporal] sharpHistory), 0 = Catmull-Rom (its own
 #define SHARPHIST 0  // variant: the other's registers would cost the default occupancy)
 #endif
+#ifndef DEPTH        // GLOBAL, REFINE, ACCUM: 1 = [temporal] depth=alpha (the source's alpha is each pixel's inverse depth)
+#define DEPTH 0
+#endif
 
 #define A_GPU 1
 #define A_HLSL 1
@@ -787,9 +790,185 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
 // parallax and aliased patches.
 Texture2DArray<float4> FlowLoc : register(t0);
 ByteAddressBuffer      Ctrl : register(t1);
-RWByteAddressBuffer    Model : register(u0);   // per slice, 64 B: a0..a5, weight, inliers, prev a0..a5
+RWByteAddressBuffer    Model : register(u0);   // per slice, 64 B: a0..a5, weight, inliers; with DEPTH tx, ty, tz at 32
 
 #define GT 256
+
+#if DEPTH
+// [temporal] depth=alpha: the source's alpha holds each pixel's inverse depth w (anything proportional
+// to 1/distance). Moving sideways, up or forward, the head moves each point by w times (tx, ty), plus
+// w times tz away from the centre; turning moves it about affinely, as without depth. All nine
+// parameters are fitted together, so that near things no longer pull the turn off.
+Texture2DArray<float4> Src : register(t2);
+
+groupshared float gs[29][GT];
+groupshared float gp[9];    // a0 a1 a2 tx | a3 a4 a5 ty | tz
+
+float SrcDepth(float2 c0, uint z)
+{
+    int2 p = clamp(int2(floor(c0 + 0.5)), 0, int2(Size01.xy) - 1);
+    return Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).a;
+}
+
+[numthreads(GT, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint z = gid.z;
+    uint base = z * 64;
+    if (Ctrl.Load(0) != 0) {
+        if (gi < 16) Model.Store(base + gi * 4, 0u);
+        return;
+    }
+    uint gStep = max(Strides.y, 1u);
+    uint stride = max(Strides.x, 1u) * gStep;
+    uint cellsX = (LkCells.z + gStep - 1) / gStep, cellsY = (LkCells.w + gStep - 1) / gStep;
+    uint total = cellsX * cellsY;
+    uint perThread = (total + GT - 1) / GT;
+    float2 half0 = 0.5 * float2(Size01.xy);
+    const float aspect = half0.y / half0.x;   // (tz moves points by their distance from the centre, the same in x and y)
+    float2 prevLo = float2(UnpackOrg(Ctrl.Load(8))) * ScaleInfo.zw, prevHi = prevLo + float2(Region.zw) * ScaleInfo.zw;
+    prevLo -= float(Strides.w) - 48.0;
+    prevHi += float(Strides.w) - 48.0;
+    if (gi < 9) gp[gi] = 0.0;
+    GroupMemoryBarrierWithGroupSync();
+    const uint2 cStart = cellsX ? uint2(gi % cellsX, gi / cellsX) : uint2(0, 0);
+    const uint2 cStep = cellsX ? uint2(GT % cellsX, GT / cellsX) : uint2(0, 0);
+
+    [loop] for (uint it = 0; it < 4; ++it) {
+        // with b = (1, X, Y, w): b against b (10), against w*Xz and w*Yz (4 + 4), (w*Xz)^2 + (w*Yz)^2,
+        // the flow's x and y against b (4 + 4) and against (w*Xz, w*Yz), and the count
+        float4 bb0 = 0, bb1 = 0;   // (1,1) (1,X) (1,Y) (1,w) | (X,X) (X,Y) (X,w) (Y,Y)
+        float2 bb2 = 0;            // (Y,w) (w,w)
+        float4 bx = 0, by = 0, fx = 0, fy = 0;
+        float tt = 0, ft = 0, cnt = 0;
+        float a0 = gp[0], a1 = gp[1], a2 = gp[2], tx = gp[3], a3 = gp[4], a4 = gp[5], a5 = gp[6], ty = gp[7], tz = gp[8];
+        uint2 ce = cStart;
+        [loop] for (uint j0 = 0; j0 < perThread; j0 += 8) {
+            float4 fv[8];
+            float dv[8];
+            uint2 cv[8];
+            [unroll] for (uint k8 = 0; k8 < 8; ++k8) {
+                cv[k8] = LkCells.xy + ce * stride;
+                const bool has = gi + (j0 + k8) * GT < total;
+                fv[k8] = has ? FlowLoc.Load(int4(cv[k8], z, 0)) : 0.0;
+                dv[k8] = has ? SrcDepth((float2(cv[k8]) + 0.5) * 8.0 - 0.5, z) : 0.0;
+                ce += cStep;
+                if (ce.x >= cellsX) { ce.x -= cellsX; ce.y += 1u; }
+            }
+            [unroll] for (uint m8 = 0; m8 < 8; ++m8) {
+                uint i = gi + (j0 + m8) * GT;
+                uint2 cxy = cv[m8];
+                float4 f = fv[m8];
+                float w = dv[m8];
+                float2 c0 = (float2(cxy) + 0.5) * 8.0 - 0.5;
+                float X = (c0.x - half0.x) / half0.x, Y = (c0.y - half0.y) / half0.y;
+                float wX = w * X, wY = w * Y * aspect;
+                bool inside = i < total && all(cxy < Size23.zw) && all(c0 >= 12.0) && all(c0 <= float2(Size01.xy) - 13.0) &&
+                              all(c0 >= prevLo) && all(c0 <= prevHi);
+                float e = inside ? saturate(f.z * (1.0 / 2e-4)) : 0.0;
+                if (it > 0) {
+                    float2 r = f.xy - float2(a0 + a1 * X + a2 * Y + tx * w + tz * wX, a3 + a4 * X + a5 * Y + ty * w + tz * wY);
+                    float clipC = it == 1 ? 2.0 : (it == 2 ? 1.0 : 0.6);
+                    float u = length(r) / clipC;
+                    float t = saturate(1.0 - u * u);
+                    e *= t * t;
+                }
+                bb0 += e * float4(1.0, X, Y, w);
+                bb1 += e * float4(X * X, X * Y, X * w, Y * Y);
+                bb2 += e * float2(Y * w, w * w);
+                bx += e * wX * float4(1.0, X, Y, w);
+                by += e * wY * float4(1.0, X, Y, w);
+                tt += e * (wX * wX + wY * wY);
+                fx += e * f.x * float4(1.0, X, Y, w);
+                fy += e * f.y * float4(1.0, X, Y, w);
+                ft += e * (wX * f.x + wY * f.y);
+                cnt += inside ? 1.0 : 0.0;
+            }
+        }
+        gs[0][gi] = bb0.x; gs[1][gi] = bb0.y; gs[2][gi] = bb0.z; gs[3][gi] = bb0.w;
+        gs[4][gi] = bb1.x; gs[5][gi] = bb1.y; gs[6][gi] = bb1.z; gs[7][gi] = bb1.w;
+        gs[8][gi] = bb2.x; gs[9][gi] = bb2.y;
+        gs[10][gi] = bx.x; gs[11][gi] = bx.y; gs[12][gi] = bx.z; gs[13][gi] = bx.w;
+        gs[14][gi] = by.x; gs[15][gi] = by.y; gs[16][gi] = by.z; gs[17][gi] = by.w;
+        gs[18][gi] = tt;
+        gs[19][gi] = fx.x; gs[20][gi] = fx.y; gs[21][gi] = fx.z; gs[22][gi] = fx.w;
+        gs[23][gi] = fy.x; gs[24][gi] = fy.y; gs[25][gi] = fy.z; gs[26][gi] = fy.w;
+        gs[27][gi] = ft;
+        gs[28][gi] = cnt;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll] for (uint s = GT / 2; s > 0; s >>= 1) {
+            if (gi < s) {
+                [unroll] for (uint k3 = 0; k3 < 29; ++k3) gs[k3][gi] += gs[k3][gi + s];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (gi == 0) {
+            // the normal equations: x block (a0 a1 a2 tx), y block (a3 a4 a5 ty), both against b; tz joins them
+            float bm[10] = { gs[0][0], gs[1][0], gs[2][0], gs[3][0], gs[4][0], gs[5][0], gs[6][0], gs[7][0], gs[8][0], gs[9][0] };
+            // bb index of (i, j), i <= j, i, j in 0..3: 00 01 02 03 11 12 13 22 23 33
+            const uint bi[16] = { 0, 1, 2, 3, 1, 4, 5, 6, 2, 5, 7, 8, 3, 6, 8, 9 };
+            float A[9][10];
+            [unroll] for (uint r0 = 0; r0 < 9; ++r0)
+                [unroll] for (uint c1 = 0; c1 < 10; ++c1) A[r0][c1] = 0.0;
+            [unroll] for (uint i0 = 0; i0 < 4; ++i0) {
+                [unroll] for (uint j1 = 0; j1 < 4; ++j1) {
+                    A[i0][j1] = bm[bi[i0 * 4 + j1]];
+                    A[4 + i0][4 + j1] = bm[bi[i0 * 4 + j1]];
+                }
+                A[i0][8] = gs[10 + i0][0];
+                A[8][i0] = gs[10 + i0][0];
+                A[4 + i0][8] = gs[14 + i0][0];
+                A[8][4 + i0] = gs[14 + i0][0];
+                A[i0][9] = gs[19 + i0][0];
+                A[4 + i0][9] = gs[23 + i0][0];
+            }
+            A[8][8] = gs[18][0];
+            A[8][9] = gs[27][0];
+            float S = A[0][0];
+            float reg = 1e-3 * S + 1e-6;
+            A[1][1] += reg; A[2][2] += reg; A[5][5] += reg; A[6][6] += reg;
+            // translation: a small ridge of its own, so that a flat depth (or none) leaves it at 0
+            A[3][3] += 1e-3 * A[3][3] + 1e-6; A[7][7] += 1e-3 * A[7][7] + 1e-6; A[8][8] += 1e-3 * A[8][8] + 1e-6;
+            bool ok = S > 4.0;
+            // Gaussian elimination with partial pivoting
+            [loop] for (uint c = 0; c < 9 && ok; ++c) {
+                uint p = c;
+                float pv = abs(A[c][c]);
+                [loop] for (uint r1 = c + 1; r1 < 9; ++r1)
+                    if (abs(A[r1][c]) > pv) { pv = abs(A[r1][c]); p = r1; }
+                if (pv < 1e-9 * S) { ok = false; break; }
+                if (p != c)
+                    [loop] for (uint k = 0; k < 10; ++k) { float tmp = A[c][k]; A[c][k] = A[p][k]; A[p][k] = tmp; }
+                [loop] for (uint r2 = c + 1; r2 < 9; ++r2) {
+                    float m = A[r2][c] / A[c][c];
+                    [loop] for (uint k2 = c; k2 < 10; ++k2) A[r2][k2] -= m * A[c][k2];
+                }
+            }
+            if (ok) {
+                float xs[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                [loop] for (uint j3 = 0; j3 < 9; ++j3) {
+                    const uint r3 = 8 - j3;
+                    float acc = A[r3][9];
+                    [loop] for (uint k4 = 0; k4 < 9; ++k4) acc -= k4 > r3 ? A[r3][k4] * xs[k4] : 0.0;
+                    xs[r3] = acc / A[r3][r3];
+                }
+                [unroll] for (uint k5 = 0; k5 < 9; ++k5) gp[k5] = xs[k5];
+            } else if (S > 1e-3) {   // too little structure: translation only
+                [unroll] for (uint k6 = 0; k6 < 9; ++k6) gp[k6] = 0.0;
+                gp[0] = gs[19][0] / S;
+                gp[4] = gs[23][0] / S;
+            }
+            if (it == 3) {
+                Model.Store4(base, asuint(float4(gp[0], gp[1], gp[2], gp[4])));
+                Model.Store4(base + 16, asuint(float4(gp[5], gp[6], S, S / max(gs[28][0], 1.0))));
+                Model.Store3(base + 32, asuint(float3(gp[3], gp[7], gp[8])));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+#else
 groupshared float gs[13][GT];
 groupshared float gm[6];
 
@@ -901,6 +1080,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
 }
+#endif   // DEPTH
 
 // =============================================================================================
 #elif TPASS == TP_REFINE
@@ -915,6 +1095,9 @@ Texture2DArray<float4>   Pack1 : register(t3);
 Texture2DArray<float>    Prev1 : register(t4);
 ByteAddressBuffer        Ctrl : register(t5);
 RWTexture2DArray<float4> Flow2 : register(u0);     // dx, dy (L0 px), confidence, 1 = global
+#if DEPTH
+Texture2DArray<float4>   Src : register(t6);       // its alpha: inverse depth (the global model's parallax)
+#endif
 
 #define RR 2                                         // 5x5 window at L1
 
@@ -1001,6 +1184,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
     float2 half0 = 0.5 * float2(Size01.xy);
     float X = (c0.x - half0.x) / half0.x, Y = (c0.y - half0.y) / half0.y;
     float2 gv = float2(m0.x + m0.y * X + m0.z * Y, m0.w + m1.x * X + m1.y * Y);
+#if DEPTH
+    {   // the head's movement at this cell's depth
+        const float3 t = asfloat(Model.Load3(base + 32));
+        const int2 p = clamp(int2(floor(c0 + 0.5)), 0, int2(Size01.xy) - 1);
+        const float wd = Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), id.z + Misc.x, 0)).a;
+        gv += wd * (t.xy + t.z * float2(X, Y * (half0.y / half0.x)));
+    }
+#endif
 
     // window statistics (local contrast) for normalising residuals
     float s1 = 0, s2 = 0;
@@ -1109,6 +1300,28 @@ RWTexture2DArray<float4> HistOut : register(u0);
 
 #define TILE 20
 groupshared float3 sIn[TILE * TILE];
+
+#if DEPTH
+// [temporal] depth=alpha. Where the cells round a pixel follow the head (the global model), its own
+// depth gives its motion, so near and far things on either side of an edge each move their own way.
+// A second history holds the depth each history pixel was made at: history whose depth doesn't match
+// this pixel's was made of something else (what was in front of this point then), and is dropped.
+ByteAddressBuffer          Model : register(t4);
+Texture2DArray<float>      DHist : register(t5);
+RWTexture2DArray<float>    DHistOut : register(u1);
+groupshared float sD[TILE * TILE];
+
+float2 ModelFlow(float2 u, float w, uint z)   // u: input px
+{
+    const uint base = z * 64;
+    const float4 m0 = asfloat(Model.Load4(base));
+    const float2 m1 = asfloat(Model.Load2(base + 16));
+    const float3 t = asfloat(Model.Load3(base + 32));
+    const float2 half0 = 0.5 * float2(Size01.xy);
+    const float X = (u.x - half0.x) / half0.x, Y = (u.y - half0.y) / half0.y;
+    return float2(m0.x + m0.y * X + m0.z * Y, m0.w + m1.x * X + m1.y * Y) + w * (t.xy + t.z * float2(X, Y * (half0.y / half0.x)));
+}
+#endif
 
 float3 ToYCoCg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }
 float3 FromYCoCg(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
@@ -1224,14 +1437,30 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
     float wNew = max(exp(-dot(o, o) / (2.0 * Tune0.w * Tune0.w)), Tune1.x);
     float3 outC = cur;
     float outW = wNew;
+#if DEPTH
+    const float wPix = sD[(n.y - i0.y) * TILE + (n.x - i0.x)];   // this pixel's depth: the nearest input pixel's
+#endif
 
     if (!first) {
         float4 fl = Flow2.SampleLevel(LinearClamp, float3((u + 0.5) * 0.25 / float2(Size23.xy), z), 0);
+#if DEPTH
+        {
+            const int2 cn = clamp(int2(floor((u + 0.5) * 0.25)), 0, int2(Size23.xy) - 1);
+            if (Flow2.Load(int4(cn, z, 0)).w > 0.5) fl.xy = ModelFlow(u, wPix, z);
+        }
+#endif
         // where this pixel was last frame, in the history's pixels (made at last frame's region)
         float2 qp = (float2(q - prevOrg) + 0.5) + fl.xy * ScaleInfo.xy;
         if (all(qp >= 0.0) && all(qp <= float2(Region.zw))) {
             float4 h = SampleHistory(qp, z);
             float W = min(h.a, Tune0.x) * fl.z;     // flow confidence
+#if DEPTH
+            {   // something else was there: none of the four history pixels round it was made at this depth
+                const float4 dh = DHist.GatherRed(LinearClamp, float3(qp / float2(Region.zw), z));
+                const float tol = 0.1 * wPix + 2.5 / 255.0;
+                if (!any(abs(dh - wPix) <= tol)) W = 0.0;
+            }
+#endif
             float3 mu = m1 * (1.0 / 9.0);
             float3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, 0.0));
             float3 ext = Tune0.y * sigma + 1.0 / 512.0;
@@ -1251,6 +1480,9 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
         }
     }
     HistOut[uint3(q - org, z)] = float4(outC, outW);
+#if DEPTH
+    DHistOut[uint3(q - org, z)] = wPix;
+#endif
 }
 
 [numthreads(8, 8, 1)]
@@ -1264,7 +1496,13 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     int2 inMax = int2(Size01.xy) - 1;
     for (uint k = gi; k < TILE * TILE; k += 64) {
         int2 p = clamp(i0 + int2(k % TILE, k / TILE), 0, inMax);
+#if DEPTH
+        const float4 sv = Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0));
+        sIn[k] = saturate(InX(sv.rgb));
+        sD[k] = sv.a;
+#else
         sIn[k] = saturate(InX(Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).rgb));
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     bool first = Ctrl.Load(0) != 0;
