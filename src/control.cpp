@@ -304,6 +304,39 @@ bool ControlPoseTurn(int eye, float r[9])
     return true;
 }
 
+// [temporal] frames: the same two frames with the head's movement as well. rel: rows of 4, the turn as above
+// and in the fourth place where the newer frame's eye is in the older frame's eye space (m): a point p of the
+// newer eye space is R p + t in the older. pose: the newer frame's eye in the tracking space (rows of 4: world
+// from eye, the eye's position in the fourth place). False as ControlPoseTurn.
+bool ControlPoseFrame(int eye, float rel[12], float pose[12])
+{
+    float r[9];
+    if (!ControlPoseTurn(eye, r)) return false;
+    VuPoseShare p;
+    if (!SeqRead(&g_poses->seq, &p, (const void *)g_poses, sizeof(p), nullptr) || p.count < 2) return false;
+    const VuPose &c = p.ring[(p.count - 1) % kVuPoseRing], &o = p.ring[(p.count - 2) % kVuPoseRing];
+    const float *E = p.eyeToHead[eye];
+    // world from eye = H E for each frame: W = [Rh Re | Rh te + th]
+    double wc[12], wo[12];
+    for (int f = 0; f < 2; ++f) {
+        const float *H = f ? o.head : c.head;
+        double *w = f ? wo : wc;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j)
+                w[i * 4 + j] = (double)H[i * 4] * E[j] + (double)H[i * 4 + 1] * E[4 + j] + (double)H[i * 4 + 2] * E[8 + j];
+            w[i * 4 + 3] = (double)H[i * 4] * E[3] + (double)H[i * 4 + 1] * E[7] + (double)H[i * 4 + 2] * E[11] + H[i * 4 + 3];
+        }
+    }
+    // older eye from newer eye = Wo^-1 Wc: the turn (as r, from the same matrices) and Ro^T (pc - po)
+    const double d[3] = { wc[3] - wo[3], wc[7] - wo[7], wc[11] - wo[11] };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) rel[i * 4 + j] = (float)(wo[i] * wc[j] + wo[4 + i] * wc[4 + j] + wo[8 + i] * wc[8 + j]);
+        rel[i * 4 + 3] = (float)(wo[i] * d[0] + wo[4 + i] * d[1] + wo[8 + i] * d[2]);
+    }
+    for (int k = 0; k < 12; ++k) pose[k] = (float)wc[k];
+    return true;
+}
+
 // A capture for the app (capture.cpp); caller holds g_workLock.
 void ControlPublishCapture(const VuCapture &c)
 {

@@ -127,6 +127,18 @@ struct Config {
                                      // 1 turn (a fit that knows how a turn moves a wide picture: the edges more, and up or
                                      // down away from the centre lines), 2 pose (that fit on top of SteamVR's head poses,
                                      // which the app sends). depth=alpha comes with 1 at least.
+    int frames = 0;                  // frames (an experiment): with depth=alpha and headModel=pose, the last N game frames
+                                     // are kept (2..16; 0 off) and what follows the head is put together from them: each
+                                     // output pixel's point by its depth, that point's place in every kept frame by
+                                     // SteamVR's poses, and those frames' own pixels there. No history is resampled frame
+                                     // after frame, so nothing blurs with age. The history stays for everything else
+                                     // (moving things, edges, what the frames don't show, movement the poses don't hold).
+    float depthScale = 0.25f;        // depthScale: what the alpha means in metres for frames: alpha = depthScale / distance
+    float framesFit = 0.25f;         // framesFit: frames are used only while the poses explain where the picture is: the
+                                     // most (input px) the oldest kept frame's picture may lie from where the poses put
+                                     // it. Over the whole picture: beyond it all kept frames are dropped (turning or
+                                     // walking with the stick moves the world without the head). Round each 8 x 8 pixels:
+                                     // beyond it they are not used there (something moving slowly, a video on a wall).
 
     // [eyes] eye tracking (Bigscreen Beyond 2e)
     bool gazeFollow = false;         // the temporal area follows the gaze

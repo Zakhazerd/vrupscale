@@ -110,7 +110,10 @@ constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OU
                    SHAPE_SHARPHIST = 512,                    // Lanczos-3 history resampling
                    SHAPE_FSRFLOW = 1024,                     // FSR 3's optical flow in place of SEARCH
                    SHAPE_DEPTH = 2048,                       // [temporal] depth=alpha: the depth variants, and the depth history
-                   SHAPE_HMODEL = 4096;                      // the head model (headModel=turn / pose; depth=alpha has it too)
+                   SHAPE_HMODEL = 4096,                      // the head model (headModel=turn / pose; depth=alpha has it too)
+                   SHAPE_FRAMES = 8192;                      // [temporal] frames: the frames kept and gathered (with depth and poses)
+constexpr UINT kCamsStride = 1104;   // temporal.hlsl's CAM_STRIDE: per slice, a header, 16 slots of 64 bytes and
+constexpr UINT kCamsStats = 1040;    // 64 bytes of counts for the log (CAM_STATS)
 constexpr UINT TF_TINT = 1, TF_FORCE = 2, TF_RESET = 4, TF_PROBE = 8, TF_PRIME = 16, TF_BILINEAR = 32, TF_MARGIN = 64,
                TF_SHARPOUT = 128;
 constexpr UINT kStateBytes = 64;
@@ -171,6 +174,12 @@ public:
     OutSig sig;
     Tex cur[8], prev[8], pack[4], flow4, flowLoc, flow2, flowPrev, hist[2];   // cur/prev [0] unused
     Tex dhist[2];   // [temporal] depth=alpha: the depth each history pixel was made at (beside hist; made only then)
+    // [temporal] frames (made only then): the last `frames` input frames of each slice (colour as the passes read it,
+    // alpha the depth), and per slice which slot is the newest and each slot's eye pose and validity
+    Tex ring;
+    Buf cams;
+    Tex slide;      // ... and how far the oldest kept frame's picture is off, per L3 cell (RINGCELL, for REFINE)
+    UINT frames = 0;
     Tex ofT1[7], ofT2[7];   // FSR 3's flow, level 1..7's vectors (8x8-pixel blocks): the prediction, then the
                             // filtered result | the search's result
     Buf fp, state, ctrl, args, model;
@@ -181,6 +190,10 @@ public:
     uint32_t gpuNew = 0, gpuCalls = 0, gpuForced = 0;   // GPU totals: new app frames, checks, forced repaints
     bool haveBaseline = false;
     uint32_t baseNew = 0, baseCalls = 0, baseForced = 0;
+    // [temporal] frames: slice 0's counts (RingAdvance in temporal.hlsl), read the same way
+    Ref<ID3D11Buffer> camStaging;
+    bool camPending = false, haveCam = false, haveCamBase = false;
+    uint32_t cam[16] = {}, camBase[16] = {};
     uint64_t lastTexSerial = 0, lastBindSerial = 0;
     LONGLONG lastRunQpc = 0, lastBindQpc = 0;
     volatile LONG textures = 0;
@@ -205,6 +218,9 @@ protected:
         hist[0].Drop();
         dhist[0].Drop();
         dhist[1].Drop();
+        ring.Drop();
+        cams.Drop();
+        slide.Drop();
         hist[1].Drop();
         fp.Drop();
         state.Drop();
@@ -212,6 +228,7 @@ protected:
         args.Drop();
         DeferRelease(staging.Detach());
         DeferRelease(debugStaging.Detach());
+        DeferRelease(camStaging.Detach());
         InterlockedDecrement(&g_stats.liveStreams);
     }
 };
@@ -412,6 +429,21 @@ Stream *CreateStream(DevState *ds, const TexState *ts, UINT count, const OutSig 
     if (ok && g_cfg.depthAlpha)
         ok = CreateTex(dev, s->dhist[0], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b) &&
              CreateTex(dev, s->dhist[1], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b);
+    // [temporal] frames: needs the depth, and typed stores to the ring's format; without them, as without the setting
+    if (ok && g_cfg.depthAlpha && g_cfg.frames >= 2 && UavStoreSupported(ds, DXGI_FORMAT_R8G8B8A8_UNORM)) {
+        const UINT nf = (UINT)std::min(g_cfg.frames, 16);
+        if (CreateTex(dev, s->ring, s->lw[0], s->lh[0], count * nf, DXGI_FORMAT_R8G8B8A8_UNORM, 4, b) &&
+            CreateRaw(dev, s->cams, kCamsStride * count, true, false) &&
+            CreateTex(dev, s->slide, s->lw[3], s->lh[3], count, DXGI_FORMAT_R32_UINT, 4, b)) {
+            s->frames = nf;
+            CreateStaging(dev, s->camStaging, 64);   // (without it: no line in the log)
+        } else {
+            s->ring.Drop();
+            s->cams.Drop();
+            s->slide.Drop();
+            LOGE("temporal: no memory for the last %u frames of a %ux%u picture; frames is off for it", nf, s->lw[0], s->lh[0]);
+        }
+    }
     if (!ok) {
         LOGE("temporal: could not allocate a %ux%u x%u -> %ux%u history (out of video memory?); using FSR 1",
              s->w, s->h, count, s->outW, s->outH);
@@ -1172,17 +1204,40 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         // headModel=pose: each slice's turn since the last game frame, from SteamVR's head poses (the app sends
         // them), and its projection; without them, the fit alone
         bool known = g_cfg.headModel == 2 && n <= 2;
+        // [temporal] frames: with the depth and the poses, the last frames are kept and gathered; the poses then
+        // give the head's movement too (the depth's scale turns it into motion), and each frame's eye pose
+        const bool frames = known && (r.shape & SHAPE_DEPTH) && s->frames >= 2 && g_cfg.depthScale > 0.0f;
         for (UINT z = 0; z < n && known; ++z) {
             const int eye = n == 2 ? (int)(link->first + z) : s->side;
             const float *pj = (eye == 0 || eye == 1) ? g_cfg.eyeProj + eye * 4 : nullptr;
-            float rot[9];
-            known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseTurn(eye, rot);
-            if (!known) break;
             float *pr = z ? p.poseR1 : p.poseR0;
-            for (int i = 0; i < 3; ++i) { pr[i * 4] = rot[i * 3]; pr[i * 4 + 1] = rot[i * 3 + 1]; pr[i * 4 + 2] = rot[i * 3 + 2]; }
+            if (frames) {
+                float rel[12], pose[12];
+                known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseFrame(eye, rel, pose);
+                if (!known) break;
+                for (int i = 0; i < 3; ++i) {
+                    pr[i * 4] = rel[i * 4]; pr[i * 4 + 1] = rel[i * 4 + 1]; pr[i * 4 + 2] = rel[i * 4 + 2];
+                    pr[i * 4 + 3] = rel[i * 4 + 3] / g_cfg.depthScale;
+                }
+                memcpy(z ? p.eyePose1 : p.eyePose0, pose, sizeof(pose));
+            } else {
+                float rot[9];
+                known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseTurn(eye, rot);
+                if (!known) break;
+                for (int i = 0; i < 3; ++i) { pr[i * 4] = rot[i * 3]; pr[i * 4 + 1] = rot[i * 3 + 1]; pr[i * 4 + 2] = rot[i * 3 + 2]; }
+            }
             memcpy(z ? p.proj1 : p.proj0, pj, 4 * sizeof(float));
         }
         p.poseInfo[0] = known ? 1.0f : 0.0f;
+        if ((r.shape & SHAPE_DEPTH) && s->frames >= 2 && g_cfg.headModel == 2 && g_cfg.depthScale > 0.0f) {
+            // (the passes run whether or not the poses came this time: without them the frames kept are dropped)
+            r.shape |= SHAPE_FRAMES;
+            p.poseInfo[1] = g_cfg.depthScale;
+            p.poseInfo[2] = (float)s->frames;
+            p.poseInfo[3] = g_cfg.framesFit;
+            if (!known)   // (no movement in the turn's rows then)
+                for (int i = 0; i < 3; ++i) p.poseR0[i * 4 + 3] = p.poseR1[i * 4 + 3] = 0.0f;
+        }
     }
     const int fx = EnsureFxaa(ds, ts, g_cfg.fxaa);
     if (fx == kFxaaBefore) r.shape |= SHAPE_FXPRE;
@@ -1297,11 +1352,30 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
     };
     const bool depth = (r.shape & SHAPE_DEPTH) != 0, hmodel = (r.shape & SHAPE_HMODEL) != 0;
     ID3D11ShaderResourceView *const extra = g_debugExtra;   // test hook: one more view at t7 for REFINE and ACCUM
-    BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), depth ? src : nullptr }, { s->model.uav.Get() });
-    Indirect(depth ? SH_T_GLOBAL_D : (hmodel ? SH_T_GLOBAL_H : SH_T_GLOBAL), A_GLOBAL);
+    const bool frames = (r.shape & SHAPE_FRAMES) != 0;
+    if (frames) {
+        // is the oldest kept frame still where the poses say? Then the fit, which also says whether the poses explain this
+        // frame's motion, and takes the frame into the ring's list
+        BindCS(ctx, { src, s->ring.srv.Get() }, { s->cams.uav.Get() });
+        Indirect(SH_T_RINGCHK_X0 + x, A_GLOBAL);
+        // ... and the same asked cell by cell, for REFINE (before this frame takes the oldest one's slot)
+        BindCS(ctx, { s->pack[1].srv.Get(), src, s->ring.srv.Get(), s->cams.srv.Get() }, { s->slide.uav.Get() });
+        Indirect(SH_T_RINGCELL, A_REFINE);
+        BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), src }, { s->model.uav.Get(), s->cams.uav.Get() });
+        Indirect(SH_T_GLOBAL_DF, A_GLOBAL);
+        BindCS(ctx, { src, s->cams.srv.Get() }, { s->ring.uav.Get() });   // the frame itself into its slot (LUMA's groups)
+        Indirect(SH_T_RING_X0 + x, A_LUMA);
+    } else {
+        BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), depth ? src : nullptr }, { s->model.uav.Get() });
+        Indirect(depth ? SH_T_GLOBAL_D : (hmodel ? SH_T_GLOBAL_H : SH_T_GLOBAL), A_GLOBAL);
+    }
     if (overlap) Outer();
     Mark();
-    if (extra)
+    if (frames)   // (RINGCELL's answer at t7)
+        BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
+                      s->ctrl.srv.Get(), src, s->slide.srv.Get() },
+               { s->flow2.uav.Get() });
+    else if (extra)
         BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
                       s->ctrl.srv.Get(), depth ? src : nullptr, extra },
                { s->flow2.uav.Get() });
@@ -1309,14 +1383,24 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
         BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
                       s->ctrl.srv.Get(), depth ? src : nullptr },
                { s->flow2.uav.Get() });
-    if (depth) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_D : SH_T_REFINE_G_D, A_REFINE);
+    if (frames) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_DF : SH_T_REFINE_G_DF, A_REFINE);
+    else if (depth) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_D : SH_T_REFINE_G_D, A_REFINE);
     else if (hmodel) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_H : SH_T_REFINE_G_H, A_REFINE);
     else Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE : SH_T_REFINE_G, A_REFINE);
     Mark();
 
     // 5. accumulate into whichever history is not current (the GPU knows which)
     if (overlap) CopyPyramid();   // (nothing after this reads the previous pyramid)
-    if (extra) {   // (the test hook's view at t7; otherwise as below)
+    if (frames) {   // the frames kept and their poses beside the histories (t6, t7)
+        const int accShader = ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3F_X0 : SH_T_ACCUMF_X0) + x;
+        for (int from = 0; from < 2; ++from) {
+            const int to = 1 - from;
+            BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[from].srv.Get(), s->ctrl.srv.Get(), s->model.srv.Get(),
+                          s->dhist[from].srv.Get(), s->ring.srv.Get(), s->cams.srv.Get() },
+                   { s->hist[to].uav.Get(), s->dhist[to].uav.Get() });
+            Indirect(accShader, from == 0 ? A_ACC01 : A_ACC10);
+        }
+    } else if (extra) {   // (the test hook's view at t7; otherwise as below)
         const int accShader = depth ? ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3D_X0 : SH_T_ACCUMD_X0) + x
                                     : ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3_X0 : SH_T_ACCUM_X0) + x;
         for (int from = 0; from < 2; ++from) {
@@ -1858,6 +1942,20 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
             s->stagingPending = true;
             s->runsCopied = s->runs;
         }
+        if (s->frames && s->camStaging) {
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (s->camPending && SUCCEEDED(ctx->Map(s->camStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+                memcpy(s->cam, m.pData, sizeof(s->cam));
+                ctx->Unmap(s->camStaging.Get(), 0);
+                s->camPending = false;
+                s->haveCam = true;
+            }
+            if (!s->camPending) {
+                const D3D11_BOX box = { kCamsStats, 0, 0, kCamsStats + 64, 1, 1 };
+                ctx->CopySubresourceRegion(s->camStaging.Get(), 0, 0, 0, 0, s->cams.buf.Get(), 0, &box);
+                s->camPending = true;
+            }
+        }
     }
     ReleaseSRWLockShared(&g_streamLock);
 }
@@ -1881,6 +1979,22 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
         s->baseForced = forced;
         s->haveBaseline = true;
         s->runsInterval = 0;
+        if (s->frames && s->haveCam) {
+            // [temporal] frames, since the last line: how many frames were kept beside each new one, why they were dropped,
+            // and which timing of SteamVR's poses fits the picture's own motion (see RingAdvance in temporal.hlsl)
+            uint32_t d[16];
+            for (int i = 0; i < 16; ++i) d[i] = s->cam[i] - s->camBase[i];
+            if (s->haveCamBase && d[0]) {
+                const double t = d[12] ? 1.0 / (256.0 * d[12]) : 0.0;
+                LOGI("stats:   frames (stream #%d): %.1f of %u kept beside each of %u new frames; dropped %u times (the fit %u, "
+                     "a slide %u), %u frames without poses. Poses against the picture's motion, px a frame over %u frames "
+                     "moving %.2f: as they come %.3f, if a frame late %.3f, if a frame early %.3f",
+                     s->id, (double)d[1] / d[0], s->frames - 1, d[0], d[2] + d[3], d[2], d[3], d[4], d[12], d[13] * t, d[5] * t,
+                     d[6] * t, d[7] * t);
+            }
+            memcpy(s->camBase, s->cam, sizeof(s->camBase));
+            s->haveCamBase = true;
+        }
     }
     ReleaseSRWLockShared(&g_streamLock);
 }
@@ -1912,6 +2026,30 @@ extern "C" __declspec(dllexport) int VrUpscaleDebugStream(int index, uint32_t *o
     out[19] = s->rx; out[20] = s->ry; out[21] = s->rw; out[22] = s->rh;   // the region (CPU side, this frame)
     out[23] = s->outW; out[24] = s->outH;
     out[25] = (uint32_t)(s->side + 1);   // 0 unknown, 1 left, 2 right
+    return (int)v.size();
+}
+
+// Test hook: blocking read of a stream's [temporal] frames counts (slice 0's 16 values of CAM_STATS: see RingAdvance
+// in temporal.hlsl). Returns the number of streams (0: no such stream), or -1 when this one keeps no frames or the
+// read failed. Never called in normal operation.
+extern "C" __declspec(dllexport) int VrUpscaleDebugFrames(int index, uint32_t *out)
+{
+    auto &v = vu::Streams();
+    if (index < 0 || index >= (int)v.size()) return 0;
+    vu::Stream *s = v[index];
+    if (!s->frames || !s->cams.buf) return -1;
+    vu::Ref<ID3D11Device> dev;
+    s->cams.buf->GetDevice(dev.Put());
+    vu::Ref<ID3D11DeviceContext> ctx;
+    dev->GetImmediateContext(ctx.Put());
+    vu::Ref<ID3D11Buffer> st;   // (one of its own: the periodic read's may be in flight)
+    if (!vu::CreateStaging(dev.Get(), st, 64)) return -1;
+    const D3D11_BOX box = { vu::kCamsStats, 0, 0, vu::kCamsStats + 64, 1, 1 };
+    ctx->CopySubresourceRegion(st.Get(), 0, 0, 0, 0, s->cams.buf.Get(), 0, &box);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) return -1;
+    memcpy(out, m.pData, 64);
+    ctx->Unmap(st.Get(), 0);
     return (int)v.size();
 }
 

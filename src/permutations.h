@@ -110,7 +110,24 @@
     X(T_SEARCH_H,      "temporal.hlsl", "TPASS=3;HMODEL=1")                   \
     X(T_GLOBAL_H,      "temporal.hlsl", "TPASS=8;HMODEL=1")                   \
     X(T_REFINE_H,      "temporal.hlsl", "TPASS=9;LOCAL=1;HMODEL=1")           \
-    X(T_REFINE_G_H,    "temporal.hlsl", "TPASS=9;LOCAL=0;HMODEL=1")
+    X(T_REFINE_G_H,    "temporal.hlsl", "TPASS=9;LOCAL=0;HMODEL=1")           \
+    /* [temporal] frames: the last frames kept (RING) and gathered in place of the history, with depth=alpha and headModel=pose */ \
+    X(T_GLOBAL_DF,     "temporal.hlsl", "TPASS=8;DEPTH=1;HMODEL=1;FRAMES=1")  \
+    X(T_RING_X0,       "temporal.hlsl", "TPASS=18;XFORM=0")                   \
+    X(T_RING_X1,       "temporal.hlsl", "TPASS=18;XFORM=1")                   \
+    X(T_RING_X2,       "temporal.hlsl", "TPASS=18;XFORM=2")                   \
+    X(T_RINGCHK_X0,    "temporal.hlsl", "TPASS=19;XFORM=0")                   \
+    X(T_RINGCHK_X1,    "temporal.hlsl", "TPASS=19;XFORM=1")                   \
+    X(T_RINGCHK_X2,    "temporal.hlsl", "TPASS=19;XFORM=2")                   \
+    X(T_ACCUMF_X0,     "temporal.hlsl", "TPASS=5;XFORM=0;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_ACCUMF_X1,     "temporal.hlsl", "TPASS=5;XFORM=1;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_ACCUMF_X2,     "temporal.hlsl", "TPASS=5;XFORM=2;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_ACCUML3F_X0,   "temporal.hlsl", "TPASS=5;XFORM=0;SHARPHIST=1;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_ACCUML3F_X1,   "temporal.hlsl", "TPASS=5;XFORM=1;SHARPHIST=1;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_ACCUML3F_X2,   "temporal.hlsl", "TPASS=5;XFORM=2;SHARPHIST=1;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_RINGCELL,      "temporal.hlsl", "TPASS=20")                           \
+    X(T_REFINE_DF,     "temporal.hlsl", "TPASS=9;LOCAL=1;DEPTH=1;HMODEL=1;FRAMES=1") \
+    X(T_REFINE_G_DF,   "temporal.hlsl", "TPASS=9;LOCAL=0;DEPTH=1;HMODEL=1;FRAMES=1")
 
 #ifdef __cplusplus
 namespace vu {

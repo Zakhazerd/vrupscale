@@ -15,6 +15,7 @@
 //   SEARCH  L4          integer block search (+ last frame's flow as predictor)
 //   LK      L3 grid     pyramidal Lucas-Kanade L3 -> L2 -> L1 (local flow + texture strength)
 //   GLOBAL  1 group     robust affine fit of the local flow (head rotation is ~affine)
+//   ([temporal] frames, round GLOBAL: RINGCHK, RINGCELL before it, RING after it; see FRAMES)
 //   REFINE  L2 grid     global model unless a local candidate fits clearly better; confidence
 //   ACCUM   region      Lanczos reconstruction + reprojected Catmull-Rom history, YCoCg clip
 //   OUT     region      RCAS (or copy) -> the compositor-visible proxy, fading to OUTER at the edge
@@ -69,6 +70,9 @@
 #define TP_OFSEARCH 15   // [temporal] opticalFlow=fsr3: FSR 3's block search at one level (OF* below)
 #define TP_OFFILTER 16
 #define TP_OFSCALE  17
+#define TP_RING     18   // [temporal] frames: this frame into the ring of the last frames
+#define TP_RINGCHK  19   // ... and before it: is the oldest kept frame still where the poses say?
+#define TP_RINGCELL 20   // ... and the same asked of every 8 x 8 input pixels (for REFINE)
 
 #ifndef TPASS
 #define TPASS TP_LUMA
@@ -106,9 +110,9 @@
 #ifndef HMODEL       // SEARCH, GLOBAL, REFINE, ACCUM: 1 = the head model of [temporal] headModel=turn / pose (and of depth=alpha):
 #define HMODEL 0     // SteamVR's head turn (when known), then a fit that knows how a turn moves a wide picture
 #endif
-#ifndef GATHER       // ACCUM with DEPTH, test builds only (as ORACLE below): the number of frames kept and gathered
-#define GATHER 0     // in place of the history (see ACCUM)
-#endif
+#ifndef FRAMES       // GLOBAL, REFINE, ACCUM (with DEPTH): 1 = [temporal] frames: the last input frames are kept (RING) with
+#define FRAMES 0     // their eye poses (GLOBAL's RingAdvance), and what follows the head is put together from them in place
+#endif               // of the history (ACCUM), where the poses explain where the picture is (RINGCHK, RINGCELL, REFINE)
 #ifndef ORACLE       // REFINE, ACCUM, test builds only: none of these variants is in shaders.bin. The harness compiles them
 #define ORACLE 0     // and hands them to the DLL (VrUpscaleDebugShader) with the scene's ground truth (Oracle, at t7), to
 #endif               // measure what each part of the pipeline costs. Bits: 1 each output pixel's true motion in place of the
@@ -144,12 +148,26 @@ cbuffer TParams : register(b0)
     float4 Tune3;      // localCheck (bits: 1 determined, 2 neighbours, 4 last frame), localAgree (L0 px), localAperture, 0
     uint4  Work;       // L4 pixels the pyramid is built over: x0, y0, x1, y1 (the region and Strides.w around it)
     uint4  Sharp;      // the sharpening area: w, h (output px, centred on the region, at least its size), 0, 0
-    float4 PoseInfo;   // HMODEL: x 1 = the head's turn since the last frame is known (from SteamVR's poses, PoseR*); y, z, w 0
-    float4 PoseR0[3];  // ... slice 0's: the rows of the rotation taking this frame's view directions to the last frame's
+    float4 PoseInfo;   // HMODEL: x 1 = the head's turn since the last frame is known (from SteamVR's poses, PoseR*);
+                       // FRAMES: y the depth's scale (alpha = y / distance in m), z frames kept, w how far (input px) the
+                       // oldest kept frame's picture may lie from where the poses put it ([temporal] framesFit)
+    float4 PoseR0[3];  // ... slice 0's: the rows of the rotation taking this frame's view directions to the last frame's;
+                       // w (FRAMES, else 0): the eye's movement since the last frame (in the last frame's eye space) / PoseInfo.y
     float4 PoseR1[3];  // ... slice 1's
     float4 Proj0;      // slice 0's projection as SteamVR reports it: tangents left, right, raw top, raw bottom (the
     float4 Proj1;      // picture's top edge is at raw bottom); slice 1's
+    float4 EyePose0[3]; // FRAMES: slice 0's eye in the tracking space for this frame (rows: world from eye, the position in w)
+    float4 EyePose1[3]; // ... slice 1's
 };
+
+// [temporal] frames: Cams, per slice CAM_STRIDE bytes: the newest slot (uint), how far the oldest kept frame's
+// picture lies from where the poses put it (x, y: float, input px; RINGCHK), 4 bytes unused, then 16 slots of 64
+// bytes: the frame's eye pose (3 rows as EyePose*) and (1 = usable, 0, the part of the picture kept: its first pixel
+// x | y << 16, one past its last likewise). The frame itself is in Ring, slice * PoseInfo.z + slot. Then 64 bytes of
+// counts for the log (CAM_STATS, see RingAdvance).
+#define CAM_STRIDE 1104u
+#define CAM_SLOT(z, k) ((z) * CAM_STRIDE + 16u + (k) * 64u)
+#define CAM_STATS(z) ((z) * CAM_STRIDE + 1040u)
 
 // The motion passes read the pyramid only in and around the region, so LUMA, DOWN and COPY work
 // there alone: the region (input px) and a margin (Strides.w, [temporal] workMargin) that covers
@@ -283,18 +301,20 @@ float Luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 //
 // Coordinates: c in L0 px of the content (pixel centres at integers); X, Y from -1 to 1 across it.
 
-// Where the point seen at c was last frame by the head's turn alone, minus c; 0 when not known.
-float2 PoseMotion(float2 c, uint z)
+// Where the point seen at c was last frame by the head's turn alone, minus c; 0 when not known. With
+// [temporal] frames the poses' movement counts too: w is the point's inverse depth (the alpha; 0: far away), and
+// the rows' fourth places hold the eye's movement over the depth's scale (0 without frames: the turn alone).
+float2 PoseMotion(float2 c, float w, uint z)
 {
     if (PoseInfo.x == 0.0) return 0.0;
     const float4 pj = z == 0 ? Proj0 : Proj1;
-    const float3 r0 = z == 0 ? PoseR0[0].xyz : PoseR1[0].xyz;
-    const float3 r1 = z == 0 ? PoseR0[1].xyz : PoseR1[1].xyz;
-    const float3 r2 = z == 0 ? PoseR0[2].xyz : PoseR1[2].xyz;
+    const float4 r0 = z == 0 ? PoseR0[0] : PoseR1[0];
+    const float4 r1 = z == 0 ? PoseR0[1] : PoseR1[1];
+    const float4 r2 = z == 0 ? PoseR0[2] : PoseR1[2];
     const float2 sz = float2(Size01.xy);
     const float2 t = (c + 0.5) / sz;
     const float3 d = float3(pj.x + t.x * (pj.y - pj.x), pj.w - t.y * (pj.w - pj.z), -1.0);   // camera: -z ahead, y up
-    const float3 p = float3(dot(r0, d), dot(r1, d), dot(r2, d));
+    const float3 p = float3(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d)) + float3(r0.w, r1.w, r2.w) * w;
     const float2 tp = p.xy / max(-p.z, 1e-3);
     const float2 cp = float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * sz - 0.5;
     return cp - c;
@@ -319,7 +339,7 @@ float2 HeadModel(ByteAddressBuffer mb, float2 c, float w, uint z)
 {
     const float2 half0 = 0.5 * float2(Size01.xy);
     const float2 n = (c - half0) / half0;
-    return FittedModel(mb, n.x, n.y, w, z) + PoseMotion(c, z);
+    return FittedModel(mb, n.x, n.y, w, z) + PoseMotion(c, w, z);
 }
 #endif
 
@@ -690,7 +710,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 #if HMODEL
     // SteamVR's head turn since the last frame, when known: a second predictor, right from the first
     // frame of a fast turn (when last frame's motion is still the old one)
-    const int2 predP = int2(round(clamp(PoseMotion(c0, z) / 16.0, -24.0, 24.0)));
+    const int2 predP = int2(round(clamp(PoseMotion(c0, 0.0, z) / 16.0, -24.0, 24.0)));
 #endif
 
     const float lambda = Tune1.z;
@@ -913,6 +933,68 @@ float SrcDepth(float2 c0, uint z)
 groupshared float4 gs4[NV][GT];
 groupshared float gp[2 * NB + NS];   // ax (NB) | ay (NB) | s (NS)
 
+#if FRAMES
+RWByteAddressBuffer Cams : register(u1);
+
+// [temporal] frames: this frame takes the next slot of the ring's list (RING then copies the frame itself there),
+// with its eye pose. The frames kept before it stay usable only while the poses explain how the picture moved.
+// Two signs that they don't: `fit`, the most the fit added to the poses' motion for this frame where the fit is
+// surest (more than a pixel: the stick turned or moved the world, or the poses are late); and RINGCHK's measure of
+// how far the oldest kept frame's picture now lies from where the poses put it (more than PoseInfo.w: a slow slide
+// that adds up, as on a moving platform). Then the frames kept are in another space, and are dropped.
+//
+// For the log (CAM_STATS, counts that only grow; the DLL reads them now and then): frames, the frames kept beside
+// each (summed), drops by the fit, drops by the slide, frames without poses; and the poses' timing. SteamVR's poses
+// reach the DLL by way of the app, and nothing says which frame one belongs to: so the poses' motion at the picture's
+// centre is compared with the picture's own (the poses' plus the fit, `fitC` at the centre) three ways: this frame's
+// with this frame's, this frame's with the last frame's (right if the poses come a frame late), the last frame's
+// with this frame's (a frame early). Summed in 1/256 px; the smallest sum names the timing.
+void RingAdvance(uint z, bool fresh, float fit, float2 fitC, float mw)
+{
+    const uint n = clamp(uint(PoseInfo.z), 1u, 16u);
+    const bool known = PoseInfo.x != 0.0;
+    const float2 slide = asfloat(Cams.Load2(z * CAM_STRIDE + 4));
+    const bool dFit = fit > 1.0, dSlide = length(slide) > PoseInfo.w;
+    if (fresh || !known || dFit || dSlide)
+        for (uint k = 0; k < 16; ++k) Cams.Store(CAM_SLOT(z, k) + 48, 0u);
+    const uint slot = (Cams.Load(z * CAM_STRIDE) + 1u) % n;
+    {
+        const uint st = CAM_STATS(z);
+        if (fresh) {
+            Cams.Store(st + 56, 0u);
+        } else {
+            uint keptN = 0;
+            for (uint k2 = 0; k2 < n; ++k2)
+                if (k2 != slot && Cams.Load(CAM_SLOT(z, k2) + 48) != 0u) ++keptN;
+            Cams.Store4(st, Cams.Load4(st) + uint4(1u, keptN, (known && dFit) ? 1u : 0u, (known && !dFit && dSlide) ? 1u : 0u));
+            const float2 pm = PoseMotion(0.5 * float2(Size01.xy) - 0.5, mw, z);
+            const float2 total = pm + fitC;
+            const float4 last = asfloat(Cams.Load4(st + 32));   // the last frame's: the poses' motion, the picture's
+            uint4 c1 = Cams.Load4(st + 16);
+            uint2 c2 = Cams.Load2(st + 48);
+            if (!known) c1.x += 1u;
+            if (known && Cams.Load(st + 56) != 0u) {
+                // (each at most 4 px: one wild frame, the first after a pause say, must not decide a ten-second mean)
+                c1.yzw += uint3(min(float3(length(fitC), length(pm - last.zw), length(last.xy - total)), 4.0) * 256.0 + 0.5);
+                c2 += uint2(1u, uint(min(length(total), 64.0) * 256.0 + 0.5));
+            }
+            Cams.Store4(st + 16, c1);
+            Cams.Store2(st + 48, c2);
+            Cams.Store4(st + 32, asuint(float4(pm, total)));
+            Cams.Store(st + 56, known ? 1u : 0u);
+        }
+    }
+    Cams.Store(z * CAM_STRIDE, slot);
+    const uint at = CAM_SLOT(z, slot);
+    Cams.Store4(at, asuint(z == 0 ? EyePose0[0] : EyePose1[0]));
+    Cams.Store4(at + 16, asuint(z == 0 ? EyePose0[1] : EyePose1[1]));
+    Cams.Store4(at + 32, asuint(z == 0 ? EyePose0[2] : EyePose1[2]));
+    // the part RING copies: LUMA's groups (16 x 16 input pixels each) over the work area
+    const uint2 lo = (WorkLo(1) / 8u) * 16u, hi = min(lo + ((WorkHi(1) - WorkLo(1) + 7u) / 8u) * 16u, Size01.xy);
+    Cams.Store4(at + 48, uint4(known ? 1u : 0u, 0u, PackOrg(lo), PackOrg(hi)));
+}
+#endif
+
 // B x = r (in place: r becomes x), given B's Cholesky factor L (lower triangle, row-major NB x NB)
 void CholSolve(float L[NB * NB], inout float r[NB])
 {
@@ -934,6 +1016,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint base = z * 64;
     if (Ctrl.Load(0) != 0) {
         if (gi < 16) Model.Store(base + gi * 4, 0u);
+#if FRAMES
+        if (gi == 0) RingAdvance(z, true, 0.0, 0.0, 0.0);   // (the first frame: nothing kept before it)
+#endif
         return;
     }
     uint gStep = max(Strides.y, 1u);
@@ -983,7 +1068,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 const float X = (c0.x - half0.x) / half0.x, Y = (c0.y - half0.y) / half0.y;
                 const bool inside = i < total && all(cxy < Size23.zw) && all(c0 >= 12.0) && all(c0 <= float2(Size01.xy) - 13.0) &&
                                     all(c0 >= prevLo) && all(c0 <= prevHi);
-                const float2 f = fv[m4].xy - (inside ? PoseMotion(c0, z) : 0.0);   // what the poses' turn leaves
+                const float2 f = fv[m4].xy - (inside ? PoseMotion(c0, dv[m4], z) : 0.0);   // what the poses' motion leaves
                 const float XX = X * X, XY = X * Y, YY = Y * Y;
                 float e = inside ? saturate(fv[m4].z * (1.0 / 2e-4)) : 0.0;   // texture weight (mean sq. gradient)
 #if DEPTH
@@ -1186,6 +1271,23 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 Model.Store3(base + 32, asuint(float3(0.0, 0.0, 0.0)));
 #endif
                 Model.Store2(base + 44, asuint(float2(th2[2 * NB], th2[2 * NB + 1])));
+#if FRAMES
+                {   // the most the fit added to the poses' motion, where the fit is surest: round the middle of the cells
+                    // it was made from, at their mean depth
+                    const float mw = sw / max(s1, 1e-6), mX = sX / max(s1, 1e-6), mY = sY / max(s1, 1e-6);
+                    float worst = 0.0;
+                    [unroll] for (int gy = -1; gy <= 1; ++gy)
+                        [unroll] for (int gx = -1; gx <= 1; ++gx) {
+                            const float X = mX + 0.4 * gx, Y = mY + 0.4 * gy;
+                            const float2 m = float2(th2[0] + th2[1] * X + th2[2] * Y + th2[2 * NB] * X * X + th2[2 * NB + 1] * X * Y,
+                                                    th2[NB] + th2[NB + 1] * X + th2[NB + 2] * Y +
+                                                        A * (th2[2 * NB] * X * Y + th2[2 * NB + 1] * Y * Y)) +
+                                             mw * (float2(th2[3], th2[NB + 3]) + th2[2 * NB + 2] * float2(X, A * Y));
+                            worst = max(worst, length(m));
+                        }
+                    RingAdvance(z, false, upd ? worst : 0.0, float2(th2[0], th2[NB]) + mw * float2(th2[3], th2[NB + 3]), mw);
+                }
+#endif
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -1326,6 +1428,33 @@ Texture2DArray<float4>   Src : register(t6);       // its alpha: inverse depth (
 #if ORACLE
 // per output pixel: xy where its point was last frame minus where it is now (output px), z 1 = it was seen then
 Texture2DArray<float4>   Oracle : register(t7);
+#endif
+
+#if FRAMES
+#ifndef FR_DRIFT     // hundredths of an input px a frame: a cell whose own motion is this far from the head's is moving
+#define FR_DRIFT 50  // by itself (slower things show in RINGCELL's slide within a few frames)
+#endif
+Texture2DArray<uint>     Slide : register(t7);     // RINGCELL's: how far the oldest kept frame's picture is off, per L3 cell
+#ifndef FR_CELL      // hundredths of PoseInfo.w (framesFit): up to this slide a cell is put together from the frames in full,
+#define FR_CELL 100
+#endif
+#ifndef FR_SOFT      // ... and from this many hundredths of that on, not at all (in between, in part)
+#define FR_SOFT 200
+#endif
+#ifndef FR_DILATE    // 1 = a cell goes by the largest slide of itself and the four next to it (a slow thing's rim: its
+#define FR_DILATE 1  // cell's window is half background)
+#endif
+#ifndef FR_FIT0      // hundredths of an input px a frame: where the fit adds this much to the poses' motion the frames
+#define FR_FIT0 10   // still count in full,
+#endif
+#ifndef FR_FIT1      // ... and from this much on not at all
+#define FR_FIT1 20
+#endif
+float CellSlide(int2 c3, uint z)
+{
+    const uint v = Slide.Load(int4(c3, z, 0));
+    return length(float2(f16tof32(v), f16tof32(v >> 16)));
+}
 #endif
 
 #define RR 2                                         // 5x5 window at L1
@@ -1541,6 +1670,38 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
     // is, so finding it would change nothing in the output.
     if (rnG > Tune2.y) { conf = 0.0; isGlobal = 0.0; }
 #endif
+#if FRAMES
+    // [temporal] frames: how far a cell that follows the head is for the frames, in the flow's fourth place: 1 all of
+    // them, down to 0.75 none (anything above 0.5 follows the head, as far as the history goes). The history takes one
+    // frame's error at a time; frames kept for many frames add theirs up, so they ask more.
+    if (isGlobal > 0.5) {
+        // Not a cell whose own well-determined motion is not quite the model's (something swaying slowly) ...
+        const float4 lfd = FlowLoc.Load(int4(min(int2(id.xy >> 1), int2(Size23.zw) - 1), id.z, 0));
+        if (lfd.z > 2e-4 && length(lfd.xy - gv) > FR_DRIFT * 0.01) isGlobal = 0.75;
+        // ... or not the poses' alone, without the fit, which the frames go by (the fit took up walking or turning with
+        // the stick).
+        const float2 pmv = PoseMotion(c0, wd, id.z);
+        if (lfd.z > 2e-4 && length(lfd.xy - pmv) > FR_DRIFT * 0.01) isGlobal = 0.75;
+        // Less of one where the fit adds to the poses' motion, whatever the cell itself shows: a cell too fine or too
+        // plain for its own motion to be measured moves as the fit learnt from the others.
+        const float fitw = saturate((FR_FIT1 * 0.01 - length(gv - pmv)) / max((FR_FIT1 - FR_FIT0) * 0.01, 1e-6));
+        // And less of one where the oldest kept frame's picture is not where the poses put it (RINGCELL): what moves
+        // too slowly for one frame's motion to show it (a slow avatar, a video on a wall, the stick barely pushed).
+        if (isGlobal > 0.9) {
+            const int2 lo3 = int2(RefCells.xy >> 1), hi3 = min(int2((RefCells.xy + RefCells.zw - 1u) >> 1), int2(Size23.zw) - 1);
+            const int2 c3 = clamp(int2(id.xy >> 1), lo3, hi3);
+            float sl = CellSlide(c3, id.z);
+#if FR_DILATE
+            sl = max(sl, CellSlide(clamp(c3 + int2(-1, 0), lo3, hi3), id.z));
+            sl = max(sl, CellSlide(clamp(c3 + int2(1, 0), lo3, hi3), id.z));
+            sl = max(sl, CellSlide(clamp(c3 + int2(0, -1), lo3, hi3), id.z));
+            sl = max(sl, CellSlide(clamp(c3 + int2(0, 1), lo3, hi3), id.z));
+#endif
+            const float t0 = PoseInfo.w * (FR_CELL * 0.01), t1 = t0 * (FR_SOFT * 0.01);
+            isGlobal = 0.75 + 0.25 * min(fitw, saturate((t1 - sl) / max(t1 - t0, 1e-6)));
+        }
+    }
+#endif
     Flow2[id] = float4(d, conf, isGlobal);
 }
 
@@ -1576,49 +1737,30 @@ Texture2DArray<float4>     Oracle : register(t7);
 #if ORACLE & 4
 #define JITTER DebugFlow.xy          // the camera's shift in this frame (input px); the output is at the unshifted camera
 #endif
-#if GATHER
-// The frames themselves in place of the history (an experiment, test builds: the harness's Pack at t7). The last
-// GATHER frames of this eye and each frame's camera are kept. For an output pixel whose cell follows the head: its
-// point from this frame's depth, that point's place in each kept frame, and (where that frame's depth there
-// agrees: the point was seen) the frame's own pixels round the place, each weighted by its distance from it. No
-// history is resampled frame after frame, so nothing blurs with age.
-// Pack: slices = source slice * GATHER + slot. Rows 0 .. H-1: a frame (rgb as the source holds it, a = inverse
-// depth). Row H: the frame's camera, texels 0..2 = the rows of world-from-camera with the position in w, 3 = the
-// projection (tangents left, right, raw top, raw bottom), 4 = (valid, frame, depth scale: a = scale / distance, 0).
-// Slot 0's row H, texels 8..12: the same for the frame being processed.
+#if FRAMES
+// [temporal] frames: the frames themselves in place of the history. The last PoseInfo.z frames of this eye are
+// kept (Ring: colour as the passes read it, alpha the inverse depth) with each frame's eye pose (Cams). For an
+// output pixel whose cell follows the head: its point from this frame's depth along its own ray, that point's
+// place in each kept frame by the poses, and, where that frame's depth there agrees (the point was seen), the
+// frame's own pixels round the place, each weighted by its distance from it. No history is resampled frame after
+// frame, so nothing blurs with age. The history carries on beside it and takes over where the frames don't serve:
+// moving things, edges between near and far, points the kept frames don't show, and whenever the kept frames were
+// dropped (GLOBAL: the poses didn't explain the picture's motion).
 #if !DEPTH
-#error GATHER needs the depth variants
+#error frames needs the depth variants
 #endif
-Texture2DArray<float4>     Pack : register(t7);
-#ifndef GSUP         // the pixels taken round a place: 1 the nearest, 2 the 2x2 round it, 3 the 3x3
-#define GSUP 3
+Texture2DArray<float4>     Ring : register(t6);
+ByteAddressBuffer          Cams : register(t7);
+#define FR_MAX 16
+#ifndef FR_MIN
+#define FR_MIN 3            // frames that must show the point before they count against the history
 #endif
-#ifndef GSIGMA100    // the weight's width (a Gaussian's sigma, in hundredths of an output pixel)
-#define GSIGMA100 30
-#endif
-#ifndef GMIN         // frames that must show the point before they replace the history
-#define GMIN 3
-#endif
-#ifndef GEDGE        // 1 = not at depth edges (the history's own way there)
-#define GEDGE 0
-#endif
-#ifndef GBLEND       // 1 = blended with the history by how many frames show the point (else all or nothing at GMIN)
-#define GBLEND 0
-#endif
-#define GCAMS ((GATHER + 1) * 5)
-groupshared float4 sCam[GCAMS];
-struct GCam { float3 r0, r1, r2, p; float4 pj; float valid, scale; };
-GCam GatherCam(uint i)
-{
-    GCam c;
-    const float4 a = sCam[i * 5], b = sCam[i * 5 + 1], d = sCam[i * 5 + 2], e = sCam[i * 5 + 4];
-    c.r0 = a.xyz; c.r1 = b.xyz; c.r2 = d.xyz;
-    c.p = float3(a.w, b.w, d.w);
-    c.pj = sCam[i * 5 + 3];
-    c.valid = e.x;
-    c.scale = e.z;
-    return c;
-}
+#define FR_SIGMA 0.3        // the weight's width: a Gaussian's sigma, output px
+#ifndef FR_CLAMP            // the gathered colour is held to the range of this frame's 3 x 3 pixels round the output pixel,
+#define FR_CLAMP 50         // widened by this many hundredths of that range: what changes on a surface that stands still
+#endif                      // (a video on a wall) must not trail behind. Negative: not held.
+groupshared float4 sCam[FR_MAX * 3];
+groupshared uint4 sCamInfo[FR_MAX];
 #endif
 
 float3 ToYCoCg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }
@@ -1796,84 +1938,72 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
             outW = W + wNew;
         }
     }
-#if GATHER
+#if FRAMES
     {
         const int2 cn = clamp(int2(floor((u + 0.5) * 0.25)), 0, int2(Size23.xy) - 1);
-        const GCam cc = GatherCam(0);
-        bool plain = true;
-#if GEDGE
-        {   // not where surfaces at different distances meet: the nearest input pixel's depth is not this pixel's there
-            float dmin = wPix, dmax = wPix;
-            [unroll] for (int ey = -1; ey <= 1; ++ey)
-                [unroll] for (int ex = -1; ex <= 1; ++ex) {
-                    const float dv = sD[(n.y - i0.y + ey) * TILE + (n.x - i0.x + ex)];
-                    dmin = min(dmin, dv);
-                    dmax = max(dmax, dv);
-                }
-            plain = dmax - dmin <= 0.1 * wPix + 2.5 / 255.0;
-        }
-#endif
-        if (plain && cc.valid > 0.5 && Flow2.Load(int4(cn, z, 0)).w > 0.5) {   // (a cell that follows the head)
-            const uint base = (z + Misc.x) * GATHER;
-            // this pixel's point: its depth along its own ray
+        const uint nk = min(uint(PoseInfo.z), uint(FR_MAX));
+        const uint head = Cams.Load(z * CAM_STRIDE);
+        // not where surfaces at different distances meet: the nearest input pixel's depth is not this pixel's there
+        float dmin = wPix, dmax = wPix;
+        [unroll] for (int ey = -1; ey <= 1; ++ey)
+            [unroll] for (int ex = -1; ex <= 1; ++ex) {
+                const float dv = sD[(n.y - i0.y + ey) * TILE + (n.x - i0.x + ex)];
+                dmin = min(dmin, dv);
+                dmax = max(dmax, dv);
+            }
+        const bool plain = dmax - dmin <= 0.1 * wPix + 2.5 / 255.0;
+        // (this frame's slot is usable: the poses came; the cell follows the head and doesn't drift)
+        const float fw = saturate((Flow2.Load(int4(cn, z, 0)).w - 0.75) * 4.0);   // (REFINE: how far the frames hold here)
+        if (plain && sCamInfo[head].x != 0u && fw > 0.0) {
+            const float4 pj = z == 0 ? Proj0 : Proj1;
+            const float4 e0 = z == 0 ? EyePose0[0] : EyePose1[0], e1 = z == 0 ? EyePose0[1] : EyePose1[1],
+                         e2 = z == 0 ? EyePose0[2] : EyePose1[2];
+            // this pixel's point: its depth along its own ray, into the tracking space
             const float2 tt = (u + 0.5) / float2(Size01.xy);
-            const float3 dc = float3(cc.pj.x + tt.x * (cc.pj.y - cc.pj.x), cc.pj.w - tt.y * (cc.pj.w - cc.pj.z), -1.0) *
-                              (cc.scale / max(wPix, 0.5 / 255.0));
-            const float3 X = cc.p + float3(dot(cc.r0, dc), dot(cc.r1, dc), dot(cc.r2, dc));
-            const float inv2s2 = 1.0 / (2.0 * (GSIGMA100 * 0.01) * (GSIGMA100 * 0.01));
+            const float3 dc = float3(pj.x + tt.x * (pj.y - pj.x), pj.w - tt.y * (pj.w - pj.z), -1.0) *
+                              (PoseInfo.y / max(wPix, 0.5 / 255.0));
+            const float3 X = float3(dot(e0.xyz, dc) + e0.w, dot(e1.xyz, dc) + e1.w, dot(e2.xyz, dc) + e2.w);
+            const float inv2s2 = 1.0 / (2.0 * FR_SIGMA * FR_SIGMA);
             float3 gSum = 0.0;
             float gW = 0.0;
             uint gN = 0;
-            [loop] for (uint k = 0; k < GATHER; ++k) {
-                const GCam c = GatherCam(1 + k);
-                if (c.valid < 0.5) continue;
-                const float3 dX = X - c.p;
-                const float3 xc = float3(c.r0.x * dX.x + c.r1.x * dX.y + c.r2.x * dX.z, c.r0.y * dX.x + c.r1.y * dX.y + c.r2.y * dX.z,
-                                         c.r0.z * dX.x + c.r1.z * dX.y + c.r2.z * dX.z);
+            [loop] for (uint k = 0; k < nk; ++k) {
+                const uint4 info = sCamInfo[k];
+                if (info.x == 0u) continue;
+                const float4 c0 = sCam[k * 3], c1 = sCam[k * 3 + 1], c2 = sCam[k * 3 + 2];
+                const float3 dX = X - float3(c0.w, c1.w, c2.w);
+                const float3 xc = float3(c0.x * dX.x + c1.x * dX.y + c2.x * dX.z, c0.y * dX.x + c1.y * dX.y + c2.y * dX.z,
+                                         c0.z * dX.x + c1.z * dX.y + c2.z * dX.z);   // into that frame's eye space
                 if (xc.z > -1e-3) continue;
                 const float2 tp = xc.xy / -xc.z;
-                // the point's place in that frame (input px, pixel centres at + 0.5)
-                const float2 s = float2((tp.x - c.pj.x) / (c.pj.y - c.pj.x), (c.pj.w - tp.y) / (c.pj.w - c.pj.z)) * float2(Size01.xy);
-                if (any(s < 0.0) || any(s >= float2(Size01.xy))) continue;
-                const int2 ni = int2(floor(s));
-                const float4 ctr = Pack.Load(int4(ni, base + k, 0));
-                const float want = c.scale / -xc.z;
-                if (abs(ctr.a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
+                // the point's place in that frame (input px, pixel centres at + 0.5), within the part that was kept
+                const float2 sp = float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * float2(Size01.xy);
+                const float2 lo = float2(UnpackOrg(info.z)), hi = float2(UnpackOrg(info.w));
+                if (any(sp < lo + 0.5) || any(sp >= hi - 0.5)) continue;
+                const uint slice = z * nk + k;
+                const float want = PoseInfo.y / -xc.z;
+                if (abs(Ring.Load(int4(int2(floor(sp)), slice, 0)).a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
                 ++gN;
-#if GSUP == 1
-                {
-                    const float2 dd = (float2(ni) + 0.5 - s) * ScaleInfo.xy;
+                const int2 b0 = int2(floor(sp - 0.5));
+                [unroll] for (int j = 0; j < 4; ++j) {   // the 2 x 2 pixels round the place
+                    const int2 pi = b0 + int2(j & 1, j >> 1);
+                    const float2 dd = (float2(pi) + 0.5 - sp) * ScaleInfo.xy;
                     const float w = exp(-dot(dd, dd) * inv2s2);
-                    gSum += w * ctr.rgb;
+                    gSum += w * Ring.Load(int4(pi, slice, 0)).rgb;
                     gW += w;
                 }
-#elif GSUP == 2
-                {
-                    const int2 b0 = int2(floor(s - 0.5));
-                    [unroll] for (int j = 0; j < 4; ++j) {
-                        const int2 pi = clamp(b0 + int2(j & 1, j >> 1), 0, int2(Size01.xy) - 1);
-                        const float2 dd = (float2(pi) + 0.5 - s) * ScaleInfo.xy;
-                        const float w = exp(-dot(dd, dd) * inv2s2);
-                        gSum += w * Pack.Load(int4(pi, base + k, 0)).rgb;
-                        gW += w;
-                    }
-                }
-#else
-                [unroll] for (int dy = -1; dy <= 1; ++dy)
-                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                        const int2 pi = clamp(ni + int2(dx, dy), 0, int2(Size01.xy) - 1);
-                        const float2 dd = (float2(pi) + 0.5 - s) * ScaleInfo.xy;
-                        const float w = exp(-dot(dd, dd) * inv2s2);
-                        gSum += w * Pack.Load(int4(pi, base + k, 0)).rgb;
-                        gW += w;
-                    }
-#endif
             }
-#if GBLEND   // the more frames show the point, the more they count against the history (all of them: no history at all)
-            if (gN >= GMIN && gW > 1e-6) outC = lerp(outC, gSum / gW, saturate(float(gN - GMIN + 1) / float(GATHER - GMIN + 1)));
-#else
-            if (gN >= GMIN && gW > 1e-6) outC = gSum / gW;
+            // the more frames show the point, the more they count against the history (all of them: no history at all)
+            if (gN >= FR_MIN && gW > 1e-6) {
+                float3 gc = gSum / gW;
+#if FR_CLAMP >= 0
+                {
+                    const float3 m = (FR_CLAMP * 0.01) * (ymax - ymin) + 1.0 / 64.0;
+                    gc = FromYCoCg(clamp(ToYCoCg(gc), ymin - m, ymax + m));
+                }
 #endif
+                outC = lerp(outC, gc, fw * saturate(float(gN - FR_MIN + 1) / float(max(nk, uint(FR_MIN)) - FR_MIN + 1)));
+            }
         }
     }
 #endif
@@ -1906,11 +2036,16 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
         sIn[k] = saturate(InX(Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).rgb));
 #endif
     }
-#if GATHER
-    for (uint ci = gi; ci < GCAMS; ci += 64) {   // the cameras: this frame's (slot 0's texels 8..12), then each slot's
-        const uint cam = ci / 5, col = ci % 5;
-        sCam[ci] = cam == 0 ? Pack.Load(int4(8 + col, Size01.y, (z + Misc.x) * GATHER, 0))
-                            : Pack.Load(int4(col, Size01.y, (z + Misc.x) * GATHER + cam - 1, 0));
+#if FRAMES
+    {   // the kept frames' eye poses and what each slot holds
+        const uint nk = min(uint(PoseInfo.z), uint(FR_MAX));
+        if (gi < nk) {
+            const uint at = CAM_SLOT(z, gi);
+            sCam[gi * 3] = asfloat(Cams.Load4(at));
+            sCam[gi * 3 + 1] = asfloat(Cams.Load4(at + 16));
+            sCam[gi * 3 + 2] = asfloat(Cams.Load4(at + 32));
+            sCamInfo[gi] = Cams.Load4(at + 48);
+        }
     }
 #endif
     GroupMemoryBarrierWithGroupSync();
@@ -2457,6 +2592,265 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
     }
 }
 #endif
+
+// =============================================================================================
+#elif TPASS == TP_RINGCHK
+
+// [temporal] frames: is the oldest kept frame still where the poses say? A thousand points of this frame, each
+// taken by its depth and the poses to its place in that frame; where that frame's depth there agrees, the two
+// pictures' luma round the point is compared, and one least-squares step over all points gives how far that frame's
+// picture lies from this one's (Cams, for GLOBAL's RingAdvance). The poses' own motion is taken out before the
+// comparison, so what is measured is small and adds up without the motion estimate's errors: a slide of a tenth of
+// a pixel a frame shows after three frames. Asked of the whole work area and of each quarter of it. One group per
+// slice, before GLOBAL.
+Texture2DArray<float4> Src : register(t0);
+Texture2DArray<float4> Ring : register(t1);
+RWByteAddressBuffer    Cams : register(u0);
+
+#define CT 256
+groupshared float4 gA[4 * CT];   // per quarter of the work area: sums of Ix Ix, Ix Iy, Iy Iy, points
+groupshared float2 gB[4 * CT];   // ... of Ix It, Iy It
+
+float SrcLuma(int2 p, uint z)
+{
+    p = clamp(p, 0, int2(Size01.xy) - 1);
+    return Luma(saturate(InX(Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).rgb)));
+}
+
+[numthreads(CT, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    const uint z = gid.z;
+    const uint n = clamp(uint(PoseInfo.z), 1u, 16u);
+    const uint head = Cams.Load(z * CAM_STRIDE);       // (the newest kept frame: the one before this)
+    uint old = n;
+    [loop] for (uint k = 1; k <= n; ++k) {
+        const uint sl = (head + k) % n;
+        if (old == n && Cams.Load(CAM_SLOT(z, sl) + 48) != 0u) old = sl;
+    }
+    float4 sa0 = 0.0, sa1 = 0.0, sa2 = 0.0, sa3 = 0.0;
+    float2 sb0 = 0.0, sb1 = 0.0, sb2 = 0.0, sb3 = 0.0;
+    if (old < n && PoseInfo.x != 0.0) {
+        const uint at = CAM_SLOT(z, old);
+        const float4 c0 = asfloat(Cams.Load4(at)), c1 = asfloat(Cams.Load4(at + 16)), c2 = asfloat(Cams.Load4(at + 32));
+        const uint4 info = Cams.Load4(at + 48);
+        const float2 klo = float2(UnpackOrg(info.z)), khi = float2(UnpackOrg(info.w));
+        const float4 pj = z == 0 ? Proj0 : Proj1;
+        const float4 e0 = z == 0 ? EyePose0[0] : EyePose1[0], e1 = z == 0 ? EyePose0[1] : EyePose1[1],
+                     e2 = z == 0 ? EyePose0[2] : EyePose1[2];
+        const uint2 lo = (WorkLo(1) / 8u) * 16u + 8u, hi = min((WorkHi(1) / 8u) * 16u, Size01.xy) - 8u;
+        const uint slice = z * n + old;
+        [loop] for (uint j = 0; j < 4; ++j) {
+            // a point of this frame (spread over the work area by a hash of its number)
+            uint hsh = (gi * 4u + j) * 2654435761u;
+            hsh ^= hsh >> 15; hsh *= 2246822519u; hsh ^= hsh >> 13;
+            const int2 c = int2(lo + uint2(hsh & 0xffffu, hsh >> 16) % max(hi - lo, 1u));
+            const uint2 half = uint2(c) * 2u >= lo + hi ? 1u : 0u;
+            const float4 qm = float4(half.x + half.y * 2u == uint4(0u, 1u, 2u, 3u));   // (the point's quarter)
+            const float a = Src.Load(int4(min(c + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).a;
+            const float2 tt = (float2(c) + 0.5) / float2(Size01.xy);
+            const float3 dc = float3(pj.x + tt.x * (pj.y - pj.x), pj.w - tt.y * (pj.w - pj.z), -1.0) * (PoseInfo.y / max(a, 0.5 / 255.0));
+            const float3 X = float3(dot(e0.xyz, dc) + e0.w, dot(e1.xyz, dc) + e1.w, dot(e2.xyz, dc) + e2.w);
+            const float3 dX = X - float3(c0.w, c1.w, c2.w);
+            const float3 xc = float3(c0.x * dX.x + c1.x * dX.y + c2.x * dX.z, c0.y * dX.x + c1.y * dX.y + c2.y * dX.z,
+                                     c0.z * dX.x + c1.z * dX.y + c2.z * dX.z);
+            if (xc.z > -1e-3) continue;
+            const float2 tp = xc.xy / -xc.z;
+            const float2 sp = float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * float2(Size01.xy);
+            if (any(sp < klo + 3.0) || any(sp >= khi - 3.0)) continue;
+            const float want = PoseInfo.y / -xc.z;
+            if (abs(Ring.Load(int4(int2(floor(sp)), slice, 0)).a - want) > 1.5 / 255.0 + 0.02 * want) continue;
+            // 3 x 3 round the point: this frame's luma and gradient, that frame's luma at the matching places
+            float L[5][5];
+            [unroll] for (int y = 0; y < 5; ++y)
+                [unroll] for (int x = 0; x < 5; ++x) L[y][x] = SrcLuma(c + int2(x - 2, y - 2), z);
+            const float2 rp = sp - 0.5;
+            const int2 r0 = int2(floor(rp));
+            const float2 rf = rp - float2(r0);
+            float R[4][4];
+            [unroll] for (int y2 = 0; y2 < 4; ++y2)
+                [unroll] for (int x2 = 0; x2 < 4; ++x2) R[y2][x2] = Luma(Ring.Load(int4(r0 + int2(x2 - 1, y2 - 1), slice, 0)).rgb);
+            float4 pa = float4(0.0, 0.0, 0.0, 1.0);
+            float2 pb = 0.0;
+            [unroll] for (int wy = 0; wy < 3; ++wy)
+                [unroll] for (int wx = 0; wx < 3; ++wx) {
+                    const float ix = 0.5 * (L[wy + 1][wx + 2] - L[wy + 1][wx]), iy = 0.5 * (L[wy + 2][wx + 1] - L[wy][wx + 1]);
+                    const float ref = lerp(lerp(R[wy][wx], R[wy][wx + 1], rf.x), lerp(R[wy + 1][wx], R[wy + 1][wx + 1], rf.x), rf.y);
+                    const float it = clamp(ref - L[wy + 1][wx + 1], -0.1, 0.1);   // (a point that changed weighs no more than this)
+                    pa.xyz += float3(ix * ix, ix * iy, iy * iy);
+                    pb += float2(ix, iy) * it;
+                }
+            sa0 += qm.x * pa; sa1 += qm.y * pa; sa2 += qm.z * pa; sa3 += qm.w * pa;
+            sb0 += qm.x * pb; sb1 += qm.y * pb; sb2 += qm.z * pb; sb3 += qm.w * pb;
+        }
+    }
+    gA[gi] = sa0; gA[CT + gi] = sa1; gA[2 * CT + gi] = sa2; gA[3 * CT + gi] = sa3;
+    gB[gi] = sb0; gB[CT + gi] = sb1; gB[2 * CT + gi] = sb2; gB[3 * CT + gi] = sb3;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint s = CT / 2; s > 0; s >>= 1) {
+        if (gi < s) {
+            [unroll] for (uint q = 0; q < 4; ++q) {
+                gA[q * CT + gi] += gA[q * CT + gi + s];
+                gB[q * CT + gi] += gB[q * CT + gi + s];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) {
+        // that frame's picture = this one's shifted by e: ref - cur = -grad . e  ->  (sum g g^T) e = -sum g It.
+        // Over the whole work area, and over each quarter of it: walking forward, or a platform turning, slides the
+        // quarters apart and the whole not at all. The largest of the five counts.
+        float4 qa[5];
+        float2 qb[5];
+        qa[4] = 0.0;
+        qb[4] = 0.0;
+        [unroll] for (uint q = 0; q < 4; ++q) {
+            qa[q] = gA[q * CT];
+            qb[q] = gB[q * CT];
+            qa[4] += qa[q];
+            qb[4] += qb[q];
+        }
+        float2 e = 0.0;
+        [unroll] for (uint q2 = 0; q2 < 5; ++q2) {
+            const float4 A4 = qa[q2];
+            const float2 B2 = qb[q2];
+            const float det = A4.x * A4.z - A4.y * A4.y;
+            if (A4.w >= (q2 < 4 ? 48.0 : 64.0) && det > 1e-12 * max(A4.x * A4.z, 1e-20)) {
+                const float2 eq = -float2(A4.z * B2.x - A4.y * B2.y, A4.x * B2.y - A4.y * B2.x) / det;
+                if (dot(eq, eq) > dot(e, e)) e = eq;
+            }
+        }
+        Cams.Store2(z * CAM_STRIDE + 4, asuint(e));
+    }
+}
+
+// =============================================================================================
+#elif TPASS == TP_RINGCELL
+
+// [temporal] frames: what RINGCHK asks of the whole picture, asked of every 8 x 8 input pixels (an L3 cell, LK's
+// grid). This frame's half-resolution luma and its gradient (Pack1) over the 16 x 16 input pixels round the cell;
+// each of those 64 points taken by its depth and the poses to its place in the oldest kept frame, whose luma there
+// is filtered as L1 is (four bilinear taps make LUMA's 4 x 4 binomial); one least-squares step: how far that
+// frame's picture lies from this one's round the cell (Slide, input px, a running mean over the frames; 0 where
+// nothing can be said). Something that moves too slowly for one frame's motion estimate to show (a slow avatar, a
+// video on a wall, the stick barely pushed) has moved by then. REFINE reads it: such cells are not put together
+// from the frames. REFINE's groups (L2 cells), one thread in four working; before this frame takes the oldest
+// one's slot.
+Texture2DArray<float4>  Pack1 : register(t0);
+Texture2DArray<float4>  Src : register(t1);       // its alpha: the depth
+Texture2DArray<float4>  Ring : register(t2);
+ByteAddressBuffer       Cams : register(t3);
+RWTexture2DArray<uint>  Slide : register(u0);     // x, y as two half floats (a format this pass can read back)
+
+#ifndef FR_SMOOTH    // hundredths: how much of the running mean one frame's estimate is. The frames are aliased, each
+#define FR_SMOOTH 35 // its own way, so one estimate is noisy; a slide is there in every frame
+#endif
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    if (any(tid.xy >= RefCells.zw)) return;
+    const uint2 id = RefCells.xy + tid.xy;                      // REFINE's L2 cell
+    if (any(id >= Size23.xy)) return;
+    // each L3 cell once: by its even L2 cell, or (cut by the region's edge) by the row's or column's first
+    if (((id.x & 1u) != 0u && tid.x != 0u) || ((id.y & 1u) != 0u && tid.y != 0u)) return;
+    const uint z = tid.z;
+    const uint2 cell = min(id >> 1, Size23.zw - 1u);
+    const uint n = clamp(uint(PoseInfo.z), 1u, 16u);
+    const uint head = Cams.Load(z * CAM_STRIDE);                // (the newest kept frame: the one before this)
+    uint old = n;
+    [loop] for (uint k = 1; k <= n; ++k) {
+        const uint sl = (head + k) % n;
+        if (old == n && Cams.Load(CAM_SLOT(z, sl) + 48) != 0u) old = sl;
+    }
+    // The running mean so far is where this frame looks first: the step then measures only what is left, so a slide
+    // that builds up over the frames is followed however far it goes (one step alone reaches a pixel or two).
+    const uint pv = Slide[uint3(cell, z)];
+    const float2 prev = min(max(float2(f16tof32(pv), f16tof32(pv >> 16)), -64.0), 64.0);   // (never a NaN that would stay)
+    float2 left = 0.0;
+    bool have = false;
+    const bool kept = old < n && PoseInfo.x != 0.0;
+    if (kept) {
+        const uint at = CAM_SLOT(z, old);
+        const float4 c0 = asfloat(Cams.Load4(at)), c1 = asfloat(Cams.Load4(at + 16)), c2 = asfloat(Cams.Load4(at + 32));
+        const uint4 info = Cams.Load4(at + 48);
+        const float2 klo = float2(UnpackOrg(info.z)), khi = float2(UnpackOrg(info.w));
+        const float4 pj = z == 0 ? Proj0 : Proj1;
+        const float4 e0 = z == 0 ? EyePose0[0] : EyePose1[0], e1 = z == 0 ? EyePose0[1] : EyePose1[1],
+                     e2 = z == 0 ? EyePose0[2] : EyePose1[2];
+        const float2 sz = float2(Size01.xy), isz = 1.0 / sz;
+        const float slice = float(z * n + old);
+        const int2 l0 = int2(cell) * 4 - 2;                     // the window's first L1 pixel
+        float3 G = 0.0;
+        float2 b = 0.0;
+        float cnt = 0.0;
+        [loop] for (int y = 0; y < 8; ++y)
+            [loop] for (int x = 0; x < 8; ++x) {
+                const int2 l = l0 + int2(x, y);
+                if (any(l < 0) || any(l >= int2(Size01.zw))) continue;
+                // the L1 pixel's centre (input px, pixel centres at + 0.5), its point by the depth there
+                const int2 p = min(l * 2, int2(Size01.xy) - 1);
+                const float a = Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).a;
+                const float2 tt = (float2(l) * 2.0 + 1.0) * isz;
+                const float3 dc = float3(pj.x + tt.x * (pj.y - pj.x), pj.w - tt.y * (pj.w - pj.z), -1.0) * (PoseInfo.y / max(a, 0.5 / 255.0));
+                const float3 X = float3(dot(e0.xyz, dc) + e0.w, dot(e1.xyz, dc) + e1.w, dot(e2.xyz, dc) + e2.w);
+                const float3 dX = X - float3(c0.w, c1.w, c2.w);
+                const float3 xc = float3(c0.x * dX.x + c1.x * dX.y + c2.x * dX.z, c0.y * dX.x + c1.y * dX.y + c2.y * dX.z,
+                                         c0.z * dX.x + c1.z * dX.y + c2.z * dX.z);
+                if (xc.z > -1e-3) continue;
+                const float2 tp = xc.xy / -xc.z;
+                const float2 sp = float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * sz + prev;
+                if (any(sp < klo + 2.5) || any(sp >= khi - 2.5)) continue;
+                const float4 rv = 0.25 * (Ring.SampleLevel(LinearClamp, float3((sp + float2(-0.75, -0.75)) * isz, slice), 0) +
+                                          Ring.SampleLevel(LinearClamp, float3((sp + float2(0.75, -0.75)) * isz, slice), 0) +
+                                          Ring.SampleLevel(LinearClamp, float3((sp + float2(-0.75, 0.75)) * isz, slice), 0) +
+                                          Ring.SampleLevel(LinearClamp, float3((sp + float2(0.75, 0.75)) * isz, slice), 0));
+                const float want = PoseInfo.y / -xc.z;
+                if (abs(rv.a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
+                const float3 pk = Pack1.Load(int4(l, z, 0)).xyz;
+                const float it = clamp(Luma(rv.rgb) - pk.x, -0.1, 0.1);       // (a point that changed weighs no more than this)
+                G += float3(pk.y * pk.y, pk.y * pk.z, pk.z * pk.z);
+                b += pk.yz * it;
+                cnt += 1.0;
+            }
+        if (cnt >= 24.0) {
+            G.xz += Tune1.y;   // (LK's ridge: a window without texture says nothing)
+            const float det = G.x * G.z - G.y * G.y;
+            // that frame's luma at the place + prev + left is this frame's: left = -(G^-1 b), L1 px -> input px
+            left = -2.0 * float2(G.z * b.x - G.y * b.y, G.x * b.y - G.y * b.x) / max(det, 1e-12);
+            have = true;
+        }
+    }
+    // the running mean (nothing kept: it starts anew; nothing to say this frame: it fades)
+    float2 m = 0.0;
+    if (kept) m = have ? prev + (FR_SMOOTH * 0.01) * left : prev * (1.0 - FR_SMOOTH * 0.01);
+    m = min(max(m, -64.0), 64.0);
+    Slide[uint3(cell, z)] = f32tof16(m.x) | (f32tof16(m.y) << 16);
+}
+
+// =============================================================================================
+#elif TPASS == TP_RING
+
+// [temporal] frames: this frame into its slot of the ring (GLOBAL chose the slot and noted the frame's eye pose
+// there): the colour as the passes read it, the alpha (the inverse depth) as it is. LUMA's groups, 16 x 16 input
+// pixels each over the work area: frames are found again only there.
+Texture2DArray<float4>   Src : register(t0);
+ByteAddressBuffer        Cams : register(t1);
+RWTexture2DArray<float4> Ring : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
+{
+    const uint z = gid.z;
+    const uint slice = z * uint(PoseInfo.z) + Cams.Load(z * CAM_STRIDE);
+    const uint2 p0 = (WorkLo(1) / 8u + gid.xy) * 16u + gt.xy * 2u;
+    [unroll] for (uint j = 0; j < 4; ++j) {
+        const uint2 p = p0 + uint2(j & 1u, j >> 1);
+        if (any(p >= Size01.xy)) continue;
+        const float4 v = Src.Load(int4(min(p + SrcRect.xy, SrcRect.zw - 1u), z + Misc.x, 0));
+        Ring[uint3(p, slice)] = float4(saturate(InX(v.rgb)), v.a);
+    }
+}
 
 // =============================================================================================
 #elif TPASS == TP_COPY

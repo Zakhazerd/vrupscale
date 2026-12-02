@@ -307,13 +307,18 @@ struct TParams {   // cbuffer TParams in temporal.hlsl
     float tune3[4];          // localCheck (bits), localAgree (input px), localAperture, 0
     uint32_t work[4];        // L4 pixels the pyramid is built over (x0, y0, x1, y1): the region and a margin
     uint32_t sharp[4];       // the sharpening area: w, h (centred on the region, at least its size), 0, 0
-    float poseInfo[4];       // the head model: [0] 1 = the head's turn since the last frame is known (poseR0/1)
-    float poseR0[12];        // slice 0's turn: rows (xyz, 0) of the rotation from this frame's view directions to the last's
+    float poseInfo[4];       // the head model: [0] 1 = the head's turn since the last frame is known (poseR0/1);
+                             // [temporal] frames: [1] the depth scale (alpha = scale / m), [2] frames kept, [3] how far
+                             // (input px) the oldest kept frame's picture may lie from where the poses put it (framesFit)
+    float poseR0[12];        // slice 0's turn: rows (xyz) of the rotation from this frame's view directions to the last's;
+                             // w (frames only, else 0): the eye's movement since then over the depth scale
     float poseR1[12];        // slice 1's
     float proj0[4];          // slice 0's projection (tangents l, r, raw top, raw bottom, as SteamVR reports them)
     float proj1[4];          // slice 1's
+    float eyePose0[12];      // frames: slice 0's eye in the tracking space for the frame being processed (rows: world
+    float eyePose1[12];      // from eye, the position in w); slice 1's
 };
-static_assert(sizeof(TParams) == 480, "cbuffer layout must match temporal.hlsl");
+static_assert(sizeof(TParams) == 576, "cbuffer layout must match temporal.hlsl");
 
 class ContentProbe;
 // One temporal run: its parameters and what it binds, worked out on the CPU (PrepareStream), then
@@ -463,6 +468,7 @@ void CaptureTick(LONGLONG now);      // render tick: a capture that got one eye 
 void ControlPublishCapture(const VuCapture &c);
 uint32_t ControlCaptureAck();
 bool ControlPoseTurn(int eye, float r[9]);   // [temporal] headModel=pose: an eye's turn between the last two game frames
+bool ControlPoseFrame(int eye, float rel[12], float pose[12]);   // [temporal] frames: with its movement, and its pose now
 void ControlInit(bool realCompositor);
 void ControlTick();                  // caller holds g_workLock
 void ControlNoteCommandLists();

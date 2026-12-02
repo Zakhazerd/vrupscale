@@ -153,6 +153,10 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
         const wchar_t h0 = hm.empty() ? L'a' : towlower(hm[0]);
         c.headModel = h0 == L'p' ? 2 : (h0 == L't' ? 1 : 0);   // pose, turn, affine
     }
+    c.frames = ReadInt(ini, L"temporal", L"frames", d.frames);
+    c.frames = c.frames < 2 ? 0 : (c.frames > 16 ? 16 : c.frames);
+    c.depthScale = ReadFloat(ini, L"temporal", L"depthScale", d.depthScale);
+    c.framesFit = ReadFloat(ini, L"temporal", L"framesFit", d.framesFit);
 
     c.gazeFollow = ReadBool(ini, L"eyes", L"followGaze", d.gazeFollow);
     c.gazeShow = ReadBool(ini, L"eyes", L"showGaze", d.gazeShow);
@@ -280,6 +284,9 @@ void PrintConfig(const Config &c)
          c.localTrust, c.localGate, c.localRatio, c.temporalArea, c.gazeArea, c.maxStreams, c.linkPools, c.linkGapMs, c.detectContent,
          c.probeWindowMs, c.commandLists, c.fsrFlow ? "fsr3" : "default", c.depthAlpha ? "alpha" : "off",
          c.headModel == 2 ? "pose" : (c.headModel == 1 ? "turn" : "affine"));
+    if (c.frames)
+        LOGI("config: frames=%d depthScale=%.3f framesFit=%.2f%s", c.frames, c.depthScale, c.framesFit,
+             (c.depthAlpha && c.headModel == 2) ? "" : " (off: it needs depth=alpha and headModel=pose)");
     LOGI("config: match min=%dx%d aspect=[%.2f, %.2f] requireShared=%d followCopies=%d maxArraySize=%d onlySizes=%zu excludeSizes=%zu",
          c.minWidth, c.minHeight, c.minAspect, c.maxAspect, c.requireShared, c.followCopies, c.maxArraySize,
          c.onlySizes.size(), c.excludeSizes.size());
