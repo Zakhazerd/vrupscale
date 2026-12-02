@@ -20,9 +20,10 @@ struct DeepLResult {
     bool fatal = false;               // asking again won't help until something changes: the key was refused (403),
                                       // or this month's characters are used up (456)
 };
-// source, target: language tags as the app keeps them ("ja", "en-US").
+// source, target: language tags as the app keeps them ("ja", "en-US"). context: what came before the texts (for
+// speech: the sentences just said), which DeepL reads to translate them better and does not translate.
 DeepLResult DeepLTranslate(const std::wstring &key, const std::vector<std::wstring> &texts, const std::wstring &source,
-                           const std::wstring &target);
+                           const std::wstring &target, const std::wstring &context = std::wstring());
 
 struct DeepLUsage {
     bool ok = false;

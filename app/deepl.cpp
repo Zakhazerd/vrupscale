@@ -61,12 +61,14 @@ std::string LangCode(const std::wstring &tag, bool target)
     return lang == "EN" ? "EN-US" : (lang == "PT" ? "PT-PT" : lang);
 }
 
-std::string RequestBody(const std::vector<std::wstring> &texts, const std::wstring &source, const std::wstring &target)
+std::string RequestBody(const std::vector<std::wstring> &texts, const std::wstring &source, const std::wstring &target,
+                        const std::wstring &context = std::wstring())
 {
     std::string b = "{\"text\":[";
     for (size_t i = 0; i < texts.size(); ++i) b += (i ? "," : "") + JsonString(texts[i]);
-    b += "],\"source_lang\":\"" + LangCode(source, false) + "\",\"target_lang\":\"" + LangCode(target, true) + "\"}";
-    return b;
+    b += "],\"source_lang\":\"" + LangCode(source, false) + "\",\"target_lang\":\"" + LangCode(target, true) + "\"";
+    if (!context.empty()) b += ",\"context\":" + JsonString(context);
+    return b + "}";
 }
 
 // The translations in an answer, in order. False if it isn't one.
@@ -204,7 +206,7 @@ std::wstring DeepLServer(const std::wstring &key)
 }
 
 DeepLResult DeepLTranslate(const std::wstring &key, const std::vector<std::wstring> &texts, const std::wstring &source,
-                           const std::wstring &target)
+                           const std::wstring &target, const std::wstring &context)
 {
     DeepLResult r;
     if (!DeepLKeyPlausible(key)) {
@@ -217,7 +219,7 @@ DeepLResult DeepLTranslate(const std::wstring &key, const std::vector<std::wstri
         return r;
     }
     std::string answer;
-    if (!Request(key, L"/v2/translate", RequestBody(texts, source, target), answer, r.status, r.error)) {
+    if (!Request(key, L"/v2/translate", RequestBody(texts, source, target, context), answer, r.status, r.error)) {
         r.error = L"DeepL: " + r.error;
         return r;
     }
@@ -278,6 +280,9 @@ int DeepLSelfTest(std::wstring &report)
     check(body == "{\"text\":[\"a \\\"b\\\" \\\\ \\n c\",\"\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF\"],"
                   "\"source_lang\":\"JA\",\"target_lang\":\"EN-US\"}",
           L"deepl: the request holds the texts (escaped, UTF-8) and the languages");
+    check(RequestBody({ L"b" }, L"ja", L"en-US", L"a \"said\" before") ==
+              "{\"text\":[\"b\"],\"source_lang\":\"JA\",\"target_lang\":\"EN-US\",\"context\":\"a \\\"said\\\" before\"}",
+          L"deepl: what came before the texts goes along as context");
     JVal echo;
     check(Parse(body, echo) && echo.Find("text") && echo.Find("text")->items.size() == 2 &&
               FromUtf8(Unescape(echo.Find("text")->items[0].raw)) == texts[0],
