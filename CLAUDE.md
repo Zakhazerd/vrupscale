@@ -278,6 +278,8 @@ FSR 1 for reference: 23.06 far / 22.27 whole at ×1, 22.80 / 22.06 at ×4, 39.79
 
 The motion itself (per L2 cell against the true motion, cells away from edges): far background 0.63 → 0.19 px at ×1, 1.78 → 0.48 px at ×4 (cells on the global model: 2.09 → 0.22); panels 0.34 → 0.11 and 0.54 → 0.16. The rest of the far error at ×4 is the 4% of cells that switched to a local motion. At the default Motion tolerance the panels' confidence stays at 0.08–0.12 with depth too: their speckle is finer than an input pixel and doesn't match from frame to frame even with exact motion, so 0.3 rejects it; that is why near gains little there.
 
+With FSR 3 optical flow (`opticalFlow=fsr3`, same scenes, same day): without depth it is no better than the default flow. Whole frame within 0.07 dB at 400×440, 36.90 → 36.92 and 32.22 → 32.05 on the large scene; far cells 0.62–0.65 px at ×1, 1.85–2.14 at ×4, 1.68–1.72 on the large scene. It replaces only the coarse search, and what goes wrong is the one affine head model, which 88–99% of the cells use. With depth it does a little better than the default flow: ×4 at 0.9 whole 22.14 → 22.47, the large scene at 0.9 34.69 → 34.80. The moving object is as bad (24.90).
+
 GPU cost (self-test performance section, area 0.6, per eye; the test's alpha is flat, so this is the cost, not the quality): 0.295 → 0.459 ms at 1561², 0.63 → 1.0–1.27 ms at 2756². Nearly all of it is GLOBAL (0.025 → 0.170 ms at 1561²): one thread solves the 9×9 system four times with indexed arrays (local memory), and 29 sums are reduced instead of 13. Not optimised; the system's block structure (x and y blocks of 4 joined only by tz) would allow a closed form. ACCUM 0.075 → 0.087.
 
 Problems found, not solved:
@@ -288,7 +290,7 @@ Problems found, not solved:
 Not tried or not verified:
 - Anything in VRChat: the shader (depth only into the VR eye cameras, not mirrors or VRChat's cameras, local only, a marker so the DLL knows the alpha holds depth this frame), what a depth texture costs VRChat in heavy worlds (usually a depth light: the scene drawn once more), and whether the alpha survives worlds with post-processing. VRChat's eye textures are R8G8B8A8_UNORM_SRGB (the headset log), so 8 bits of alpha; 1/distance spends them where parallax is.
 - The dilated depth at edges (the nearest surface of the 3×3, as FSR 2 does) instead of the nearest input pixel's.
-- FSR 3's upscaler fed with this depth and these motion vectors.
+- FSR 3's upscaler fed with this depth and these motion vectors. FSR 3 has no motion estimation for its upscaler (its optical flow is frame generation's, and already our coarse search), so this would replace ACCUM and OUT only. FSR 2's accumulation in place of ours (`fsr2-experiments` 9321728, 2026-10-16) lost 1.54 dB on the whole frame and 3.71 on the moving object, and 1.1 on the background even with the true motion; our confidence stood in for its depth clip, so depth would change only the revealed areas (1–4% of the pixels here). FSR is built for a camera jittered every frame and exact motion vectors; VRChat has neither, and an avatar shader can't jitter the world. The harness can settle it with the true motion and depth (FSR's best case) before anything else.
 
 ## Open: the gaze read the right way up (`dev`, not released, not tried in a headset)
 
