@@ -322,6 +322,153 @@ static void EnsureEyeTarget(Gfx &g, EyeTarget &t, int w, int h)
     g.dev->CreateQuery(&qt, &t.t1);
 }
 
+// ---------------------------------------------------------------------------------------------
+// [temporal] poseSource: SteamVR's distortion shader's constant buffers (their layout: src/compositor.cpp), filled with the
+// scene's true poses and bound to the vertex shader at the eye draws (DrawEye), so that the DLL's reader can be tested.
+// VRUPSCALE_TEST_CB: 1 "map" dynamic buffers written by Map(WRITE_DISCARD) on the context the draws are recorded on (what
+// SteamVR most likely does), 2 "update" default buffers written by UpdateSubresource, 3 "offset" one dynamic buffer holding
+// all three, bound with VSSetConstantBuffers1's windows. VRUPSCALE_TEST_CB_FALLBACK=1: the table's index points at a stale
+// entry (its predicted vsync isn't the target) and the fallback at the right one, as when SteamVR's choice falls back.
+// VRUPSCALE_TEST_CB_TRANSPOSE=1: every matrix written transposed (the other convention), which the reader must refuse.
+struct CompEye {
+    bool valid = false;
+    uint32_t frameId = 0;
+    double R[9] = {}, p[3] = {};      // world from the rendered eye (row-major) and where it is
+    double Rc[9] = {}, pc[3] = {};    // ... the eye the compositor warps to (g_matCurrent0)
+    double proj[4] = {};              // tangents l, r, raw top, raw bottom
+};
+static CompEye g_compEye[2];
+static int g_compMode = 0;
+static bool g_compFallback = false, g_compTranspose = false;
+static uint8_t g_compTable[2800];     // cb2: kept from draw to draw, as SteamVR's
+static uint32_t g_compVsync = 100;
+static ID3D11Buffer *g_compBuf[4] = {};
+
+static void CompRelease() { for (auto &b : g_compBuf) SafeRelease(b); g_compMode = 0; }
+
+static bool CompInit(Gfx &g, int mode)
+{
+    CompRelease();
+    memset(g_compTable, 0, sizeof(g_compTable));
+    const UINT sizes[4] = { 304, 0, 2800, 400 };
+    for (int k = 0; k < 4 && mode != 3; ++k) {
+        if (!sizes[k]) continue;
+        D3D11_BUFFER_DESC d = { sizes[k], mode == 1 ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER,
+                                mode == 1 ? (UINT)D3D11_CPU_ACCESS_WRITE : 0u, 0, 0 };
+        if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compBuf[k]))) return false;
+    }
+    if (mode == 3) {   // one buffer: cb0 at constant 0 (32 constants), cb2 at 32 (176), cb3 at 208 (32)
+        D3D11_BUFFER_DESC d = { 4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+        if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compBuf[1]))) return false;
+    }
+    g_compMode = mode;
+    return true;
+}
+
+// v' = v M with the registers as rows: eye to world holds the eye's axes in reg0..2 and its position in reg3; world to eye
+// the rows of R and -R^T p
+static void CompRigid(float *m, const double R[9], const double p[3], bool inverse)
+{
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) m[r * 4 + c] = (float)(inverse ? R[r * 3 + c] : R[c * 3 + r]);
+    m[3] = m[7] = m[11] = 0.0f;
+    for (int c = 0; c < 3; ++c) m[12 + c] = (float)(inverse ? -(R[c] * p[0] + R[3 + c] * p[1] + R[6 + c] * p[2]) : p[c]);
+    m[15] = 1.0f;
+}
+
+// OpenVR's projection for raw tangents (GetProjectionRaw's), transposed into the same registers
+static void CompProj(float *m, const double pj[4])
+{
+    const double l = pj[0], r = pj[1], t = pj[2], b = pj[3], n = 0.05, f = 100.0;
+    memset(m, 0, 64);
+    m[0] = (float)(2.0 / (r - l));
+    m[5] = (float)(2.0 / (b - t));
+    m[8] = (float)((r + l) / (r - l));
+    m[9] = (float)((b + t) / (b - t));
+    m[10] = (float)(-f / (f - n));
+    m[11] = -1.0f;
+    m[14] = (float)(-f * n / (f - n));
+}
+
+// Before eye `eye`'s draw: the table gets its frame (its entry: frame id mod 3), and the three buffers are written and bound
+static void CompBind(Gfx &g, int eye)
+{
+    const CompEye &ce = g_compEye[eye];
+    const uint32_t entry = ce.frameId % 3;
+    uint8_t *eb = g_compTable + 16 + entry * 928, *ob = eb + 32 + eye * 448;
+    const uint32_t hdr[3] = { ce.frameId, g_compVsync, g_compVsync + 1 };   // nFrameId, nVsyncId, nPredictedVsyncId
+    memcpy(eb, hdr, sizeof(hdr));
+    float m[16];
+    auto Put = [](uint8_t *dst, const float *mm) {           // (transposed: VRUPSCALE_TEST_CB_TRANSPOSE)
+        float t[16];
+        for (int i = 0; i < 16; ++i) t[i] = g_compTranspose ? mm[(i % 4) * 4 + i / 4] : mm[i];
+        memcpy(dst, t, 64);
+    };
+    CompProj(m, ce.proj);
+    Put(ob, m);
+    memset(ob + 64, 0, 64);                                   // matInvProj (not read)
+    CompRigid(m, ce.R, ce.p, false);
+    Put(ob + 128, m);                                         // matRendered0, 1
+    Put(ob + 192, m);
+    CompRigid(m, ce.R, ce.p, true);
+    Put(ob + 256, m);                                         // matInvRendered0, 1
+    Put(ob + 320, m);
+    memset(ob + 384, 0, 64);                                  // matTexDetails (not read)
+    uint32_t index = entry, fallback = (entry + 2) % 3;
+    const uint32_t target = g_compVsync + 1;
+    if (g_compFallback) {
+        index = (entry + 1) % 3;
+        fallback = entry;
+        const uint32_t stale = g_compVsync - 7;
+        memcpy(g_compTable + 16 + index * 928 + 8, &stale, 4);
+    }
+    memcpy(g_compTable, &index, 4);
+    uint8_t cb0[304] = {}, cb3[400] = {};
+    const uint32_t e32 = (uint32_t)eye, rotOnly = 1;
+    memcpy(cb0 + 288, &e32, 4);
+    memcpy(cb0 + 296, &rotOnly, 4);
+    CompRigid(m, ce.Rc, ce.pc, false);
+    Put(cb3, m);
+    memcpy(cb3 + 384, &fallback, 4);
+    memcpy(cb3 + 388, &target, 4);
+    const float z = 0.9f;
+    memcpy(cb3 + 392, &z, 4);
+    ID3D11DeviceContext *rc = g.rc;
+    auto Write = [&](ID3D11Buffer *b, const void *src, size_t n, size_t at) {
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (SUCCEEDED(rc->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+            memcpy((uint8_t *)mp.pData + at, src, n);
+            rc->Unmap(b, 0);
+        }
+    };
+    if (g_compMode == 1) {
+        Write(g_compBuf[0], cb0, sizeof(cb0), 0);
+        Write(g_compBuf[2], g_compTable, sizeof(g_compTable), 0);
+        Write(g_compBuf[3], cb3, sizeof(cb3), 0);
+    } else if (g_compMode == 2) {
+        rc->UpdateSubresource(g_compBuf[0], 0, nullptr, cb0, 0, 0);
+        rc->UpdateSubresource(g_compBuf[2], 0, nullptr, g_compTable, 0, 0);
+        rc->UpdateSubresource(g_compBuf[3], 0, nullptr, cb3, 0, 0);
+    }
+    if (g_compMode == 3) {
+        std::vector<uint8_t> all(4096, 0);
+        memcpy(all.data(), cb0, sizeof(cb0));
+        memcpy(all.data() + 512, g_compTable, sizeof(g_compTable));
+        memcpy(all.data() + 3328, cb3, sizeof(cb3));
+        Write(g_compBuf[1], all.data(), all.size(), 0);
+        ID3D11DeviceContext1 *rc1 = nullptr;
+        if (SUCCEEDED(rc->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&rc1)) && rc1) {
+            ID3D11Buffer *bs[4] = { g_compBuf[1], nullptr, g_compBuf[1], g_compBuf[1] };
+            const UINT first[4] = { 0, 0, 32, 208 }, num[4] = { 32, 0, 176, 32 };
+            rc1->VSSetConstantBuffers1(0, 4, bs, first, num);
+            rc1->Release();
+        }
+    } else {
+        ID3D11Buffer *bs[4] = { g_compBuf[0], nullptr, g_compBuf[2], g_compBuf[3] };
+        rc->VSSetConstantBuffers(0, 4, bs);
+    }
+}
+
 // Binds `view` to PS t0 and draws eye `eye` into its half of the backbuffer. Returns that eye's
 // pixels (point sampled, so they are exactly the proxy contents when the sizes match).
 // uMax, vMax: the part of the texture the compositor samples (OpenVR texture bounds), from the top left.
@@ -340,6 +487,7 @@ static Image DrawEye(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *view, int e
     rc->PSSetShader(g.ps, nullptr, 0);
     rc->PSSetSamplers(0, 1, &g.point);
     rc->PSSetConstantBuffers(0, 1, &g.cb);
+    if (g_compMode && eye >= 0 && eye < 2 && g_compEye[eye].valid) CompBind(g, eye);   // ([temporal] poseSource)
     // Timestamps go on the immediate context: around the draw, or around the command list.
     if (gpuMs && !g.deferred) { g.ctx->Begin(t.dj); g.ctx->End(t.t0); }
     rc->PSSetShaderResources(0, 1, &view);

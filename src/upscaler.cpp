@@ -447,6 +447,7 @@ struct QJob {
     StreamLink *link;     // temporal mode: the slices' history link (its stream may be null)
     UINT first, count;    // slices
     int side;             // the eye, if the viewport it is drawn into says (0 left, 1 right; -1 not known)
+    CompPose cp;          // [temporal] poseSource: what the compositor's own shader reads at this draw (if read)
 };
 
 struct CtxState {
@@ -1033,6 +1034,7 @@ QuerySet *AcquireQuerySet(DevState *ds, ID3D11DeviceContext *ctx)
 struct TJob {
     StreamLink *link;
     ViewEntry *ve;
+    CompPose cp;          // QJob::cp
 };
 
 struct SJob {
@@ -1280,7 +1282,7 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
     for (int i = 0; i < ns; ++i) SpatialUpscale(ctx, ds, spatial[i], now);
     for (int i = 0; i < nt; ++i) {
         StreamRun r;
-        PrepareStream(ds, tj[i].link, tj[i].ve, now, r);
+        PrepareStream(ds, tj[i].link, tj[i].ve, now, r, tj[i].cp.valid ? &tj[i].cp : nullptr);
         const bool replay = replayOk && StreamListReady(ds, r);
         if (!replay) {
             saved.Take(ds);
@@ -1502,6 +1504,7 @@ void LogStats(ID3D11DeviceContext *ctx, double seconds)
     Ref<ID3D11Device> dev;
     ctx->GetDevice(dev.Put());
     TemporalLogStats(ctx, dev.Get(), seconds);
+    CompositorLogStats(seconds);
     if (DevState *ds = GetDevState(dev.Get())) {
         PollQueries(ds, ctx);
         PollPassQueries(ds, ctx, false);
@@ -1555,6 +1558,7 @@ void RenderTick(ID3D11DeviceContext *ctx)
     if (testKey >= 0) ApplyHotkey((int)testKey);
     GazeTick();
     ConfigTick();
+    CompositorTick();   // ([temporal] poseSource: watching SteamVR's constant buffers on or off with the settings)
     CaptureTick(now.QuadPart);
     if (now.QuadPart - g_lastProbePoll > f / 20) {   // content rectangles (render size)
         g_lastProbePoll = now.QuadPart;
@@ -1761,6 +1765,9 @@ int CollectJobs(CtxState *cs, ID3D11DeviceContext *ctx, LONGLONG now, QJob *out,
     const int side = (sig.valid && sig.rtW > 0 && sig.vw > 0 && (UINT)sig.vw < sig.rtW)
                          ? ((sig.vx + sig.vw / 2) < (int)sig.rtW / 2 ? 0 : 1) : -1;
     int n = 0;
+    // [temporal] poseSource: what the compositor's own shader reads at this draw of an eye (read once per draw)
+    CompPose drawCp;
+    bool drawCpRead = false;
     for (int s = 0; s <= cs->hi && n < max; ++s) {
         ViewEntry *ve = cs->bound[s];
         if (!ve) continue;
@@ -1772,7 +1779,19 @@ int CollectJobs(CtxState *cs, ID3D11DeviceContext *ctx, LONGLONG now, QJob *out,
             j.link = link;
             j.first = link->first;
             j.count = link->count;
-            if (link->stream) StreamTouch(link, ts, now);
+            if (link->stream) {
+                StreamTouch(link, ts, now);
+                if (side >= 0 && CompositorReaderWanted()) {
+                    if (!drawCpRead) {
+                        drawCpRead = true;
+                        CompositorPoseAtDraw(ctx, cs->ctx1, side, drawCp);
+                    }
+                    if (drawCp.valid) {
+                        j.cp = drawCp;
+                        StreamNoteCompPose(link, j.cp, now);   // (and the frame before it in this eye)
+                    }
+                }
+            }
         }
         const int pool = NotePool(sig, ts, link, now);
         {
@@ -1811,8 +1830,15 @@ void SelectAndRun(CtxState *cs, ID3D11DeviceContext *ctx, const QJob *cand, int 
                 if (!PoolMixed(link, ts, now)) {
                     bool dup = false;
                     for (int k = 0; k < nt; ++k)
-                        if (tj[k].link == link) dup = true;
-                    if (!dup && StreamWantsRun(link, ts, now, window)) tj[nt++] = { link, ve };
+                        if (tj[k].link == link) {
+                            dup = true;
+                            if (!tj[k].cp.valid && cand[i].cp.valid) tj[k].cp = cand[i].cp;   // (the draw that was read)
+                        }
+                    if (!dup && cand[i].side < 0 && CompositorReaderWanted() && StreamCompWaits(link, now)) {
+                        CompositorNoteWait();   // ([temporal] poseSource: the eye's own draw runs it, with the poses read there)
+                        continue;
+                    }
+                    if (!dup && StreamWantsRun(link, ts, now, window)) tj[nt++] = { link, ve, cand[i].cp };
                     continue;
                 }
                 // this eye's textures are not all on one history: all of them spatial for now, so
@@ -1954,8 +1980,10 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
         bool dup = false;
         for (auto &p : cs->pending)
             if (p.ve->tex.Get() == cand[i].ve->tex.Get() && p.link == cand[i].link && p.first == cand[i].first &&
-                p.count == cand[i].count)
+                p.count == cand[i].count) {
                 dup = true;
+                if (!p.cp.valid && cand[i].cp.valid) p.cp = cand[i].cp;   // ([temporal] poseSource: the draw that was read)
+            }
         if (dup || cs->pending.size() >= 16) continue;
         cand[i].ve->AddRef();
         cs->pending.push_back(cand[i]);
@@ -2005,7 +2033,10 @@ void OnBeforeExecuteCommandList(ID3D11DeviceContext *ctx, ID3D11CommandList *cl)
         for (auto &j : jl->jobs) {
             bool dup = false;
             for (auto &p : cs->pending)
-                if (p.ve->tex.Get() == j.ve->tex.Get() && p.link == j.link && p.first == j.first && p.count == j.count) dup = true;
+                if (p.ve->tex.Get() == j.ve->tex.Get() && p.link == j.link && p.first == j.first && p.count == j.count) {
+                    dup = true;
+                    if (!p.cp.valid && j.cp.valid) p.cp = j.cp;
+                }
             if (dup || cs->pending.size() >= 16) continue;
             j.ve->AddRef();
             cs->pending.push_back(j);
@@ -2047,6 +2078,7 @@ void OnAfterExecuteCommandList(ID3D11DeviceContext *ctx, bool restore)
 
 void OnCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, ID3D11Resource *src)
 {
+    CbNoteCopy(dst);   // ([temporal] poseSource: a copy into a watched buffer, which its CPU copy can't follow)
     if (dst && ctx && ctx->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
         // remember what this command list writes (see OnBeforeDraw)
         if (CtxState *cs = GetCtx(ctx, "first copy")) {

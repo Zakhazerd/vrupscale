@@ -139,6 +139,9 @@ struct Config {
                                      // it. Over the whole picture: beyond it all kept frames are dropped (turning or
                                      // walking with the stick moves the world without the head). Round each 8 x 8 pixels:
                                      // beyond it they are not used there (something moving slowly, a video on a wall).
+    int poseSource = 0;              // poseSource: where headModel=pose and frames get each game frame's pose from: 0 auto (the
+                                     // compositor's own record where it reads right, else the app's), 1 compositor (only it),
+                                     // 2 app (the app's records of SteamVR's frame timing, as before; the reader off)
 
     // [eyes] eye tracking (Bigscreen Beyond 2e)
     bool gazeFollow = false;         // the temporal area follows the gaze
@@ -221,6 +224,23 @@ void OnAfterExecuteCommandList(ID3D11DeviceContext *ctx, bool restore);
 void OnCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, ID3D11Resource *src);
 void OnSharedOpened(ID3D11Device *dev, IUnknown *obj, REFIID riid, const char *how);
 void OnCSSetShaderResources(ID3D11DeviceContext *ctx, UINT num, ID3D11ShaderResourceView *const *views);
+
+// The compositor's pose reader (compositor.cpp, [temporal] poseSource): the few constant buffers SteamVR's distortion shader
+// reads, found at the eye draws, whose writes the Map / Unmap / UpdateSubresource(1) detours copy. Off: nothing watched.
+constexpr int kCbWatch = 8;
+extern volatile LONG g_cbWatchOn;
+extern ID3D11Resource *volatile g_cbWatch[kCbWatch];
+inline bool CbWatchOn() { return g_cbWatchOn != 0; }
+inline bool CbWatched(ID3D11Resource *r)
+{
+    for (int i = 0; i < kCbWatch; ++i)
+        if (g_cbWatch[i] == r) return r != nullptr;
+    return false;
+}
+void OnCbMapped(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT mapType, void *data);
+void OnCbUnmap(ID3D11DeviceContext *ctx, ID3D11Resource *r);
+void OnCbUpdate(ID3D11DeviceContext *ctx, ID3D11Resource *r, const D3D11_BOX *box, const void *src, int how);   // 0 Update-
+                                                                                                                  // Subresource, 1 its 1 version, 2 with flags
 
 // Original (trampoline) functions, filled in by hooks.cpp
 typedef void (STDMETHODCALLTYPE *PFN_SetSRVs)(ID3D11DeviceContext *, UINT, UINT, ID3D11ShaderResourceView *const *);
