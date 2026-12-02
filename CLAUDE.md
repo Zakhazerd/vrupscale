@@ -282,9 +282,10 @@ With FSR 3 optical flow (`opticalFlow=fsr3`, same scenes, same day): without dep
 
 GPU cost (self-test performance section, area 0.6, per eye; the test's alpha is flat, so this is the cost, not the quality): 0.295 → 0.459 ms at 1561², 0.63 → 1.0–1.27 ms at 2756². Nearly all of it is GLOBAL (0.025 → 0.170 ms at 1561²): one thread solves the 9×9 system four times with indexed arrays (local memory), and 29 sums are reduced instead of 13. Not optimised; the system's block structure (x and y blocks of 4 joined only by tz) would allow a closed form. ACCUM 0.075 → 0.087.
 
+**Moving things at a high Motion tolerance (fixed in REFINE, 2026-12-02).** On the large scene at 0.9 the object fell from 32.56 to 25.05 dB: a third of its cells kept the head model, whose residual there was under `localGate` (its pattern is periodic, so a wrong offset can match), and the depth check can't see wrong motion inside an object (the history there has the object's depth too). With depth the model is right for everything static, so REFINE (`DEPTH=1` only) now also looks for local motion where LK's flow is well determined (`lf.z > 2e-4`) and further than `localAgree` from the model; the local motion then needs only to fit better than the model, not by `localRatio`; and where the checks doubt it, the model gets no confidence either. Large scene at 0.9: object 25.05 → 32.78 (32.56 without depth), edges 29.18 → 30.30, whole 34.69 → 35.03; 400×440 ×4 at 0.9: whole 22.14 → 22.31, edges 21.99 → 22.47, object 20.05 → 20.36. At 0.3 within 0.02 dB of before. Depth off: A/B v1 v3 v7 v8 v9 u1 w1 x1 IDENTICAL.
+
 Problems found, not solved:
-- **Moving things at a high Motion tolerance.** On the large scene at 0.9 the object fell from 32.56 to 25.05 dB: more of its cells follow the head model at the object's own depth, and the depth check can't see wrong motion inside an object (the history there has the object's depth too). Depth says nothing about things that move on their own; something has to tell them apart (the user's own avatar via a mask, as the Twitter user does, or the local search winning more easily where the model's residual is high).
-- **Edges at 0.9** stay well under FSR 1 (29.18 against 34.75 on the large scene).
+- **Edges at 0.9** stay under FSR 1 (30.30 against 34.75 on the large scene).
 - With FXAA before the upscale, the passes read FXAA's copy; whether it keeps alpha was not checked.
 
 Not tried or not verified:

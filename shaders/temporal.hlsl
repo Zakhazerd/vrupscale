@@ -1211,7 +1211,22 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
     // it is unrelated. Confidence 1 below 0.5 * residualTol, 0 at residualTol.
     float conf = saturate(2.0 - 2.0 * rnG / Tune0.z);
 #if LOCAL
+#if DEPTH
+    // With depth the global model is right for everything that doesn't move on its own (parallax
+    // included), so a well-determined local flow that disagrees with it here is something moving,
+    // even where the model's residual is low (a periodic or plain moving thing can look fitted at a
+    // wrong offset). Then the local motion needs only to fit better, not clearly better, and if the
+    // checks doubt it, the model isn't trusted either.
+    bool disagree;
+    {
+        const float4 lf = FlowLoc.Load(int4(min(int2(id.xy >> 1), int2(Size23.zw) - 1), id.z, 0));
+        disagree = lf.z > 2e-4 && length(lf.xy - gv) > Tune3.y;
+    }
+    if (rnG > Tune2.y || disagree) {
+#else
+    const bool disagree = false;
     if (rnG > Tune2.y) {
+#endif
         // The global model does not explain this cell: independent motion or parallax. Look for
         // a local motion, but trust it only as far as localTrust allows (periodic or aliased
         // texture can match at a wrong offset, which colour clamping cannot catch).
@@ -1230,7 +1245,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
             float c = Cost(cand[k] * 0.5);
             if (c < best) { best = c; bd = cand[k]; }
         }
-        if (best < Tune2.z * costG && length(bd - gv) > 0.3) {
+        if (best < (disagree ? 1.0 : Tune2.z) * costG && length(bd - gv) > 0.3) {
             float2 r = Lk(bd * 0.5, 2) * 2.0;
             float cr = Cost(r * 0.5);
             if (cr < best) { bd = r; best = cr; }
@@ -1274,7 +1289,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
                 bool still = true;   // bit 32: back to the global model only where this cell followed it last frame
                 if (checks & 32u) still = length(FlowPrev.Load(int4(id.xy, id.z, 0)).xy - gv) < tol;
                 d = gv;
-                conf = ((checks & 16u) || !still) ? 0.0 : confG;
+                conf = ((checks & 16u) || !still || disagree) ? 0.0 : confG;
                 isGlobal = 1.0;
             }
         } else if (uint(Tune3.x + 0.5) & 8u) {
