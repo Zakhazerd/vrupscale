@@ -35,7 +35,13 @@
 // raw RGBA files, pose_<gt|in|f|a|b>_e<eye>_<frame>.raw, for other measures, NVIDIA's FLIP for one).
 //
 // The poses (VRUPSCALE_TEST_POSES=1): each frame's head pose (without the stick's turning, as SteamVR
-// reports it) goes to the DLL as the app would send it; VRUPSCALE_TEST_POSE_LAG=1 sends it one frame late.
+// reports it) goes to the DLL as the app would send it; VRUPSCALE_TEST_POSE_LAG=1 sends it one frame late, and
+// VRUPSCALE_TEST_POSE_RACE=p a frame late with the chance p, each frame on its own (on time otherwise).
+// VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could.
+// SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset writes the distortion
+// shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
+// how each way writes them), VRUPSCALE_TEST_CB_FALLBACK=1 makes the table's index stale (the shader's fallback entry is the
+// right one), VRUPSCALE_TEST_CB_TRANSPOSE=1 writes the matrices transposed (the reader must refuse them).
 //
 // Jitter (VRUPSCALE_TEST_JITTER: px from one end to the other at the picture's centre, 1 = half a pixel
 // either way; a Halton sequence of VRUPSCALE_TEST_JITTER_N phases, 8), by VRUPSCALE_TEST_JITTER_MODE:
@@ -677,6 +683,8 @@ struct PoseRun {
     char tag = 'a';                   // 'f' FSR 1, 'a', 'b': in the dumps' names
     VuPoseShare *ps = nullptr;        // the head poses go to the DLL
     int lag = 0;
+    float race = 0.0f;                // each frame's pose goes a frame late with this probability (VRUPSCALE_TEST_POSE_RACE)
+    bool window = false;              // SteamVR's VR View first: both eyes over a window before the eye draws (_POSE_WINDOW)
     bool jitFrames = false;           // cam jitter: the game's shifted frames, and the DLL is told each frame's shift
     ID3D11Texture2D *oracle = nullptr;   // the truth per output pixel goes into this texture before each frame
     const std::vector<std::vector<float>> *prevAll = nullptr;   // [eye][frame]: every pixel's place in the frame before
@@ -691,10 +699,29 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
 {
     PoseResult res;
     PoseMeasureState st;
-    static uint32_t frameNo = 0;
+    static uint32_t frameNo = 0, compFrame = 0;
     std::vector<float> orc;
+    Rng raceRng(777);   // (the same race in every run)
     for (int i = 0; i < q.frames; ++i) {
-        if (run.lag == 0) PoseSend(run.ps, q.f[i], ++frameNo);   // (the app saw the frame's pose before the compositor draws it)
+        // the app's poses: before the compositor draws the frame (on time), after it (a frame late: POSE_LAG=1), or one or the
+        // other at random per frame (VRUPSCALE_TEST_POSE_RACE)
+        const bool late = run.lag != 0 || (run.race > 0.0f && raceRng.U() < run.race);
+        if (!late) PoseSend(run.ps, q.f[i], ++frameNo);   // (the app saw the frame's pose before the compositor draws it)
+        if (g_compMode) {   // [temporal] poseSource: SteamVR's own record of the frame, as its distortion shader reads it
+            ++compFrame;
+            g_compVsync += 2;
+            const R3 hr = HeadRot(q.f[i]);
+            for (int e = 0; e < 2; ++e) {
+                CompEye &ce = g_compEye[e];
+                const P3 p = P3Add(q.f[i].head, RMul(hr, { e ? 0.5 * g_poseIpd : -0.5 * g_poseIpd, 0.0, 0.0 }));   // (no stick)
+                ce.valid = true;
+                ce.frameId = compFrame;
+                memcpy(ce.R, hr.m, sizeof(ce.R));
+                memcpy(ce.Rc, hr.m, sizeof(ce.Rc));
+                ce.p[0] = ce.pc[0] = p.x; ce.p[1] = ce.pc[1] = p.y; ce.p[2] = ce.pc[2] = p.z;
+                for (int k = 0; k < 4; ++k) ce.proj[k] = kPoseProj[e][k];
+            }
+        }
         if (run.oracle) {   // where each output pixel's point was in the frame before (minus where it is), and whether it was seen
             orc.resize(size_t(q.ow) * q.oh * 4);
             for (int e = 0; e < 2; ++e) {
@@ -713,6 +740,10 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
         if (g_forceFlow) g_forceFlow(run.jitFrames ? (float)q.f[i].jx : 0.0f, run.jitFrames ? (float)q.f[i].jy : 0.0f, 0);
         const std::vector<Image> *in = run.jitFrames ? q.inJ : q.in;
         UploadSlices(g, app, in[0][i], in[1][i]);
+        if (run.window) {   // (a draw that doesn't tell the eye: its run waits for the eye's own draw where poses are read)
+            static ViewWindow win;
+            for (int e = 0; e < 2; ++e) DrawWindow(g, win, views[e]);
+        }
         Image outs[2];
         for (int e = 0; e < 2; ++e) {
             Image out = DrawEye(g, tgt, views[e], e);
@@ -726,7 +757,7 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
             outs[e] = std::move(out);
         }
         if (i >= warm) PoseBinocular(q, i, cls[0][i], cls[1][i], outs[0], outs[1], res);
-        if (run.lag != 0) PoseSend(run.ps, q.f[i], ++frameNo);   // (only after: the compositor drew it with the frame before's)
+        if (late) PoseSend(run.ps, q.f[i], ++frameNo);   // (only after: the compositor drew it with the frame before's)
         if (i >= warm) PoseFlow(q, i, measure, res, run.jitFrames);
         Sleep(4);   // > dedupeMs: the next draw of a texture is a new compositor frame
     }
@@ -925,9 +956,27 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     HANDLE psMap = nullptr;
     VuPoseShare *ps = EnvStr("VRUPSCALE_TEST_POSES")[0] == '1' ? PoseOpenShare(&psMap) : nullptr;
     const int lag = EnvStr("VRUPSCALE_TEST_POSE_LAG")[0] == '1' ? 1 : 0;
+    const float race = std::min(1.0f, std::max(0.0f, PoseEnvF("VRUPSCALE_TEST_POSE_RACE", 0.0f)));
     if (EnvStr("VRUPSCALE_TEST_POSES")[0] == '1') {
         CHECK(ps != nullptr && ps->magic == kVuPosesMagic, "pose scene: the DLL made the mapping for the head poses");
-        printf("         head poses to the DLL%s\n", lag ? ", one frame late" : "");
+        if (race > 0.0f && !lag)
+            printf("         head poses to the DLL, each frame's a frame late with a chance of %.2f\n", race);
+        else
+            printf("         head poses to the DLL%s\n", lag ? ", one frame late" : "");
+    }
+    {   // [temporal] poseSource: SteamVR's distortion shader's constant buffers at the eye draws (VRUPSCALE_TEST_CB)
+        const std::string cbm = EnvStr("VRUPSCALE_TEST_CB");
+        const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : 0));
+        g_compFallback = EnvStr("VRUPSCALE_TEST_CB_FALLBACK")[0] == '1';
+        g_compTranspose = EnvStr("VRUPSCALE_TEST_CB_TRANSPOSE")[0] == '1';
+        if (mode) {
+            const bool ok = CompInit(g, mode);
+            CHECK(ok, "pose scene: the compositor's constant buffers (%s) made", cbm.c_str());
+            printf("         the compositor's constant buffers at the eye draws: %s%s%s\n",
+                   mode == 1 ? "Map(WRITE_DISCARD) on the recording context" : (mode == 2 ? "UpdateSubresource" : "one buffer, windows by VSSetConstantBuffers1"),
+                   g_compFallback ? ", the index stale and the fallback right" : "",
+                   g_compTranspose ? ", every matrix transposed (the reader must refuse them)" : "");
+        }
     }
     char eyes[256];
     snprintf(eyes, sizeof(eyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n", kPoseProj[0][0], kPoseProj[0][1],
@@ -937,7 +986,9 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     const bool noRun = EnvStr("VRUPSCALE_TEST_NORUN")[0] == '1';
     if (EnvStr("VRUPSCALE_TEST_EXPORT")[0]) PoseExport(q, EnvStr("VRUPSCALE_TEST_EXPORT"));
     PoseRun run;
-    run.ps = ps; run.lag = lag; run.dump = dump; run.outDir = outDir;
+    run.ps = ps; run.lag = lag; run.race = race; run.dump = dump; run.outDir = outDir;
+    run.window = EnvStr("VRUPSCALE_TEST_POSE_WINDOW")[0] == '1';
+    if (run.window) printf("         SteamVR's VR View first: both eyes over a window before each frame's eye draws\n");
     snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=fsr\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\ntemporalArea=1\n",
              iniBase, reqShared, eyes, F, sharp);
     WriteIni(ini);
@@ -1075,4 +1126,6 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     SafeRelease(oracleView); SafeRelease(oracle);
     SafeRelease(views[0]); SafeRelease(views[1]); SafeRelease(app);
     tgt.Release();
+    CompRelease();
+    g_compEye[0].valid = g_compEye[1].valid = false;
 }

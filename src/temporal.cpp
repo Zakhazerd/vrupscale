@@ -194,6 +194,11 @@ public:
     Ref<ID3D11Buffer> camStaging;
     bool camPending = false, haveCam = false, haveCamBase = false;
     uint32_t cam[16] = {}, camBase[16] = {};
+    // [temporal] poseSource: the frames the compositor's draws of each eye showed, newest first (StreamNoteCompPose), and where
+    // the last run's poses came from (0 none, 1 the app, 2 the compositor)
+    struct CompFrame { uint32_t id = 0; float pose[12] = {}; bool valid = false; } comp[2][2];
+    int poseSrc = -1;
+    LONGLONG compQpc = 0;          // when an eye draw of it was last read
     uint64_t lastTexSerial = 0, lastBindSerial = 0;
     LONGLONG lastRunQpc = 0, lastBindQpc = 0;
     volatile LONG textures = 0;
@@ -1120,9 +1125,56 @@ void FillRegionParams(const Stream *s, bool localSearch, TParams &p)
     p.work[2] = (UINT)hi(ix1, 16.0f, m4, s->lw[4]); p.work[3] = (UINT)hi(iy1, 16.0f, m4, s->lh[4]);
 }
 
+// The turn and the movement from an older eye pose to a newer one (world from eye, rows of 4), as ControlPoseFrame gives
+// them from the app's: rotation rows Ro^T Rc, and where the newer eye is in the older eye's space, Ro^T (pc - po)
+void PoseRel(const float *o, const float *c, float rel[12])
+{
+    const double d[3] = { (double)c[3] - o[3], (double)c[7] - o[7], (double)c[11] - o[11] };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j)
+            rel[i * 4 + j] = (float)((double)o[i] * c[j] + (double)o[4 + i] * c[4 + j] + (double)o[8 + i] * c[8 + j]);
+        rel[i * 4 + 3] = (float)((double)o[i] * d[0] + (double)o[4 + i] * d[1] + (double)o[8 + i] * d[2]);
+    }
+}
+
+volatile LONG g_srcSaid = 0;
+
 } // namespace
 
-void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r)
+void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now)
+{
+    Stream *s = link ? link->stream : nullptr;
+    if (!s || !cp.valid || cp.eye < 0 || cp.eye > 1) return;
+    if (link->count == 1 && s->side >= 0 && s->side != cp.eye) {   // (the draw's other texture: not this stream's eye)
+        cp.valid = false;
+        return;
+    }
+    s->compQpc = now;
+    Stream::CompFrame *h = s->comp[cp.eye];
+    if (h[0].valid && cp.frameId == h[0].id) {   // the same frame again (shown again, or another draw of this refresh)
+        cp.prevValid = h[1].valid;
+        cp.prevId = h[1].id;
+        memcpy(cp.prev, h[1].pose, sizeof(cp.prev));
+        return;
+    }
+    if (h[0].valid && (int32_t)(cp.frameId - h[0].id) < 0) return;   // an older frame shown again: no frame before it known
+    cp.prevValid = h[0].valid;
+    cp.prevId = h[0].id;
+    memcpy(cp.prev, h[0].pose, sizeof(cp.prev));
+    h[1] = h[0];
+    h[0].id = cp.frameId;
+    memcpy(h[0].pose, cp.render, sizeof(h[0].pose));
+    h[0].valid = true;
+    CompositorNoteNewFrame();
+}
+
+bool StreamCompWaits(StreamLink *link, LONGLONG now)
+{
+    const Stream *s = link ? link->stream : nullptr;
+    return s && link->written && s->side >= 0 && s->compQpc != 0 && now - s->compQpc < g_qpf.QuadPart / 4;
+}
+
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp)
 {
     Stream *s = link->stream;
     TexState *ts = ve->tex.Get();
@@ -1207,13 +1259,33 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         // [temporal] frames: with the depth and the poses, the last frames are kept and gathered; the poses then
         // give the head's movement too (the depth's scale turns it into motion), and each frame's eye pose
         const bool frames = known && (r.shape & SHAPE_DEPTH) && s->frames >= 2 && g_cfg.depthScale > 0.0f;
+        // [temporal] poseSource: the compositor's own record of this draw's frame and of the one before it in this eye
+        // (CompositorPoseAtDraw: exact, whenever its game frame came), else the app's records (auto), else none (compositor)
+        const bool compOk = cp && cp->valid && cp->prevValid && n == 1 && cp->eye == s->side && g_cfg.poseSource != 2;
+        const int src = !known ? 0 : (compOk ? 2 : (g_cfg.poseSource == 1 ? 0 : 1));
+        const bool switched = s->poseSrc >= 0 && src != s->poseSrc && src != 0 && s->poseSrc != 0;
+        if (switched) {   // (one run without poses between two sources: frames drops what it kept, nothing mixes)
+            known = false;
+            if (!InterlockedExchange(&g_srcSaid, 1))
+                LOGI("temporal: stream #%d's poses now come from %s (the first change of source; the stats line counts them)", s->id,
+                     src == 2 ? "the compositor" : "the app");
+        }
+        if (src == 0) known = false;
+        if (known || switched) s->poseSrc = src;
+        CompositorNoteRun(known ? src : 0, switched);
         for (UINT z = 0; z < n && known; ++z) {
             const int eye = n == 2 ? (int)(link->first + z) : s->side;
             const float *pj = (eye == 0 || eye == 1) ? g_cfg.eyeProj + eye * 4 : nullptr;
             float *pr = z ? p.poseR1 : p.poseR0;
             if (frames) {
                 float rel[12], pose[12];
-                known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseFrame(eye, rel, pose);
+                if (src == 2) {
+                    PoseRel(cp->prev, cp->render, rel);
+                    memcpy(pose, cp->render, sizeof(pose));
+                    known = pj && pj[1] > pj[0] && pj[2] != pj[3];
+                } else {
+                    known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseFrame(eye, rel, pose);
+                }
                 if (!known) break;
                 for (int i = 0; i < 3; ++i) {
                     pr[i * 4] = rel[i * 4]; pr[i * 4 + 1] = rel[i * 4 + 1]; pr[i * 4 + 2] = rel[i * 4 + 2];
@@ -1222,7 +1294,14 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
                 memcpy(z ? p.eyePose1 : p.eyePose0, pose, sizeof(pose));
             } else {
                 float rot[9];
-                known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseTurn(eye, rot);
+                if (src == 2) {
+                    float rel[12];
+                    PoseRel(cp->prev, cp->render, rel);
+                    for (int i = 0; i < 3; ++i) { rot[i * 3] = rel[i * 4]; rot[i * 3 + 1] = rel[i * 4 + 1]; rot[i * 3 + 2] = rel[i * 4 + 2]; }
+                    known = pj && pj[1] > pj[0] && pj[2] != pj[3];
+                } else {
+                    known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseTurn(eye, rot);
+                }
                 if (!known) break;
                 for (int i = 0; i < 3; ++i) { pr[i * 4] = rot[i * 3]; pr[i * 4 + 1] = rot[i * 3 + 1]; pr[i * 4 + 2] = rot[i * 3 + 2]; }
             }

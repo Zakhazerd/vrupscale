@@ -28,6 +28,10 @@ void vu_get_ctx_fns(void *ctxp, void *ctx1p, VuCtxFns *out)
     out->CopySubresourceRegion1 = ctx1 ? (void *)ctx1->lpVtbl->CopySubresourceRegion1 : NULL;
     out->FinishCommandList = (void *)ctx->lpVtbl->FinishCommandList;
     out->ExecuteCommandList = (void *)ctx->lpVtbl->ExecuteCommandList;
+    out->Map = (void *)ctx->lpVtbl->Map;
+    out->Unmap = (void *)ctx->lpVtbl->Unmap;
+    out->UpdateSubresource = (void *)ctx->lpVtbl->UpdateSubresource;
+    out->UpdateSubresource1 = ctx1 ? (void *)ctx1->lpVtbl->UpdateSubresource1 : NULL;
     out->vtbl = (void **)ctx->lpVtbl;
     out->vtblCount = (int)(sizeof(ID3D11DeviceContextVtbl) / sizeof(void *));
 }

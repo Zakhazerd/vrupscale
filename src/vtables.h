@@ -21,6 +21,10 @@ typedef struct VuCtxFns {
     void *CopySubresourceRegion1;   /* ID3D11DeviceContext1, may be NULL */
     void *FinishCommandList;
     void *ExecuteCommandList;
+    void *Map;                      /* the compositor's pose reader ([temporal] poseSource): what is written into */
+    void *Unmap;                    /* the constant buffers its distortion shader reads */
+    void *UpdateSubresource;
+    void *UpdateSubresource1;       /* ID3D11DeviceContext1, may be NULL */
     void **vtbl;                    /* the ID3D11DeviceContext vtable itself */
     int vtblCount;                  /* number of ID3D11DeviceContext methods in it */
 } VuCtxFns;

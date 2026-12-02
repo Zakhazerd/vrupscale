@@ -355,7 +355,9 @@ StreamLink *ResolveStream(DevState *ds, ID3D11DeviceContext *ctx, ViewEntry *ve,
 void ReleaseLink(StreamLink &l);
 bool StreamWantsRun(StreamLink *link, TexState *ts, LONGLONG now, LONGLONG dedupeTicks);
 void StreamTouch(StreamLink *link, TexState *ts, LONGLONG now);
-void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r);
+struct CompPose;
+// cp: what the compositor's shader read at the draw this run is for ([temporal] poseSource; null: nothing)
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp);
 // True if r can be replayed from its view's command list: recorded now if it has none for r's
 // stream, views and shape. False when command lists are not available (then issue it call by call).
 bool StreamListReady(DevState *ds, StreamRun &r);
@@ -463,6 +465,38 @@ void ControlTickFromWorker();        // the app channel when the render thread i
 // command list does). side: QJob::side. Caller holds g_workLock.
 void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG now);
 void CaptureTick(LONGLONG now);      // render tick: a capture that got one eye only goes out; cleanup when off
+
+// ---- compositor.cpp (the compositor's own record of each frame it shows: [temporal] poseSource) -------------------
+// What SteamVR's distortion shader reads at an eye draw: the frame it shows, the pose and projection the game rendered it
+// with, the pose it warps to; and (StreamNoteCompPose) the frame before it in this eye.
+struct CompPose {
+    bool valid = false;
+    uint32_t frameId = 0;
+    int eye = -1;                 // g_nEye
+    int entry = -1;               // which of the shader's table entries (g_SceneTextureData)
+    bool rotationOnly = true;     // g_bSceneRotationOnlyReprojection; else it reprojects at NDC z reprojectZ
+    float reprojectZ = 0;
+    float render[12] = {};        // world from the rendered eye (rows of 4, the position in the fourth place): matRendered0
+    float current[12] = {};       // world from the eye it warps to: g_matCurrent0
+    float proj[4] = {};           // tangents l, r, raw top, raw bottom (from matProj), as SteamVR reports them
+    bool prevValid = false;       // the newest older frame this stream's draws of this eye showed
+    uint32_t prevId = 0;
+    float prev[12] = {};
+};
+bool CompositorReaderWanted();    // the settings want it (headModel=pose, poseSource not app)
+// At an eye draw (side: its viewport's eye, -1 not known; ctx1: the same context's ID3D11DeviceContext1, may be null)
+bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, int side, CompPose &out);
+void CompositorNoteNewFrame();    // (for the stats line)
+void CompositorNoteRun(int src, bool switched);   // (a run's poses came from: 0 nowhere, 1 the app, 2 the compositor)
+void CompositorTick();            // render thread: the settings (watching on / off)
+void CompositorLogStats(double seconds);
+void CbNoteCopy(ID3D11Resource *dst);   // a copy into a watched buffer: its CPU copy can't follow
+// temporal.cpp: cp's frame into link's stream's record of its eyes' frames; fills cp.prev* (the frame before it)
+void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now);
+// temporal.cpp: a run at a draw that doesn't tell the eye (SteamVR's VR View) waits for the eye's own draw, where the
+// compositor's record is read: while the stream's eye draws are read (one read within 250 ms) and its proxy has a picture
+bool StreamCompWaits(StreamLink *link, LONGLONG now);
+void CompositorNoteWait();        // (for the stats line: a run put off so)
 
 // ---- control.cpp (channel to the vrupscale app) -------------------------------------------
 void ControlPublishCapture(const VuCapture &c);

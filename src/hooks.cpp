@@ -80,6 +80,12 @@ typedef void (STDMETHODCALLTYPE *PFN_CopySubresourceRegion1)(ID3D11DeviceContext
                                                              ID3D11Resource *, UINT, const D3D11_BOX *, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_FinishCommandList)(ID3D11DeviceContext *, BOOL, ID3D11CommandList **);
 typedef void (STDMETHODCALLTYPE *PFN_ExecuteCommandList)(ID3D11DeviceContext *, ID3D11CommandList *, BOOL);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_Map)(ID3D11DeviceContext *, ID3D11Resource *, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE *);
+typedef void (STDMETHODCALLTYPE *PFN_Unmap)(ID3D11DeviceContext *, ID3D11Resource *, UINT);
+typedef void (STDMETHODCALLTYPE *PFN_UpdateSubresource)(ID3D11DeviceContext *, ID3D11Resource *, UINT, const D3D11_BOX *, const void *,
+                                                        UINT, UINT);
+typedef void (STDMETHODCALLTYPE *PFN_UpdateSubresource1)(ID3D11DeviceContext1 *, ID3D11Resource *, UINT, const D3D11_BOX *,
+                                                         const void *, UINT, UINT, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_OpenSharedResource)(ID3D11Device *, HANDLE, REFIID, void **);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_OpenSharedResource1)(ID3D11Device1 *, HANDLE, REFIID, void **);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_OpenSharedResourceByName)(ID3D11Device1 *, LPCWSTR, DWORD, REFIID, void **);
@@ -104,6 +110,10 @@ PFN_CopySubresourceRegion g_oCopySubresourceRegion[kVariants];
 PFN_CopySubresourceRegion1 g_oCopySubresourceRegion1[kVariants];
 PFN_FinishCommandList g_oFinishCommandList[kVariants];
 PFN_ExecuteCommandList g_oExecuteCommandList[kVariants];
+PFN_Map g_oMap[kVariants];
+PFN_Unmap g_oUnmap[kVariants];
+PFN_UpdateSubresource g_oUpdateSubresource[kVariants];
+PFN_UpdateSubresource1 g_oUpdateSubresource1[kVariants];
 
 PFN_OpenSharedResource g_origOpenSharedResource;
 PFN_OpenSharedResource1 g_origOpenSharedResource1;
@@ -233,12 +243,64 @@ void STDMETHODCALLTYPE Hook_ExecuteCommandList(ID3D11DeviceContext *ctx, ID3D11C
     { HookCpu cpu; OnAfterExecuteCommandList(ctx, restore != FALSE); }
 }
 
+// The compositor's pose reader ([temporal] poseSource, compositor.cpp): a copy of what SteamVR writes into the constant
+// buffers its distortion shader reads (found at the eye draws). Read only: the calls go on unchanged, and nothing but those
+// few buffers is looked at. Off (CbWatchOn false: the setting off, or no buffer found yet), the detours only pass on; the
+// stats line's time in hooks counts only the copies of watched buffers.
+template <int V>
+HRESULT STDMETHODCALLTYPE Hook_Map(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub, D3D11_MAP type, UINT flags,
+                                   D3D11_MAPPED_SUBRESOURCE *m)
+{
+    const HRESULT hr = g_oMap[V](ctx, r, sub, type, flags, m);
+    if (CbWatchOn() && !g_shuttingDown && SUCCEEDED(hr) && m && sub == 0 && type != D3D11_MAP_READ && CbWatched(r) && !InVu()) {
+        VuScope scope;
+        HookCpu cpu;
+        OnCbMapped(ctx, r, (UINT)type, m->pData);
+    }
+    return hr;
+}
+
+template <int V>
+void STDMETHODCALLTYPE Hook_Unmap(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub)
+{
+    if (CbWatchOn() && !g_shuttingDown && sub == 0 && CbWatched(r) && !InVu()) {
+        VuScope scope;
+        HookCpu cpu;
+        OnCbUnmap(ctx, r);
+    }
+    g_oUnmap[V](ctx, r, sub);
+}
+
+template <int V>
+void STDMETHODCALLTYPE Hook_UpdateSubresource(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub, const D3D11_BOX *box,
+                                              const void *src, UINT rowPitch, UINT depthPitch)
+{
+    if (CbWatchOn() && !g_shuttingDown && sub == 0 && src && CbWatched(r) && !InVu()) {
+        VuScope scope;
+        HookCpu cpu;
+        OnCbUpdate(ctx, r, box, src, 0);
+    }
+    g_oUpdateSubresource[V](ctx, r, sub, box, src, rowPitch, depthPitch);
+}
+
+template <int V>
+void STDMETHODCALLTYPE Hook_UpdateSubresource1(ID3D11DeviceContext1 *ctx, ID3D11Resource *r, UINT sub, const D3D11_BOX *box,
+                                               const void *src, UINT rowPitch, UINT depthPitch, UINT flags)
+{
+    if (CbWatchOn() && !g_shuttingDown && sub == 0 && src && CbWatched(r) && !InVu()) {
+        VuScope scope;
+        HookCpu cpu;
+        OnCbUpdate(ctx, r, box, src, flags ? 2 : 1);
+    }
+    g_oUpdateSubresource1[V](ctx, r, sub, box, src, rowPitch, depthPitch, flags);
+}
+
 // ---- method table -------------------------------------------------------------------------------
 
 enum CtxMethod {
     M_PS, M_CS, M_Draw, M_DrawIndexed, M_DrawInstanced, M_DrawIndexedInstanced, M_DrawAuto, M_DrawInstancedIndirect,
     M_DrawIndexedInstancedIndirect, M_ClearState, M_CopyResource, M_CopySubresourceRegion, M_CopySubresourceRegion1,
-    M_FinishCommandList, M_ExecuteCommandList, M_COUNT
+    M_FinishCommandList, M_ExecuteCommandList, M_Map, M_Unmap, M_UpdateSubresource, M_UpdateSubresource1, M_COUNT
 };
 
 struct MethodVariants {
@@ -274,6 +336,10 @@ MethodVariants g_m[M_COUNT] = {
     VU_VARIANTS("CopySubresourceRegion1", Hook_CopySubresourceRegion1, g_oCopySubresourceRegion1),
     VU_VARIANTS("FinishCommandList", Hook_FinishCommandList, g_oFinishCommandList),
     VU_VARIANTS("ExecuteCommandList", Hook_ExecuteCommandList, g_oExecuteCommandList),
+    VU_VARIANTS("Map", Hook_Map, g_oMap),
+    VU_VARIANTS("Unmap", Hook_Unmap, g_oUnmap),
+    VU_VARIANTS("UpdateSubresource", Hook_UpdateSubresource, g_oUpdateSubresource),
+    VU_VARIANTS("UpdateSubresource1", Hook_UpdateSubresource1, g_oUpdateSubresource1),
 };
 #undef VU_VARIANTS
 
@@ -294,6 +360,10 @@ void BodiesOf(const VuCtxFns &cf, void *b[M_COUNT])
     b[M_CopySubresourceRegion1] = cf.CopySubresourceRegion1;
     b[M_FinishCommandList] = cf.FinishCommandList;
     b[M_ExecuteCommandList] = cf.ExecuteCommandList;
+    b[M_Map] = cf.Map;
+    b[M_Unmap] = cf.Unmap;
+    b[M_UpdateSubresource] = cf.UpdateSubresource;
+    b[M_UpdateSubresource1] = cf.UpdateSubresource1;
 }
 
 // "d3d11.dll+0x1234" for log lines

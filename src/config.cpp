@@ -157,6 +157,11 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
     c.frames = c.frames < 2 ? 0 : (c.frames > 16 ? 16 : c.frames);
     c.depthScale = ReadFloat(ini, L"temporal", L"depthScale", d.depthScale);
     c.framesFit = ReadFloat(ini, L"temporal", L"framesFit", d.framesFit);
+    {
+        const std::wstring ps = ReadStr(ini, L"temporal", L"poseSource", L"auto");
+        const wchar_t p0 = ps.empty() ? L'u' : towlower(ps[0]);
+        c.poseSource = p0 == L'c' ? 1 : (p0 == L'a' && ps.size() > 1 && towlower(ps[1]) == L'p' ? 2 : 0);   // compositor, app, auto
+    }
 
     c.gazeFollow = ReadBool(ini, L"eyes", L"followGaze", d.gazeFollow);
     c.gazeShow = ReadBool(ini, L"eyes", L"showGaze", d.gazeShow);
@@ -287,6 +292,8 @@ void PrintConfig(const Config &c)
     if (c.frames)
         LOGI("config: frames=%d depthScale=%.3f framesFit=%.2f%s", c.frames, c.depthScale, c.framesFit,
              (c.depthAlpha && c.headModel == 2) ? "" : " (off: it needs depth=alpha and headModel=pose)");
+    if (c.headModel == 2)
+        LOGI("config: poseSource=%s", c.poseSource == 1 ? "compositor" : (c.poseSource == 2 ? "app" : "auto"));
     LOGI("config: match min=%dx%d aspect=[%.2f, %.2f] requireShared=%d followCopies=%d maxArraySize=%d onlySizes=%zu excludeSizes=%zu",
          c.minWidth, c.minHeight, c.minAspect, c.maxAspect, c.requireShared, c.followCopies, c.maxArraySize,
          c.onlySizes.size(), c.excludeSizes.size());
