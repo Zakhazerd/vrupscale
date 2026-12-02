@@ -3052,6 +3052,11 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     QueryPerformanceFrequency(&qf);
     // (With command lists the passes run on the immediate context too, so they can be timed.)
     const int runs = g_passTimes ? kRuns : kRuns - 1;
+    const bool perfPoses = EnvStr("VRUPSCALE_TEST_POSES")[0] == '1';
+    HANDLE perfPsMap = nullptr;
+    VuPoseShare *perfPs = nullptr;
+    const PoseFrame perfPose = { 0.0, -0.05, 0.0, { 0.0, 0.0, 0.0 }, 0.0, -0.9 };
+    uint32_t perfPoseNo = 0;
     for (int m = 0; m < runs; ++m) {
         const bool perPass = m == kPerPass;
         snprintf(ini, sizeof(ini),
@@ -3077,8 +3082,13 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
             }
             if (measuring && mi == frames) break;
             DrawLoad(f % 3, !measuring);
-            // new app frame: GPU copy + one unique 16x16 block per eye
-            g.ctx->CopyResource(app, src[f % distinct]);
+            if (perfPoses) {   // VRUPSCALE_TEST_POSES=1: a head pose with every frame (the same one), for [temporal] frames
+                if (!perfPs) perfPs = PoseOpenShare(&perfPsMap);
+                PoseSend(perfPs, perfPose, ++perfPoseNo);
+            }
+            // new app frame: GPU copy + one unique 16x16 block per eye (with the poses: the same picture every frame, as
+            // the same pose says, so that every kept frame counts for every pixel: what frames costs at most)
+            g.ctx->CopyResource(app, src[perfPoses ? 0 : f % distinct]);
             for (UINT e = 0; e < 2; ++e) {
                 // mid-grey values that change every frame, over 16x16 pixels: the frame fingerprint
                 // samples one pixel per 8x8 block

@@ -26,7 +26,10 @@
 // with the stick per frame, degrees: the camera turns, the head's pose doesn't), VRUPSCALE_TEST_MEASURE
 // (the centred part of the output measured, a fraction of its width and height; 1 = all), W, H, FACTOR,
 // FRAMES (default 640 x 640 at 1.3, 24 frames), VRUPSCALE_TEST_SEED (the head's path; 4242), VRUPSCALE_TEST_IPD (the
-// eyes' distance, m; 0.064),
+// eyes' distance, m; 0.064), VRUPSCALE_TEST_ANIM (the first panel's picture scrolls by so many world px a frame: a
+// video on a wall, something that changes where nothing moves), VRUPSCALE_TEST_OBJV (the object's speed, m a frame;
+// 0.012: at 1.25 m, 640 px wide, 0.001 is a quarter of a pixel a frame), VRUPSCALE_TEST_WALK (walking forward with
+// the stick, m a frame: like its turning, the head's pose doesn't show it),
 // VRUPSCALE_TEST_TREMOR (the head's tremor, times the usual 0.03 degrees a frame), VRUPSCALE_TEST_SHARPNESS
 // (0.5; 0: what was accumulated, unsharpened), VRUPSCALE_TEST_DUMP=n (the last n frames' truth and outputs as
 // raw RGBA files, pose_<gt|in|f|a|b>_e<eye>_<frame>.raw, for other measures, NVIDIA's FLIP for one).
@@ -121,6 +124,8 @@ struct PoseFrame {
     double objX;               // the object's left edge (m)
     double jyaw = 0, jpitch = 0;   // jitter by turning the head (rot), radians
     double jx = 0, jy = 0;         // jitter by shifting the picture (proj, cam), input px
+    double anim = 0;               // VRUPSCALE_TEST_ANIM: how far the first panel's picture has scrolled (world px)
+    double walk = 0;               // VRUPSCALE_TEST_WALK: how far the stick has moved the player forward (m)
 };
 
 struct PoseCam { R3 r; P3 p; double jx = 0, jy = 0; };   // world from camera, the eye's position, the picture's shift (input px)
@@ -134,6 +139,7 @@ static PoseCam PoseCamera(const PoseFrame &f, int eye, bool game = false)
     PoseCam c;
     c.r = RMulR(sr, hr);
     c.p = RMul(sr, P3Add(f.head, RMul(hr, { eye ? 0.5 * g_poseIpd : -0.5 * g_poseIpd, 0.0, 0.0 })));
+    c.p.z -= f.walk;   // (walking with the stick moves the playspace, like its turning: the head's pose doesn't show it)
     if (g_poseJit == kJitProj || (g_poseJit == kJitCam && game)) { c.jx = f.jx; c.jy = f.jy; }
     return c;
 }
@@ -186,7 +192,7 @@ static PHit PoseCast(P3 O, P3 D, double objX)
 
 static int PoseId(const PHit &h) { return h.id == -2 ? kPoseObjId : (h.id < 0 ? 0 : kPoseQuads[h.id].id); }
 
-static V3 PoseColor(const World &Wd, const PHit &h, double objX)
+static V3 PoseColor(const World &Wd, const PHit &h, double objX, double anim = 0.0)
 {
     if (h.id == -2) {
         const float u = (float)((h.x.x - objX) / kPoseObjW * 64.0), v = (float)((kPoseObjY1 - h.x.y) / kPoseObjW * 64.0);
@@ -196,7 +202,9 @@ static V3 PoseColor(const World &Wd, const PHit &h, double objX)
     const PQuad &q = kPoseQuads[h.id];
     const double a = q.axis == 0 ? h.x.z : h.x.x, b = q.axis == 1 ? h.x.z : h.x.y;
     if (q.id != 0 && std::min(std::min(a - q.a0, q.a1 - a), std::min(b - q.b0, q.b1 - b)) < 0.006) return { 0.05f, 0.05f, 0.06f };
-    float wx = fmodf((float)(a * q.scale) + q.offA, (float)Wd.w), wy = fmodf((float)(-b * q.scale) + q.offB, (float)Wd.h);
+    // (the first panel's picture scrolls with VRUPSCALE_TEST_ANIM: something that changes on a surface that stands still, a video)
+    float wx = fmodf((float)(a * q.scale) + q.offA + (q.id == 1 ? (float)anim : 0.0f), (float)Wd.w),
+          wy = fmodf((float)(-b * q.scale) + q.offB, (float)Wd.h);
     if (wx < 0) wx += Wd.w;
     if (wy < 0) wy += Wd.h;
     const V3 c = Wd.At(wx, wy);
@@ -240,7 +248,7 @@ static Image PoseRender(const World &Wd, const PoseFrame &f, int eye, int W, int
                 for (int i = 0; i < 4; ++i) {
                     const P3 d = RMul(c.r, PoseDirC(c, eye, W, H, (x + (i + 0.5) / 4.0) * scale, (y + (j + 0.5) / 4.0) * scale));
                     const PHit hit = PoseCast(c.p, d, f.objX);
-                    const V3 col = PoseColor(Wd, hit, f.objX);
+                    const V3 col = PoseColor(Wd, hit, f.objX, f.anim);
                     r += col.r; g += col.g; b += col.b;
                 }
             float *p = im.at(x, y);
@@ -321,7 +329,9 @@ static PoseSeq MakePoseSequence(const World &Wd, int W, int H, int OW, int OH, i
         cur.head.y += par * (0.15 + 0.6 * rng.N());
         cur.head.z += par * 0.3 * rng.N();
         cur.stick += stick;
-        cur.objX += kPoseObjV;
+        cur.objX += PoseEnvF("VRUPSCALE_TEST_OBJV", (float)kPoseObjV);
+        cur.anim += PoseEnvF("VRUPSCALE_TEST_ANIM", 0.0f);
+        cur.walk += PoseEnvF("VRUPSCALE_TEST_WALK", 0.0f);
     }
     for (int i = 0; i < frames; ++i)
         for (int e = 0; e < 2; ++e) {
@@ -672,40 +682,8 @@ struct PoseRun {
     const std::vector<std::vector<float>> *prevAll = nullptr;   // [eye][frame]: every pixel's place in the frame before
     const std::vector<std::vector<uint8_t>> *seen = nullptr;    // [eye][frame]: was its point seen there
     int dump = 0;                     // the last frames' outputs to files
-    ID3D11Texture2D *pack = nullptr;  // the frames themselves with their cameras go into this texture (GATHER variants)
-    int packN = 0;                    // ... its slots per eye
     const char *outDir = "";
 };
-
-// The frames themselves for the GATHER variants (temporal.hlsl): frame i of each eye goes into its eye's slot
-// i % packN, with its camera as SteamVR has it (the head's pose without the stick's turning, and the eye's place in
-// the head) in the row below the picture; slot 0's row also gets the camera of the frame being processed.
-static void PosePack(Gfx &g, const PoseSeq &q, int i, const PoseRun &run)
-{
-    const int W = q.w, H = q.h, N = run.packN;
-    std::vector<float> buf(size_t(W) * (H + 1) * 4, 0.0f);
-    for (int e = 0; e < 2; ++e) {
-        if (i == 0)   // a new run: no slot holds a frame
-            for (int k = 0; k < N; ++k) g.ctx->UpdateSubresource(run.pack, D3D11CalcSubresource(0, e * N + k, 1), nullptr, buf.data(), W * 16, 0);
-        const Image &im = run.jitFrames ? q.inJ[e][i] : q.in[e][i];
-        memcpy(buf.data(), im.px.data(), size_t(W) * H * 4 * sizeof(float));
-        const R3 hr = HeadRot(q.f[i]);
-        const P3 pos = P3Add(q.f[i].head, RMul(hr, { e ? 0.5 * g_poseIpd : -0.5 * g_poseIpd, 0.0, 0.0 }));
-        float cam[20];
-        for (int k = 0; k < 3; ++k) {
-            cam[k * 4] = (float)hr.m[k * 3]; cam[k * 4 + 1] = (float)hr.m[k * 3 + 1]; cam[k * 4 + 2] = (float)hr.m[k * 3 + 2];
-            cam[k * 4 + 3] = (float)(k == 0 ? pos.x : (k == 1 ? pos.y : pos.z));
-        }
-        for (int k = 0; k < 4; ++k) cam[12 + k] = (float)kPoseProj[e][k];
-        cam[16] = 1.0f; cam[17] = (float)i; cam[18] = (float)kPoseDepthC; cam[19] = 0.0f;
-        float *row = &buf[size_t(W) * H * 4];
-        memset(row, 0, size_t(W) * 4 * sizeof(float));
-        memcpy(row, cam, sizeof(cam));
-        g.ctx->UpdateSubresource(run.pack, D3D11CalcSubresource(0, e * N + i % N, 1), nullptr, buf.data(), W * 16, 0);
-        const D3D11_BOX box = { 8, (UINT)H, 0, 13, (UINT)H + 1, 1 };
-        g.ctx->UpdateSubresource(run.pack, D3D11CalcSubresource(0, e * N, 1), &box, cam, 5 * 16, 0);
-    }
-}
 
 static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D11Texture2D *app, ID3D11ShaderResourceView *views[2],
                                   int warm, float measure, const std::vector<std::vector<int8_t>> cls[2],
@@ -732,7 +710,6 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
                 g.ctx->UpdateSubresource(run.oracle, D3D11CalcSubresource(0, e, 1), nullptr, orc.data(), q.ow * 16, 0);
             }
         }
-        if (run.pack) PosePack(g, q, i, run);
         if (g_forceFlow) g_forceFlow(run.jitFrames ? (float)q.f[i].jx : 0.0f, run.jitFrames ? (float)q.f[i].jy : 0.0f, 0);
         const std::vector<Image> *in = run.jitFrames ? q.inJ : q.in;
         UploadSlices(g, app, in[0][i], in[1][i]);
@@ -754,6 +731,19 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
         Sleep(4);   // > dedupeMs: the next draw of a texture is a new compositor frame
     }
     if (g_forceFlow) g_forceFlow(0.0f, 0.0f, 0);
+    // [temporal] frames: what the DLL counted for each eye's stream (RingAdvance in temporal.hlsl)
+    typedef int (*PFN_DebugFrames)(int, uint32_t *);
+    static PFN_DebugFrames debugFrames = (PFN_DebugFrames)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "VrUpscaleDebugFrames");
+    for (int si = 0; debugFrames && si < 8; ++si) {
+        uint32_t c[16] = {};
+        const int rc = debugFrames(si, c);
+        if (rc == 0) break;
+        if (rc < 0 || c[0] == 0) continue;
+        const double t = c[12] ? 1.0 / (256.0 * c[12]) : 0.0;
+        printf("  frames (%c): %.1f kept beside each of %u; dropped %u times (the fit %u, a slide %u), %u without poses; poses "
+               "against the picture's motion, px a frame (moving %.2f): as they come %.3f, a frame late %.3f, a frame early %.3f\n",
+               run.tag, (double)c[1] / c[0], c[0], c[2] + c[3], c[2], c[3], c[4], c[13] * t, c[5] * t, c[6] * t, c[7] * t);
+    }
     return res;
 }
 
@@ -931,17 +921,6 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
         CHECK(oracleView != nullptr && debugExtra != nullptr, "pose scene: the truth can go to the DLL (VrUpscaleDebugExtra)");
         if (!oracleView || !debugExtra) { SafeRelease(oracleView); SafeRelease(oracle); }
     }
-    // the frames and their cameras for the GATHER variants (VRUPSCALE_TEST_PACK=N: frames kept per eye)
-    const int packN = std::max(0, (int)PoseEnvF("VRUPSCALE_TEST_PACK", 0.0f));
-    ID3D11Texture2D *pack = nullptr;
-    ID3D11ShaderResourceView *packView = nullptr;
-    if (packN > 0 && debugExtra) {
-        D3D11_TEXTURE2D_DESC td = {};
-        td.Width = W; td.Height = H + 1; td.MipLevels = 1; td.ArraySize = 2 * packN; td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (SUCCEEDED(g.dev->CreateTexture2D(&td, nullptr, &pack))) g.dev->CreateShaderResourceView(pack, nullptr, &packView);
-        CHECK(packView != nullptr, "pose scene: the frames' texture for the GATHER variants");
-    }
     // the head poses (VRUPSCALE_TEST_POSES=1), as the app sends them; the DLL needs the projection too
     HANDLE psMap = nullptr;
     VuPoseShare *ps = EnvStr("VRUPSCALE_TEST_POSES")[0] == '1' ? PoseOpenShare(&psMap) : nullptr;
@@ -978,10 +957,7 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
             CHECK(n > 0, "pose scene: the DLL took the shader variants");
             printf("         %c runs its own %s (%s)%s\n", tag - 32, names.c_str(), dir.c_str(), oracleView ? ", with the truth" : "");
         }
-        if (packView && tag == 'b') {   // (B: the frames and their cameras at t7, in place of the truth)
-            debugExtra(packView);
-            run.pack = pack; run.packN = packN;
-        } else if (oracleView && (n > 0 || tag == 'b')) {
+        if (oracleView && (n > 0 || tag == 'b')) {
             debugExtra(oracleView);
             run.oracle = oracle; run.prevAll = prevAll; run.seen = seen;
         }
@@ -998,9 +974,8 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
             for (int k = 0; k < np; ++k) printf(" %s %.3f", names[k] ? names[k] : "?", ms[k]);
             printf("\n");
         }
-        if (run.oracle || run.pack) debugExtra(nullptr);
+        if (run.oracle) debugExtra(nullptr);
         run.oracle = nullptr;
-        run.pack = nullptr;
         PoseOverrides(debugShader, dir, false);
         return r;
     };
@@ -1098,7 +1073,6 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     ClearAll(g);
     if (debugExtra) debugExtra(nullptr);
     SafeRelease(oracleView); SafeRelease(oracle);
-    SafeRelease(packView); SafeRelease(pack);
     SafeRelease(views[0]); SafeRelease(views[1]); SafeRelease(app);
     tgt.Release();
 }
