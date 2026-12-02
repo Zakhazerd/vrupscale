@@ -176,6 +176,7 @@ struct RecordedRun {
     Ref<ID3D11ShaderResourceView> fxSRV;
     UINT tw = 0, th = 0, n = 0;
     uint32_t shape = 0;
+    LONG debugGen = 0;        // g_debugGen when it was recorded (the test hooks swap shaders and views)
 };
 
 class ViewEntry final : public RefObj {
@@ -371,6 +372,12 @@ extern const UINT kTParamsBytes;   // size of the temporal passes' constant buff
 extern volatile LONG g_listsOff;
 // Bumped by every settings change: proxies are repainted even if their source did not change.
 extern volatile LONG g_outGen;
+// Test hooks (never used in normal operation). VrUpscaleDebugShader replaces a compute shader with bytecode
+// the harness compiled (a variant of a pass that is not in the DLL: an oracle, an experiment);
+// VrUpscaleDebugExtra gives REFINE and ACCUM one more view to read, at t7. Each bumps g_debugGen, which
+// recorded command lists are checked against.
+extern volatile LONG g_debugGen;
+extern ID3D11ShaderResourceView *g_debugExtra;
 bool CreateGateResources(DevState *ds);
 bool EnsureGate(DevState *ds, ContentGate &g);
 void ReleaseGate(ContentGate &g);

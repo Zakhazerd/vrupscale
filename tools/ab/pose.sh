@@ -1,15 +1,18 @@
 #!/bin/sh
-# tools/ab/pose.sh <dxgi.dll> <outdir> ["extra [temporal] settings for A and B"] ["more for B", default depth=alpha]:
+# tools/ab/pose.sh <dxgi.dll> <outdir> ["extra [temporal] settings for A and B"] ["more for B", default depth=alpha; none: nothing]:
 # the pose scene, a room in 3D seen through a Bigscreen Beyond 2e's projection with the head turning and
 # moving as in VR (test/pose_test.inc), through FSR 1, temporal with the first settings (A) and with both (B;
 # where both set a key, B's own wins); prints the table per region (room, panels, edges, revealed, object,
-# steadiness) and the motion per cell of eye 0 against the true motion.
+# steadiness, the two eyes) and the motion per cell of eye 0 against the true motion.
 #   TURN=0.5 (degrees per frame), PARALLAX=0.3 (cm per frame sideways), STICK=0 (degrees per frame turned
 #   with the stick), MEASURE=1 (centred part measured), POSES=0 (1: the head poses go to the DLL),
 #   POSE_LAG=0 (1: one frame late); W=640 H=640 FACTOR=1.3 FRAMES=24
+# More, read by the harness itself (test/pose_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR,
+# _SHARPNESS, _IPD, _JITTER (with _JITTER_N, _JITTER_MODE), _DUMP, _IDEAL (the reference), _EXPORT / _EVAL / _NORUN
+# (other upscalers), _OVERRIDES / _ORACLE (variants of the DLL's shaders and the truth: tools/ab/oracle.sh).
 set -u
 . "$(dirname "$0")/common.sh"
-[ $# -ge 2 ] || { sed -n '2,10p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,13p' "$0"; exit 2; }
 D=$2
 ab_prepare "$1" "$D"
 export VRUPSCALE_TEST_ONLY=pose VRUPSCALE_TEST_TURN=${TURN:-0.5} VRUPSCALE_TEST_PARALLAX=${PARALLAX:-0.3} \
@@ -17,10 +20,12 @@ export VRUPSCALE_TEST_ONLY=pose VRUPSCALE_TEST_TURN=${TURN:-0.5} VRUPSCALE_TEST_
   VRUPSCALE_TEST_POSE_LAG=${POSE_LAG:-0} VRUPSCALE_TEST_W=${W:-640} VRUPSCALE_TEST_H=${H:-640} \
   VRUPSCALE_TEST_FACTOR=${FACTOR:-1.3} VRUPSCALE_TEST_FRAMES=${FRAMES:-24}
 export VRUPSCALE_TEST_EXTRA="$(printf '%s' "${3:-}" | tr '|' '\n')"
-export VRUPSCALE_TEST_EXTRA2="$(printf '%s' "${4:-depth=alpha}" | tr '|' '\n')"
+B=${4:-depth=alpha}
+[ "$B" = none ] && B=" "   # (a space: set, and nothing)
+export VRUPSCALE_TEST_EXTRA2="$(printf '%s' "$B" | tr '|' '\n')"
 ab_exe "$D" 3600
 rc=$?
 echo "exit $rc" >> "$D/out.txt"
-grep -A14 "^\[pose" "$D/out.txt"
-grep "RESULT\|FAIL" "$D/out.txt"
+sed -n '/^\[pose/,/^#pose/p' "$D/out.txt" | grep -v "^#pose"
+grep "reference\|RESULT\|FAIL" "$D/out.txt"
 exit $rc

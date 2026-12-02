@@ -2135,6 +2135,30 @@ extern "C" __declspec(dllexport) void VrUpscaleDebugHotkey(int idx)
     InterlockedExchange(&vu::g_testHotkey, idx);
 }
 
+// Test hook: replaces compute shader #id (permutations.h's order) with this bytecode on every device; size 0
+// puts the DLL's own back. The harness compiles variants of a pass that the DLL doesn't hold (an oracle: the
+// true motion in place of the estimated one; an experiment) and runs them through the real pipeline. Returns 1
+// if every device took it. Call it between frames, from the thread that draws.
+extern "C" __declspec(dllexport) int VrUpscaleDebugShader(int id, const void *code, unsigned size)
+{
+    using namespace vu;
+    if (id < 0 || id >= SH_COUNT) return 0;
+    int ok = 1;
+    AcquireSRWLockShared(&g_devLock);
+    for (int d = 0; d < g_devCount; ++d) {
+        DevState *ds = g_devs[d];
+        if (!ds->ok) continue;
+        BlobRef b = (code && size) ? BlobRef{ code, size } : GetShaderBlob(id);
+        Ref<ID3D11ComputeShader> cs;
+        if (FAILED(ds->dev->CreateComputeShader(b.data, b.size, nullptr, cs.Put()))) { ok = 0; continue; }
+        DeferRelease(ds->cs[id].Detach());
+        ds->cs[id] = cs;
+    }
+    ReleaseSRWLockShared(&g_devLock);
+    InterlockedIncrement(&g_debugGen);   // (recorded command lists hold the old shader: they are recorded again)
+    return ok;
+}
+
 extern "C" __declspec(dllexport) int VrUpscaleDebugPassTimes(double *ms, const char **names, int max, int reset)
 {
     using namespace vu;

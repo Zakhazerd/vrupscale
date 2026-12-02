@@ -74,6 +74,8 @@ void PollPassQueries(DevState *ds, ID3D11DeviceContext *ctx, bool wait)
 
 const UINT kTParamsBytes = sizeof(TParams);
 volatile LONG g_listsOff = 0;
+volatile LONG g_debugGen = 0;                        // test hooks (internal.h)
+ID3D11ShaderResourceView *g_debugExtra = nullptr;   // (held; never released at exit)
 namespace {
 
 float g_debugFlow[3] = {};   // test hook (VrUpscaleDebugForceFlow)
@@ -1294,13 +1296,19 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
         Indirect(SH_T_COPY, A_COPY);
     };
     const bool depth = (r.shape & SHAPE_DEPTH) != 0, hmodel = (r.shape & SHAPE_HMODEL) != 0;
+    ID3D11ShaderResourceView *const extra = g_debugExtra;   // test hook: one more view at t7 for REFINE and ACCUM
     BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), depth ? src : nullptr }, { s->model.uav.Get() });
     Indirect(depth ? SH_T_GLOBAL_D : (hmodel ? SH_T_GLOBAL_H : SH_T_GLOBAL), A_GLOBAL);
     if (overlap) Outer();
     Mark();
-    BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
-                  s->ctrl.srv.Get(), depth ? src : nullptr },
-           { s->flow2.uav.Get() });
+    if (extra)
+        BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
+                      s->ctrl.srv.Get(), depth ? src : nullptr, extra },
+               { s->flow2.uav.Get() });
+    else
+        BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
+                      s->ctrl.srv.Get(), depth ? src : nullptr },
+               { s->flow2.uav.Get() });
     if (depth) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_D : SH_T_REFINE_G_D, A_REFINE);
     else if (hmodel) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_H : SH_T_REFINE_G_H, A_REFINE);
     else Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE : SH_T_REFINE_G, A_REFINE);
@@ -1308,7 +1316,17 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
 
     // 5. accumulate into whichever history is not current (the GPU knows which)
     if (overlap) CopyPyramid();   // (nothing after this reads the previous pyramid)
-    if (depth) {   // the depth history goes with the colour history, the same way round
+    if (extra) {   // (the test hook's view at t7; otherwise as below)
+        const int accShader = depth ? ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3D_X0 : SH_T_ACCUMD_X0) + x
+                                    : ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3_X0 : SH_T_ACCUM_X0) + x;
+        for (int from = 0; from < 2; ++from) {
+            const int to = 1 - from;
+            BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[from].srv.Get(), s->ctrl.srv.Get(), depth ? s->model.srv.Get() : nullptr,
+                          depth ? s->dhist[from].srv.Get() : nullptr, nullptr, extra },
+                   { s->hist[to].uav.Get(), depth ? s->dhist[to].uav.Get() : nullptr });
+            Indirect(accShader, from == 0 ? A_ACC01 : A_ACC10);
+        }
+    } else if (depth) {   // the depth history goes with the colour history, the same way round
         const int accShader = ((r.shape & SHAPE_SHARPHIST) ? SH_T_ACCUML3D_X0 : SH_T_ACCUMD_X0) + x;
         BindCS(ctx, { src, s->flow2.srv.Get(), s->hist[0].srv.Get(), s->ctrl.srv.Get(), s->model.srv.Get(), s->dhist[0].srv.Get() },
                { s->hist[1].uav.Get(), s->dhist[1].uav.Get() });
@@ -1401,7 +1419,8 @@ bool StreamListReady(DevState *ds, StreamRun &r)
     ID3D11UnorderedAccessView *box = r.probe ? r.probe->boxUAV.Get() : nullptr;
     if (rec.list && rec.streamId == s->id && rec.src.Get() == ve->srcRead.Get() && rec.proxy.Get() == ts->proxyUAV.Get() &&
         rec.probeMem.Get() == mem && rec.probeBox.Get() == box && rec.link.Get() == r.link->linkUAV && rec.tw == r.tw &&
-        rec.th == r.th && rec.n == r.n && rec.shape == r.shape && rec.fxSRV.Get() == FxSRV(ts, r) && rec.fxUAV.Get() == FxUAV(ts, r))
+        rec.th == r.th && rec.n == r.n && rec.shape == r.shape && rec.fxSRV.Get() == FxSRV(ts, r) && rec.fxUAV.Get() == FxUAV(ts, r) &&
+        rec.debugGen == g_debugGen)
         return true;
     rec = RecordedRun();
     if (!EnsureRecorder(ds)) return false;
@@ -1434,6 +1453,7 @@ bool StreamListReady(DevState *ds, StreamRun &r)
     rec.shape = r.shape;
     rec.fxSRV = Ref<ID3D11ShaderResourceView>(FxSRV(ts, r), true);
     rec.fxUAV = Ref<ID3D11UnorderedAccessView>(FxUAV(ts, r), true);
+    rec.debugGen = g_debugGen;
     InterlockedIncrement(&g_stats.listsRecorded);
     return true;
 }
@@ -1945,6 +1965,18 @@ extern "C" __declspec(dllexport) void VrUpscaleDebugForceFlow(float dx, float dy
     vu::g_debugFlow[0] = dx;
     vu::g_debugFlow[1] = dy;
     vu::g_debugFlow[2] = enable ? 1.0f : 0.0f;
+}
+
+// Test hook: one more view for REFINE and ACCUM to read, at t7 (nullptr: none again), for variants of those
+// passes that VrUpscaleDebugShader put in: the harness's ground truth (each pixel's true motion, say). The
+// view must be on the compositor's device; it is held until replaced.
+extern "C" __declspec(dllexport) void VrUpscaleDebugExtra(ID3D11ShaderResourceView *view)
+{
+    if (view) view->AddRef();
+    ID3D11ShaderResourceView *old = vu::g_debugExtra;
+    vu::g_debugExtra = view;
+    InterlockedIncrement(&vu::g_debugGen);
+    if (old) vu::DeferRelease(old);
 }
 
 // Test hook: a texture's content rectangle. out[0..3] = x, y, w, h; out[4] = part of the texture;

@@ -106,6 +106,16 @@
 #ifndef HMODEL       // SEARCH, GLOBAL, REFINE, ACCUM: 1 = the head model of [temporal] headModel=turn / pose (and of depth=alpha):
 #define HMODEL 0     // SteamVR's head turn (when known), then a fit that knows how a turn moves a wide picture
 #endif
+#ifndef GATHER       // ACCUM with DEPTH, test builds only (as ORACLE below): the number of frames kept and gathered
+#define GATHER 0     // in place of the history (see ACCUM)
+#endif
+#ifndef ORACLE       // REFINE, ACCUM, test builds only: none of these variants is in shaders.bin. The harness compiles them
+#define ORACLE 0     // and hands them to the DLL (VrUpscaleDebugShader) with the scene's ground truth (Oracle, at t7), to
+#endif               // measure what each part of the pipeline costs. Bits: 1 each output pixel's true motion in place of the
+                     // estimated one; 2 whether its point was seen last frame, in place of the motion's confidence;
+                     // 4 (ACCUM) the frame was rendered with the camera shifted by DebugFlow.xy input px (jitter), which
+                     // the output is not; 8 (ACCUM) history is neither clipped to the frame's colours nor dropped for
+                     // lying outside them
 
 #define A_GPU 1
 #define A_HLSL 1
@@ -1313,6 +1323,10 @@ RWTexture2DArray<float4> Flow2 : register(u0);     // dx, dy (L0 px), confidence
 #if DEPTH
 Texture2DArray<float4>   Src : register(t6);       // its alpha: inverse depth (the global model's parallax)
 #endif
+#if ORACLE
+// per output pixel: xy where its point was last frame minus where it is now (output px), z 1 = it was seen then
+Texture2DArray<float4>   Oracle : register(t7);
+#endif
 
 #define RR 2                                         // 5x5 window at L1
 
@@ -1421,6 +1435,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
     float n = (2 * RR + 1) * (2 * RR + 1);
     float sigma = sqrt(max(s2 / n - (s1 / n) * (s1 / n), 0.0));
 
+#if ORACLE & 1
+    {   // the true motion at the cell's centre, rated as any motion is
+        const int2 qo = clamp(int2(floor((c0 + 0.5) * ScaleInfo.xy)), 0, int2(Size4Out.zw) - 1);
+        const float2 dT = Oracle.Load(int4(qo, id.z + Misc.x, 0)).xy * ScaleInfo.zw;   // (its slices are the source's)
+        Flow2[id] = float4(dT, saturate(2.0 - 2.0 * (Cost(dT * 0.5) / (sigma + 0.004)) / Tune0.z), 1.0);
+        return;
+    }
+#endif
     float costG = Cost(gv * 0.5);
     float rnG = costG / (sigma + 0.004);
     float2 d = gv;
@@ -1547,6 +1569,57 @@ groupshared float sD[TILE * TILE];
 #error depth=alpha comes with the head model (HMODEL)
 #endif
 #endif
+#if ORACLE
+// per output pixel: xy where its point was last frame minus where it is now (output px), z 1 = it was seen then
+Texture2DArray<float4>     Oracle : register(t7);
+#endif
+#if ORACLE & 4
+#define JITTER DebugFlow.xy          // the camera's shift in this frame (input px); the output is at the unshifted camera
+#endif
+#if GATHER
+// The frames themselves in place of the history (an experiment, test builds: the harness's Pack at t7). The last
+// GATHER frames of this eye and each frame's camera are kept. For an output pixel whose cell follows the head: its
+// point from this frame's depth, that point's place in each kept frame, and (where that frame's depth there
+// agrees: the point was seen) the frame's own pixels round the place, each weighted by its distance from it. No
+// history is resampled frame after frame, so nothing blurs with age.
+// Pack: slices = source slice * GATHER + slot. Rows 0 .. H-1: a frame (rgb as the source holds it, a = inverse
+// depth). Row H: the frame's camera, texels 0..2 = the rows of world-from-camera with the position in w, 3 = the
+// projection (tangents left, right, raw top, raw bottom), 4 = (valid, frame, depth scale: a = scale / distance, 0).
+// Slot 0's row H, texels 8..12: the same for the frame being processed.
+#if !DEPTH
+#error GATHER needs the depth variants
+#endif
+Texture2DArray<float4>     Pack : register(t7);
+#ifndef GSUP         // the pixels taken round a place: 1 the nearest, 2 the 2x2 round it, 3 the 3x3
+#define GSUP 3
+#endif
+#ifndef GSIGMA100    // the weight's width (a Gaussian's sigma, in hundredths of an output pixel)
+#define GSIGMA100 30
+#endif
+#ifndef GMIN         // frames that must show the point before they replace the history
+#define GMIN 3
+#endif
+#ifndef GEDGE        // 1 = not at depth edges (the history's own way there)
+#define GEDGE 0
+#endif
+#ifndef GBLEND       // 1 = blended with the history by how many frames show the point (else all or nothing at GMIN)
+#define GBLEND 0
+#endif
+#define GCAMS ((GATHER + 1) * 5)
+groupshared float4 sCam[GCAMS];
+struct GCam { float3 r0, r1, r2, p; float4 pj; float valid, scale; };
+GCam GatherCam(uint i)
+{
+    GCam c;
+    const float4 a = sCam[i * 5], b = sCam[i * 5 + 1], d = sCam[i * 5 + 2], e = sCam[i * 5 + 4];
+    c.r0 = a.xyz; c.r1 = b.xyz; c.r2 = d.xyz;
+    c.p = float3(a.w, b.w, d.w);
+    c.pj = sCam[i * 5 + 3];
+    c.valid = e.x;
+    c.scale = e.z;
+    return c;
+}
+#endif
 
 float3 ToYCoCg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }
 float3 FromYCoCg(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
@@ -1631,7 +1704,11 @@ float4 SampleHistory(float2 pos, uint z)
 
 void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
 {
+#if ORACLE & 4
+    float2 u = (float2(q) + 0.5) * ScaleInfo.zw - 0.5 - JITTER;
+#else
     float2 u = (float2(q) + 0.5) * ScaleInfo.zw - 0.5;        // input pixel coordinates
+#endif
     int2 n = int2(floor(u + 0.5));
     float2 o = u - float2(n);
 
@@ -1674,6 +1751,17 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
             if (Flow2.Load(int4(cn, z, 0)).w > 0.5) fl.xy = HeadModel(Model, u, wPix, z);
         }
 #endif
+#if ORACLE & 3
+        {
+            const float4 orc = Oracle.Load(int4(q, z + Misc.x, 0));   // (its slices are the source's)
+#if ORACLE & 1
+            fl.xy = orc.xy * ScaleInfo.zw;
+#endif
+#if ORACLE & 2
+            fl.z = orc.z;
+#endif
+        }
+#endif
         // where this pixel was last frame, in the history's pixels (made at last frame's region)
         float2 qp = (float2(q - prevOrg) + 0.5) + fl.xy * ScaleInfo.xy;
         if (all(qp >= 0.0) && all(qp <= float2(Region.zw))) {
@@ -1696,14 +1784,99 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
             float3 halfB = max(0.5 * (bmax - bmin), 1.0 / 1024.0);
             float3 r = hy - ctrB;
             float k = max(max(abs(r.x) / halfB.x, abs(r.y) / halfB.y), abs(r.z) / halfB.z);
+#if ORACLE & 8
+            float3 hc = hy;
+#else
             float3 hc = (k > 1.0) ? ctrB + r / k : hy;
             // history far outside the plausible range: disocclusion or bad motion -> forget it
             W *= saturate(1.0 + Tune1.w * (1.0 - k));
+#endif
             float a = wNew / (W + wNew);
             outC = lerp(FromYCoCg(hc), cur, a);
             outW = W + wNew;
         }
     }
+#if GATHER
+    {
+        const int2 cn = clamp(int2(floor((u + 0.5) * 0.25)), 0, int2(Size23.xy) - 1);
+        const GCam cc = GatherCam(0);
+        bool plain = true;
+#if GEDGE
+        {   // not where surfaces at different distances meet: the nearest input pixel's depth is not this pixel's there
+            float dmin = wPix, dmax = wPix;
+            [unroll] for (int ey = -1; ey <= 1; ++ey)
+                [unroll] for (int ex = -1; ex <= 1; ++ex) {
+                    const float dv = sD[(n.y - i0.y + ey) * TILE + (n.x - i0.x + ex)];
+                    dmin = min(dmin, dv);
+                    dmax = max(dmax, dv);
+                }
+            plain = dmax - dmin <= 0.1 * wPix + 2.5 / 255.0;
+        }
+#endif
+        if (plain && cc.valid > 0.5 && Flow2.Load(int4(cn, z, 0)).w > 0.5) {   // (a cell that follows the head)
+            const uint base = (z + Misc.x) * GATHER;
+            // this pixel's point: its depth along its own ray
+            const float2 tt = (u + 0.5) / float2(Size01.xy);
+            const float3 dc = float3(cc.pj.x + tt.x * (cc.pj.y - cc.pj.x), cc.pj.w - tt.y * (cc.pj.w - cc.pj.z), -1.0) *
+                              (cc.scale / max(wPix, 0.5 / 255.0));
+            const float3 X = cc.p + float3(dot(cc.r0, dc), dot(cc.r1, dc), dot(cc.r2, dc));
+            const float inv2s2 = 1.0 / (2.0 * (GSIGMA100 * 0.01) * (GSIGMA100 * 0.01));
+            float3 gSum = 0.0;
+            float gW = 0.0;
+            uint gN = 0;
+            [loop] for (uint k = 0; k < GATHER; ++k) {
+                const GCam c = GatherCam(1 + k);
+                if (c.valid < 0.5) continue;
+                const float3 dX = X - c.p;
+                const float3 xc = float3(c.r0.x * dX.x + c.r1.x * dX.y + c.r2.x * dX.z, c.r0.y * dX.x + c.r1.y * dX.y + c.r2.y * dX.z,
+                                         c.r0.z * dX.x + c.r1.z * dX.y + c.r2.z * dX.z);
+                if (xc.z > -1e-3) continue;
+                const float2 tp = xc.xy / -xc.z;
+                // the point's place in that frame (input px, pixel centres at + 0.5)
+                const float2 s = float2((tp.x - c.pj.x) / (c.pj.y - c.pj.x), (c.pj.w - tp.y) / (c.pj.w - c.pj.z)) * float2(Size01.xy);
+                if (any(s < 0.0) || any(s >= float2(Size01.xy))) continue;
+                const int2 ni = int2(floor(s));
+                const float4 ctr = Pack.Load(int4(ni, base + k, 0));
+                const float want = c.scale / -xc.z;
+                if (abs(ctr.a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
+                ++gN;
+#if GSUP == 1
+                {
+                    const float2 dd = (float2(ni) + 0.5 - s) * ScaleInfo.xy;
+                    const float w = exp(-dot(dd, dd) * inv2s2);
+                    gSum += w * ctr.rgb;
+                    gW += w;
+                }
+#elif GSUP == 2
+                {
+                    const int2 b0 = int2(floor(s - 0.5));
+                    [unroll] for (int j = 0; j < 4; ++j) {
+                        const int2 pi = clamp(b0 + int2(j & 1, j >> 1), 0, int2(Size01.xy) - 1);
+                        const float2 dd = (float2(pi) + 0.5 - s) * ScaleInfo.xy;
+                        const float w = exp(-dot(dd, dd) * inv2s2);
+                        gSum += w * Pack.Load(int4(pi, base + k, 0)).rgb;
+                        gW += w;
+                    }
+                }
+#else
+                [unroll] for (int dy = -1; dy <= 1; ++dy)
+                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                        const int2 pi = clamp(ni + int2(dx, dy), 0, int2(Size01.xy) - 1);
+                        const float2 dd = (float2(pi) + 0.5 - s) * ScaleInfo.xy;
+                        const float w = exp(-dot(dd, dd) * inv2s2);
+                        gSum += w * Pack.Load(int4(pi, base + k, 0)).rgb;
+                        gW += w;
+                    }
+#endif
+            }
+#if GBLEND   // the more frames show the point, the more they count against the history (all of them: no history at all)
+            if (gN >= GMIN && gW > 1e-6) outC = lerp(outC, gSum / gW, saturate(float(gN - GMIN + 1) / float(GATHER - GMIN + 1)));
+#else
+            if (gN >= GMIN && gW > 1e-6) outC = gSum / gW;
+#endif
+        }
+    }
+#endif
     HistOut[uint3(q - org, z)] = float4(outC, outW);
 #if DEPTH
     DHistOut[uint3(q - org, z)] = wPix;
@@ -1717,7 +1890,11 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     const int2 org = int2(UnpackOrg(Ctrl.Load(12))), prevOrg = int2(UnpackOrg(Ctrl.Load(8)));
     int2 q0 = org + int2(gid.xy) * 16;                             // output pixels (region only)
     int2 qEnd = org + int2(Region.zw);
+#if ORACLE & 4
+    int2 i0 = int2(floor((float2(q0) + 0.5) * ScaleInfo.zw - 0.5 - JITTER)) - 1;
+#else
     int2 i0 = int2(floor((float2(q0) + 0.5) * ScaleInfo.zw - 0.5)) - 1;
+#endif
     int2 inMax = int2(Size01.xy) - 1;
     for (uint k = gi; k < TILE * TILE; k += 64) {
         int2 p = clamp(i0 + int2(k % TILE, k / TILE), 0, inMax);
@@ -1729,6 +1906,13 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
         sIn[k] = saturate(InX(Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).rgb));
 #endif
     }
+#if GATHER
+    for (uint ci = gi; ci < GCAMS; ci += 64) {   // the cameras: this frame's (slot 0's texels 8..12), then each slot's
+        const uint cam = ci / 5, col = ci % 5;
+        sCam[ci] = cam == 0 ? Pack.Load(int4(8 + col, Size01.y, (z + Misc.x) * GATHER, 0))
+                            : Pack.Load(int4(col, Size01.y, (z + Misc.x) * GATHER + cam - 1, 0));
+    }
+#endif
     GroupMemoryBarrierWithGroupSync();
     bool first = Ctrl.Load(0) != 0;
     [unroll] for (uint j = 0; j < 4; ++j) {
