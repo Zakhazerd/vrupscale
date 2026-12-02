@@ -23,7 +23,7 @@ The `u1` variant in `tools/ab/run.sh` is the owner's setup of October (1× on 45
 - **CHANGELOG.md.** Write only what users notice, concisely. No "X is unchanged" notes, and no UI placement details unless something moved. Add the entry when a change is going into a release, not for every experiment on `dev`.
 - **Don't bring back:**
   - Frame generation. It was built and it ran, but the owner rejected it: its picture had far stronger artifacts than early frame-generation products leave (reason given 2026-12-02).
-  - Patching SteamVR's own shaders or compositor internals beyond the D3D11 hooks we have. That was ruled out.
+  - Patching SteamVR's own shaders or compositor internals beyond the D3D11 hooks we have. That was ruled out. Reading is allowed: on 2026-12-02 the owner allowed reading the constant buffers the compositor's distortion draw binds (each frame's render pose, and the pose the compositor warps to), with the D3D11 hooks that takes. Nothing may write into SteamVR's buffers, shaders or state.
   - Anything loaded into VRChat's process. EAC protects it; vrupscale only ever touches `vrcompositor.exe`.
 - **Licences.** Ported code keeps its licence: `third_party/ffx/LICENSE*.txt`, shipped in `LICENSES/` by `tools/package.sh`. Most of AMD's FidelityFX SDK 2.x is under a binary-only licence. Its `Kits/FidelityFX/docs/license.md` lists the files that are MIT, so check that list before porting anything else from it.
 - **Translation's network use.** The owner chose DeepL, with a key of their own (2026-11-18). The recognised texts go there and nothing else goes anywhere: no pictures, no other service, no telemetry. Ask the owner before adding a provider or sending anything more. Never put a real key in a test, a log or a commit; tests use `test/fake_deepl.py` on 127.0.0.1. Speech captions (the owner's choice of 2026-12-01) send the sentences heard to DeepL the same way; the sound itself stays on the PC, with NVIDIA's speech runtime run locally and reachable from this PC only. The app downloads none of that runtime or its models: ask before it does.
@@ -330,9 +330,25 @@ Measured (RTX 3090, 2026-12-02; pose scene 640×640 → 832×832, 32 frames, pos
 The avatar shader (a draft, not in the repository: `build\deep-2026-12-02\unity\VrupscaleDepthAlpha.shader`, and in the owner's Unity project as `Assets/vrupscale-depth-test/VrupscaleDepthAlpha.shader`): it writes alpha = `_DepthScale` / distance along the view axis and nothing else (ColorMask A, queue 5000, the camera's depth texture), for the player's own VR eyes only (`USING_STEREO_MATRICES`, `_VRChatCameraMode`, `_VRChatMirrorMode`). In Unity 2022.3.22f1 (built-in pipeline) it compiles (single camera, `STEREO_INSTANCING_ON`, `UNITY_SINGLE_PASS_STEREO`), and with a single camera in the editor (its test toggle) it wrote 32 for a cube 2 m away, 13 for a wall at 5 m, 0 where nothing is, and left the colour alone. Unity's standard shader writes alpha 1 on opaque things, so without the shader `depth=alpha` reads everything as `depthScale` metres away.
 
 Not verified, in the order it matters (only SteamVR and the headset can show):
-- **The poses' timing.** If SteamVR's poses reach the DLL a frame late, the kept frames are dropped at every frame and `frames` does nothing; the log line says so within one session (it needs no avatar shader: `depthScale=1000` puts everything far away, where turning the head is all there is). Two ways on from there, neither built. (1) The compositor's own distortion shader has, for the very texture a draw samples, the pose and projection it was rendered with and its frame id (`SceneTextureIndexConstantBuffer_t`: `g_nSceneTextureIndex`, `g_SceneTextureData[3]` with `nFrameId` and per eye `matProj`, `matRendered0/1`, 2800 bytes; `build\deep-2026-12-02\steamvr-shaders`). Reading that buffer at the draw would give exact poses with no app, no polling and no timing question; it needs two more D3D11 hooks in the compositor (the buffer's Map/Unmap or UpdateSubresource, the vertex shader's constant buffers): the owner's OK first. (2) Taking the newest frame to the one before by the fit, and only from there by the poses.
+- **The poses' timing: measured in the headset, and out of step.**
+  - The session of 2026-12-02, 11:53 to 11:57: VRChat 2740² → 3562², `depthScale=1000` without the shader, `frames=8`.
+  - The poses arrived at every frame, but no fixed timing fits. In px a frame, as they come / a frame late / a frame early:
+    - 1.51 / 1.08 / 1.78 at 4.40 px moving;
+    - 2.07 / 1.69 / 2.27 at 4.70;
+    - 1.92 / 1.81 / 1.98 at 6.66;
+    - all three 3.4 to 3.9 from 15 px moving, at the 4 px cap.
+  - The kept frames were dropped at 97 to 100% of new frames, 80 to 95% of them by the fit.
+  - Two explanations fit these sums, and they can't tell which:
+    - a race: the newest frame's `GetFrameTiming` record is there about half the time when the compositor first shows the frame;
+    - a pose per refresh rather than per game frame.
+  - Either way, the app's poses can't give `frames`, or a depth warp, each frame's own pose.
+- **The way on, allowed by the owner the same day:** read the compositor's own constants (being built first on `experiment/depth-warp`).
+  - Its distortion vertex shader has, for the very texture a draw samples, the pose and projection the frame was rendered with and its frame id: `SceneTextureIndexConstantBuffer_t` at cb2, 2800 bytes, with `g_nSceneTextureIndex` and `g_SceneTextureData[3]`, each holding `nFrameId` and, per eye, `matProj` and `matRendered0/1`.
+  - It also has the pose the compositor warps to: `CompositorFrameInfoConstantBuffer_t` at cb3, `g_matCurrent0`.
+  - Layouts are in `build\deep-2026-12-02\steamvr-shaders`.
+  - Not yet known: how SteamVR writes these buffers (on which context, by Map or UpdateSubresource, late-latched or not). The first headset session with the reader answers that.
 - **The shader in VRChat**: that the alpha reaches the eye texture (with MSAA, in worlds with post-processing, which may overwrite it), and what the depth texture costs in heavy worlds. A sign in the log: with the shader working and the player standing in a quiet world, 6 to 7 of 7 frames are kept; without depth they are dropped whenever the head moves.
-- **The cost in VR** (above: a guess), and the ring's memory next to VRChat's.
+- **The cost in VR with frames kept** (above: a guess), and the ring's memory next to VRChat's. With nothing kept (the session above) the temporal passes took 1.84 to 1.96 ms per eye and new frame. That is the global fit with RINGCHK, RINGCELL and RING 0.38 to 0.41, and accumulate 0.61 to 0.65. The log of 2026-12-01, without depth, pose or frames, had 1.5.
 - **What the scene didn't have**: see-through things (their depth is that of what is behind them), mirrors (a reflection moves like something twice as far away), lights and shaders that change (only the colour clamp answers them), a head-locked menu over the world. The guards look at motion: what moves differently from its depth is caught where it has texture the half-resolution luma can see.
 - **SteamVR's conventions** as `ControlPoseFrame` reads them: the eyes' poses in the head (sent on each new connection: an IPD change in between is not seen), canted displays, the standing space.
 - A source that isn't 8-bit (HDR): the ring holds 8 bits.
