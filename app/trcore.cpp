@@ -551,6 +551,28 @@ Placement PlaceBlock(const EyeView &le, float cx, float cy, float w, float h, fl
     return p;
 }
 
+bool AlphaDepth(const uint8_t *alpha, int w, int h, float cx, float cy, float bw, float bh, float scale, float *depth, float *nearest,
+                float *farthest)
+{
+    // the inner part of the box: its edges are the sign's edges as often as not
+    const int x0 = std::max(0, (int)floorf(cx - 0.35f * bw)), x1 = std::min(w - 1, (int)ceilf(cx + 0.35f * bw));
+    const int y0 = std::max(0, (int)floorf(cy - 0.35f * bh)), y1 = std::min(h - 1, (int)ceilf(cy + 0.35f * bh));
+    if (!alpha || x1 < x0 || y1 < y0 || !(scale > 0)) return false;
+    const int step = std::max(1, std::min(x1 - x0, y1 - y0) / 24);
+    int hist[256] = {}, n = 0;
+    for (int y = y0; y <= y1; y += step)
+        for (int x = x0; x <= x1; x += step, ++n) ++hist[alpha[(size_t)y * w + x]];
+    int a = 0;
+    for (int seen = 0; a < 255 && (seen += hist[a]) * 2 <= n;) ++a;   // the middle value
+    if (a == 0 || a == 255) return false;
+    const float d = scale * 255.0f / (float)a;
+    if (!(d >= 0.3f && d <= 100.0f)) return false;
+    *depth = d;
+    if (nearest) *nearest = scale * 255.0f / ((float)a + 0.5f);
+    if (farthest) *farthest = scale * 255.0f / ((float)a - 0.5f);
+    return true;
+}
+
 // ---- the head's pose for a capture ---------------------------------------------------------------
 
 M34 Inverse(const M34 &m)
@@ -1187,6 +1209,24 @@ int TranslateCoreSelfTest(std::wstring &report)
         check(!StereoDepth(L, le, R, re, 2128, 2128, 120, 40, &d), L"geometry: a plain patch has no distance");
         DrawPattern(L, 2128, 2128, 120, 40, 3);   // in the left eye only
         check(!StereoDepth(L, le, R, re, 2128, 2128, 120, 40, &d), L"geometry: a patch one eye alone sees has no distance");
+    }
+    {
+        // depth in the picture's alpha (scale 0.25): a sign 2 m away (0.25 / 2 * 255 = 32) on a wall 5 m away (13),
+        // the sky (0), a picture without the shader (255 everywhere)
+        const int w = 400, h = 200;
+        std::vector<uint8_t> a((size_t)w * h, 13);
+        for (int y = 60; y < 140; ++y)
+            for (int x = 100; x < 300; ++x) a[(size_t)y * w + x] = 32;
+        float d = 0, lo = 0, hi = 0, wall = 0;
+        const bool sign = AlphaDepth(a.data(), w, h, 200, 100, 200, 80, 0.25f, &d, &lo, &hi);
+        const bool behind = AlphaDepth(a.data(), w, h, 50, 30, 60, 30, 0.25f, &wall);
+        std::vector<uint8_t> sky((size_t)w * h, 0), plain((size_t)w * h, 255);
+        float none = 0;
+        check(sign && fabsf(d - 1.992f) < 0.002f && lo < 1.97f && lo > 1.95f && hi > 2.02f && hi < 2.03f && behind && fabsf(wall - 4.904f) < 0.002f &&
+              !AlphaDepth(sky.data(), w, h, 200, 100, 200, 80, 0.25f, &none) && !AlphaDepth(plain.data(), w, h, 200, 100, 200, 80, 0.25f, &none) &&
+              !AlphaDepth(a.data(), w, h, 200, 100, 200, 80, 1000.0f, &none),
+              Fmt(L"geometry: the distance from depth in the picture's alpha (%.3f m, standing for %.3f to %.3f; the wall %.2f m); none where the "
+                  L"alpha holds no depth", d, lo, hi, wall));
     }
     {
         // what a text looks like, found again in a later picture: the same writing a little off and fainter,

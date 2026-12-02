@@ -98,6 +98,17 @@ struct Gray {
 bool StereoDepth(const Gray &left, const EyeView &le, const Gray &right, const EyeView &re, float cx, float cy, float w, float h,
                  float *depth, float *score = nullptr);
 
+// How far away what a box of a picture shows is, from depth that an avatar's shader wrote into the
+// picture's alpha ([temporal] depth=alpha: alpha = scale / distance in metres along the view axis,
+// in 8 bits). alpha: the captured part's alpha, w x h; the box in its pixels. The distance is that
+// of the middle value under the box's inner part; nearest and farthest: what that value can stand
+// for (one step of the 8 bits is 3% of the distance at 2 m with the scale 0.25, 6% at 4 m: coarser
+// than the two eyes tell it). False where the alpha holds no distance: 0 (nothing wrote there: the
+// sky, or too far away), 255 (what every opaque thing has without the shader), or one that would be
+// nearer than 0.3 m or farther than 100 m.
+bool AlphaDepth(const uint8_t *alpha, int w, int h, float cx, float cy, float bw, float bh, float scale, float *depth,
+                float *nearest = nullptr, float *farthest = nullptr);
+
 // A small copy of what a text looks like in the picture, to tell later whether the picture there is
 // still the same. The recogniser can't be asked: of a short word (three to five characters) Windows'
 // reads nothing in a third to three quarters of the pictures, with the word there all the while.

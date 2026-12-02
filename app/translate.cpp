@@ -31,6 +31,8 @@ struct Config {
     int charsPerMinute = 3000;  // at most this much goes to DeepL in a minute
     float poseMs = 1e9f;        // the guess at the head's pose a captured frame was drawn for: the pose this long
                                 // from now (negative: before now); 1e9 = half the game's frame time ago
+    bool depthAlpha = false;    // [temporal] depth=alpha: the game's picture has depth in its alpha, from an avatar's shader
+    float depthScale = 0.25f;   // ... as alpha = depthScale / distance in metres ([temporal] depthScale)
     int poseFrame = -1;         // which pose a capture's texts are placed with: -1 SteamVR's record of the captured
                                 // frame once it is known which record that is (FramePoses), the guess until then;
                                 // or one of FramePoses' kinds, always
@@ -85,6 +87,9 @@ void ReadConfig(Config &c)
     c.charsPerMinute = cpm.empty() ? d.charsPerMinute : _wtoi(cpm.c_str());
     if (c.charsPerMinute < 100) c.charsPerMinute = 100;
     c.poseMs = pose.empty() ? d.poseMs : (float)wcstod(pose.c_str(), nullptr);
+    const std::wstring depth = Trimmed(ReadIniString(L"temporal", L"depth")), scale = Trimmed(ReadIniString(L"temporal", L"depthScale"));
+    c.depthAlpha = !depth.empty() && towlower(depth[0]) == L'a';
+    c.depthScale = scale.empty() ? d.depthScale : (float)wcstod(scale.c_str(), nullptr);
     const std::wstring frame = Trimmed(ReadIniString(L"translate", L"poseFrame"));
     c.poseFrame = frame == L"guess" ? FramePoses::kGuess : frame == L"after" ? FramePoses::kNewer : frame == L"counted" ? FramePoses::kBase :
                   frame == L"before" ? FramePoses::kOlder : d.poseFrame;
@@ -337,9 +342,41 @@ bool RowToRgb(uint32_t format, const uint8_t *src, int w, uint8_t *rgb)
     return false;
 }
 
+// One row of a texture's alpha as 8 bits. False: a format with no alpha of 8 bits or more.
+bool RowToAlpha(uint32_t format, const uint8_t *src, int w, uint8_t *a)
+{
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        for (int x = 0; x < w; ++x) a[x] = src[x * 4 + 3];
+        return true;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+        for (int x = 0; x < w; ++x) a[x] = src[x * 8 + 7];
+        return true;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        for (int x = 0; x < w; ++x) {
+            uint16_t h;
+            memcpy(&h, src + x * 8 + 6, 2);
+            a[x] = (uint8_t)lroundf(255.0f * std::max(0.0f, std::min(1.0f, HalfToFloat(h))));
+        }
+        return true;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        for (int x = 0; x < w; ++x) {
+            float f;
+            memcpy(&f, src + x * 16 + 12, 4);
+            a[x] = (uint8_t)lroundf(255.0f * std::max(0.0f, std::min(1.0f, f)));
+        }
+        return true;
+    }
+    return false;
+}
+
 struct Picture {
     Gray gray;                    // placed in its eye's picture (x0, y0)
     std::vector<uint32_t> bgra;   // the same in colour (the left eye's only)
+    std::vector<uint8_t> alpha;   // its alpha, where that holds depth ([temporal] depth=alpha; the left eye's only)
 };
 
 // ---- labels ---------------------------------------------------------------------------------------
@@ -606,7 +643,7 @@ struct Worker {
         }
         return true;
     }
-    bool ReadEye(int i, const VuCaptureEye &e, Picture &p, bool colour)
+    bool ReadEye(int i, const VuCaptureEye &e, Picture &p, bool colour, bool alpha = false)
     {
         if (!OpenEye(i, e)) return false;
         EyeSource &s = eye[i];
@@ -623,10 +660,13 @@ struct Worker {
         p.gray.y0 = (int)e.cropY - (int)e.picY;
         p.gray.px.resize((size_t)w * h);
         if (colour) p.bgra.resize((size_t)w * h);
+        p.alpha.clear();
+        if (alpha) p.alpha.resize((size_t)w * h);
         std::vector<uint8_t> rgb((size_t)w * 3);
         bool ok = true;
         for (int y = 0; y < h && ok; ++y) {
             ok = RowToRgb(e.format, (const uint8_t *)m.pData + (size_t)y * m.RowPitch, w, rgb.data());
+            if (!p.alpha.empty() && !RowToAlpha(e.format, (const uint8_t *)m.pData + (size_t)y * m.RowPitch, w, &p.alpha[(size_t)y * w])) p.alpha.clear();
             uint8_t *g = &p.gray.px[(size_t)y * w];
             for (int x = 0; x < w; ++x) g[x] = (uint8_t)((rgb[x * 3] * 77 + rgb[x * 3 + 1] * 150 + rgb[x * 3 + 2] * 29) >> 8);
             if (colour) {
@@ -953,6 +993,7 @@ struct Worker {
             float px, py, depth;
             bool depthKnown;
             int label;   // the label it is a new reading of (-1: none)
+            bool byAlpha = false;   // its distance is the one in the picture's alpha
         };
         std::vector<Found> found;
         std::vector<float> depths;
@@ -965,6 +1006,20 @@ struct Worker {
             if (b.text.size() > 500 || !WorthTranslating(b.text, cfg.source)) continue;
             Found fd = { &b, b.text, b.cx + (float)L.gray.x0, b.cy + (float)L.gray.y0, 0, false, -1 };
             if (R) fd.depthKnown = StereoDepth(L.gray, le, R->gray, re, fd.px, fd.py, b.w, b.h, &fd.depth);
+            // [temporal] depth=alpha: an avatar's shader has written each pixel's depth into the picture.
+            // In 8 bits it is coarser than what the two eyes tell, and under see-through writing it is
+            // the depth of what is behind. So it serves where the eyes tell nothing, and where they
+            // put the text farther away than what the picture shows there, which can't be.
+            float byAlpha = 0, farthest = 0;
+            if (!L.alpha.empty() && AlphaDepth(L.alpha.data(), L.gray.w, L.gray.h, b.cx, b.cy, b.w, b.h, cfg.depthScale, &byAlpha, nullptr, &farthest)) {
+                if (fd.depthKnown && fd.depth > 1.1f * farthest)
+                    LogLine(L"  \"%ls\": %.2f m by the two eyes, farther than the picture's depth there (%.2f m), which is taken", OneLine(b.text).c_str(),
+                            fd.depth, byAlpha);
+                if (!fd.depthKnown || fd.depth > 1.1f * farthest) {
+                    fd.depth = byAlpha;
+                    fd.depthKnown = fd.byAlpha = true;
+                }
+            }
             if (fd.depthKnown) depths.push_back(fd.depth);
             found.push_back(fd);
         }
@@ -1140,7 +1195,7 @@ struct Worker {
                     }
                 seen[slot] = true;
                 LogLine(L"  new %d \"%ls\" at %.2f m%s, %.0f x %.0f px, lines of %.0f px, turned %.1f", slot, OneLine(l.src).c_str(), l.depth,
-                        l.depthKnown ? L"" : L" (guessed)", b.w, b.h, b.lineH, b.angle);
+                        fd.byAlpha ? L" (the picture's depth)" : (l.depthKnown ? L"" : L" (guessed)"), b.w, b.h, b.lineH, b.angle);
                 continue;
             }
             Label &l = labels[best];
@@ -1474,7 +1529,7 @@ struct Worker {
                 // SteamVR's VR View too, the right eye's as the left's, and the labels went where
                 // that picture, read as the left eye's, has the text.
                 const bool told = (!(c.eyes & 1) || c.eye[0].side == 0) && (!(c.eyes & 2) || c.eye[1].side == 1);
-                bool ok = told && ReadEye(first, c.eye[first], L, true);
+                bool ok = told && ReadEye(first, c.eye[first], L, true, cfg.depthAlpha);
                 const bool right = ok && both && ReadEye(1, c.eye[1], R, false);
                 VuCapture again;
                 const bool overwritten = ok && ReadCapture(again) && again.round != c.round;   // meanwhile: the next one

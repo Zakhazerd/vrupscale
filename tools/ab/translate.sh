@@ -15,6 +15,8 @@
 # ms", default "8 2500"; a game frame every FRAME_MS, default 45): the labels must stand still too,
 # placed with the pose each captured frame was rendered with. RECORDS=late: the stub hands out a
 # frame's record a frame late. POSE=guess|after|counted|before: [translate] poseFrame.
+# ALPHA=1 (the first scene): depth in the pictures' alpha and [temporal] depth=alpha, with a right
+# eye's picture that tells the distances wrongly: the app must take them from the alpha.
 # SET="section.key=value;..." adds settings to the run's settings file (upscale.mode=fsr).
 set -u
 . "$(dirname "$0")/common.sh"
@@ -41,6 +43,12 @@ if [ "${VRUPSCALE_TEST_TEXT_SCENE:-}" = turning ]; then
   [ "${RECORDS:-}" = late ] && export STUB_RECORDS_LATE=1
 fi
 POSESET=${POSE:+;translate.poseFrame=$POSE}${SET:+;$SET}
+if [ "${ALPHA:-}" = 1 ]; then
+  export VRUPSCALE_TEST_TEXT_ALPHA=1
+  POSESET="$POSESET;temporal.depth=alpha"
+else
+  unset VRUPSCALE_TEST_TEXT_ALPHA
+fi
 D=$2
 ab_prepare "$1" "$D"
 D=$(cd "$D" && pwd)

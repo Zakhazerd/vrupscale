@@ -44,6 +44,7 @@ PLACES = dict(SIGNS, shimmer=(760, 470, 2.5, (32, 84, 60)), moved=(760, 985, 2.5
 out = read('out.txt')
 UNSTEADY = any('the unsteady scene' in l for l in out)
 TURNING = any('the turning scene' in l for l in out)   # two signs that stand still while the head swings (STUB_SWING)
+ALPHA = any('depth in the alpha' in l for l in out)    # depth in the pictures' alpha, and a right eye that misleads
 RECORDS, POSE = os.environ.get('RECORDS', ''), os.environ.get('POSE', '')
 
 
@@ -85,11 +86,14 @@ for l in stub:
         events.append((int(m.group(1)), m.group(2), int(m.group(3)), m.group(4)))
 created = [int(m.group(1)) for m in (re.search(r'CreateOverlay key=zakhazerd\.vrupscale\.label\.(\d+) ', l) for l in stub) if m]
 tlog = read('translate.log')
-news = []   # (text, label, depth, depth told from the two eyes), in order
+news = []   # (text, label, depth, depth known: told from the two eyes or from the picture's depth), in order
+by_alpha = set()   # the texts whose distance came from the picture's depth
 for l in tlog:
-    m = re.search(r'  new (\d+) "(.*)" at ([\d.]+) m( \(guessed\))?, ', l)
+    m = re.search(r'  new (\d+) "(.*)" at ([\d.]+) m( \((guessed|the picture\'s depth)\))?, ', l)
     if m:
-        news.append((m.group(2).replace('/', ' '), int(m.group(1)), float(m.group(3)), m.group(4) is None))
+        news.append((m.group(2).replace('/', ' '), int(m.group(1)), float(m.group(3)), m.group(5) != 'guessed'))
+        if m.group(5) == 'the picture\'s depth':
+            by_alpha.add(m.group(2).replace('/', ' '))
 check(len(phase) == 5, 'the scene went through its five phases')
 check(len(created) >= 2 and len(set(created)) == len(created), 'an overlay was made for each label, once (%s)' % created)
 if len(phase) != 5:
@@ -152,11 +156,19 @@ def first_label(text, index=0):
 
 
 def steady():
+    if ALPHA:
+        wrong = [l for l in tlog if 'by the two eyes, farther than the picture\'s depth there' in l]
+        check(by_alpha == set(SIGNS) and len(wrong) >= 2,
+              'depth in the alpha: the signs\' distances are taken from it, where the two eyes tell none (%s) and where they tell one that '
+              'can\'t be (%d readings)' % (WELCOME in by_alpha, len(wrong)))
+    else:
+        check(not by_alpha, 'no distance is taken from the pictures\' alpha, which holds no depth')
     # phase 0 and 1: the signs are read, their distance told, their labels placed and drawn
     for text, a, b in ((WELCOME, phase[0], phase[2]), (FEED, phase[0], phase[1]), (EXIT, phase[1], phase[2])):
         _, label, got, known = first_label(text)
         depth = SIGNS[text][2]
-        check(label is not None and known and abs(got - depth) / depth < 0.03, '"%s": its distance is told from the two eyes (%.2f m, really %.1f m)' % (text, got, depth))
+        check(label is not None and known and abs(got - depth) / depth < 0.03,
+              '"%s": its distance is told from %s (%.2f m, really %.1f m)' % (text, 'the picture\'s depth' if text in by_alpha else 'the two eyes', got, depth))
         if label is None:
             continue
         ok, info = placed(text, label, a, b)

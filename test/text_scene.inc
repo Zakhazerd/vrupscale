@@ -31,6 +31,12 @@
 // per eye in turn (a swap chain); the "compositor" shows the newest about 80 times a second. The app
 // must place its labels with the pose each captured frame was drawn with: then they stand still.
 // The signs stay through the first four phases; from t4 Ctrl+F11 as above.
+//
+// VRUPSCALE_TEST_TEXT_ALPHA=1 (the first scene only) writes depth into the pictures' alpha, as an
+// avatar's shader does for [temporal] depth=alpha (alpha = 0.25 / metres: the signs' own, the wall
+// 5 m away), and takes the two eyes' word away: the first sign is missing from the right eye's
+// picture, and the others sit in it where signs twice as far away would. The app must take the
+// signs' distances from the alpha.
 
 struct TextSign {
     const wchar_t *text;
@@ -105,8 +111,11 @@ static TextSign TextSignTurned(const TextSign &s, float yaw, int eye)
 
 // One eye's picture: a dark wall with the signs. 32-bit rows from the top, as R8G8B8A8. asGiven: each
 // sign's centre is this eye's (else the left eye's, and the right eye's follows from the depth).
-static std::vector<uint32_t> DrawTextScene(const TextSign *const *signs, int n, int eye, bool asGiven = false)
+// depthAlpha: depth in the alpha, and a right eye's picture that misleads (VRUPSCALE_TEST_TEXT_ALPHA).
+static std::vector<uint32_t> DrawTextScene(const TextSign *const *signs, int n, int eye, bool asGiven = false, bool depthAlpha = false)
 {
+    std::vector<RECT> boxes;
+    std::vector<uint32_t> alphas;
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
     bi.bmiHeader.biWidth = kTextW;
@@ -124,7 +133,8 @@ static std::vector<uint32_t> DrawTextScene(const TextSign *const *signs, int n, 
     SetBkMode(dc, TRANSPARENT);
     for (int i = 0; i < n; ++i) {
         const TextSign &s = *signs[i];
-        const int cx = eye == 0 || asGiven ? s.cx : (int)lroundf(TextRightX((float)s.cx, s.depth));
+        if (depthAlpha && eye == 1 && i == 0) continue;   // (the right eye doesn't see the first sign)
+        const int cx = eye == 0 || asGiven ? s.cx : (int)lroundf(TextRightX((float)s.cx, depthAlpha ? 2.0f * s.depth : s.depth));
         HFONT font = CreateFontW(-s.fontPx, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
         HGDIOBJ oldFont = SelectObject(dc, font);
         RECT r = { 0, 0, 1200, 0 };
@@ -134,6 +144,8 @@ static std::vector<uint32_t> DrawTextScene(const TextSign *const *signs, int n, 
         HBRUSH bg = CreateSolidBrush(s.bg);
         FillRect(dc, &box, bg);
         DeleteObject(bg);
+        boxes.push_back(box);
+        alphas.push_back((uint32_t)lroundf(0.25f / s.depth * 255.0f));
         RECT tr = { cx - w / 2, s.cy - h / 2, cx + (w + 1) / 2, s.cy + (h + 1) / 2 };
         SetTextColor(dc, s.ink);
         DrawTextW(dc, s.text, -1, &tr, DT_CENTER | DT_NOPREFIX);
@@ -144,6 +156,13 @@ static std::vector<uint32_t> DrawTextScene(const TextSign *const *signs, int n, 
     std::vector<uint32_t> px((size_t)kTextW * kTextH);
     const uint32_t *p = (const uint32_t *)bits;
     for (size_t i = 0; i < px.size(); ++i) px[i] = 0xff000000u | ((p[i] & 0xffu) << 16) | (p[i] & 0xff00u) | ((p[i] >> 16) & 0xffu);   // BGRA -> RGBA
+    if (depthAlpha) {
+        for (uint32_t &v : px) v = (v & 0xffffffu) | (13u << 24);   // the wall: 0.25 / 5 m
+        for (size_t k = 0; k < boxes.size(); ++k)
+            for (int y = std::max(0L, boxes[k].top); y < std::min((LONG)kTextH, boxes[k].bottom); ++y)
+                for (int x = std::max(0L, boxes[k].left); x < std::min((LONG)kTextW, boxes[k].right); ++x)
+                    px[(size_t)y * kTextW + x] = (px[(size_t)y * kTextW + x] & 0xffffffu) | (alphas[k] << 24);
+    }
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -173,6 +192,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, kTextW, kTextH);
     ViewWindow win;
+    const bool depthAlpha = EnvStr("VRUPSCALE_TEST_TEXT_ALPHA")[0] == '1' && !unsteady && !turning;
     const bool vrView = EnvStr("VRUPSCALE_TEST_TEXT_VRVIEW")[0] != '0';   // (0: without the VR View's draws)
     float swing = 0, swingMs = 0;
     if (turning) sscanf(EnvStr("STUB_SWING"), "%f %f", &swing, &swingMs);
@@ -182,7 +202,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     const float slideW = unsteady ? (float)TextWidth(kSlideText, kSlideFont) : 0.0f;
     const float edge = TextCaptureEdge();
     printf("serving text for %d s (phases from %d, %d, %d and %d s)%s\n", seconds, at[0], at[1], at[2], at[3],
-           unsteady ? ", the unsteady scene" : (turning ? ", the turning scene" : ""));
+           unsteady ? ", the unsteady scene" : (turning ? ", the turning scene" : (depthAlpha ? ", depth in the alpha" : "")));
     fflush(stdout);
     const DWORD start = GetTickCount();
     int shown = -1, drawn = -1;
@@ -240,7 +260,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
             shown = phase;
             const TextSign *first[2] = { &kSignWelcome, &kSignFeed }, *second[2] = { &kSignWelcome, &kSignExit };
             for (int e = 0; e < 2 && !unsteady && !turning; ++e) {
-                const std::vector<uint32_t> px = DrawTextScene(phase == 0 ? first : second, phase == 2 ? 0 : 2, e);
+                const std::vector<uint32_t> px = DrawTextScene(phase == 0 ? first : second, phase == 2 ? 0 : 2, e, false, depthAlpha);
                 g.ctx->UpdateSubresource(tex[e], 0, nullptr, px.data(), kTextW * 4, 0);
             }
             if (phase == 4 && hotkey) hotkey(10);   // Ctrl+F11
@@ -249,7 +269,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
         }
         for (UINT e = 0; e < 2 && !turning; ++e) {   // a corner that changes: every frame is a new one
             uint32_t px[256];
-            for (auto &p : px) p = 0xff000000u | (60u << 16) | ((64u + ((serial >> 7) & 31u)) << 8) | (64u + (serial & 31u));
+            for (auto &p : px) p = (depthAlpha ? 13u << 24 : 0xff000000u) | (60u << 16) | ((64u + ((serial >> 7) & 31u)) << 8) | (64u + (serial & 31u));
             ++serial;
             const D3D11_BOX box = { 0, 0, 0, 16, 16, 1 };
             g.ctx->UpdateSubresource(tex[e], 0, &box, px, 64, 0);
