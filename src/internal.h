@@ -306,8 +306,13 @@ struct TParams {   // cbuffer TParams in temporal.hlsl
     float tune3[4];          // localCheck (bits), localAgree (input px), localAperture, 0
     uint32_t work[4];        // L4 pixels the pyramid is built over (x0, y0, x1, y1): the region and a margin
     uint32_t sharp[4];       // the sharpening area: w, h (centred on the region, at least its size), 0, 0
+    float poseInfo[4];       // the head model: [0] 1 = the head's turn since the last frame is known (poseR0/1)
+    float poseR0[12];        // slice 0's turn: rows (xyz, 0) of the rotation from this frame's view directions to the last's
+    float poseR1[12];        // slice 1's
+    float proj0[4];          // slice 0's projection (tangents l, r, raw top, raw bottom, as SteamVR reports them)
+    float proj1[4];          // slice 1's
 };
-static_assert(sizeof(TParams) == 336, "cbuffer layout must match temporal.hlsl");
+static_assert(sizeof(TParams) == 480, "cbuffer layout must match temporal.hlsl");
 
 class ContentProbe;
 // One temporal run: its parameters and what it binds, worked out on the CPU (PrepareStream), then
@@ -450,6 +455,7 @@ void CaptureTick(LONGLONG now);      // render tick: a capture that got one eye 
 // ---- control.cpp (channel to the vrupscale app) -------------------------------------------
 void ControlPublishCapture(const VuCapture &c);
 uint32_t ControlCaptureAck();
+bool ControlPoseTurn(int eye, float r[9]);   // [temporal] headModel=pose: an eye's turn between the last two game frames
 void ControlInit(bool realCompositor);
 void ControlTick();                  // caller holds g_workLock
 void ControlNoteCommandLists();

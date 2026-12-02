@@ -15,6 +15,8 @@ namespace {
 HANDLE g_map = nullptr;
 HANDLE g_captureEvent = nullptr;   // set for every capture published (the app waits on it)
 VuShared *g_sh = nullptr;
+HANDLE g_poseMap = nullptr;        // SteamVR's head poses, which the app writes ([temporal] headModel=pose)
+VuPoseShare *g_poses = nullptr;
 int32_t g_lastSettingsSeq = 0;
 int32_t g_lastCmdSeq = 0;
 DWORD g_lastPublish = 0;
@@ -252,11 +254,54 @@ void ControlInit(bool realCompositor)
         SeqWrite(&g_sh->captureSeq, (void *)&g_sh->capture, &none, sizeof(none));
     }
     g_captureEvent = CreateEventW(nullptr, FALSE, FALSE, (name + VU_CAPTURE_EVENT_SUFFIX).c_str());
+    {   // the head poses: a mapping of its own, so the channel's layout stays as it is (control_shared.h)
+        const DWORD psize = (DWORD)((sizeof(VuPoseShare) + 4095) & ~4095u);
+        g_poseMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, psize, (name + VU_POSES_SUFFIX).c_str());
+        const bool had = g_poseMap && GetLastError() == ERROR_ALREADY_EXISTS;
+        g_poses = g_poseMap ? (VuPoseShare *)MapViewOfFile(g_poseMap, FILE_MAP_ALL_ACCESS, 0, 0, psize) : nullptr;
+        if (g_poses) {
+            if (!had || g_poses->magic != kVuPosesMagic) memset((void *)g_poses, 0, sizeof(VuPoseShare));
+            g_poses->size = sizeof(VuPoseShare);
+            MemoryBarrier();
+            g_poses->magic = kVuPosesMagic;
+        }
+    }
     g_sh->size = sizeof(VuShared);
     g_sh->layout = kVuLayout;
     MemoryBarrier();
     g_sh->magic = kVuMagic;
     LOGI("control: channel for the vrupscale app ready%s", existed ? " (the app is already running)" : "");
+}
+
+// Each eye's turn between the last two game frames, from SteamVR's head poses the app sends: the rotation
+// taking a view direction of the newer frame to the same point's direction in the older one, in the eye's
+// own axes (rows; E^T Hold^T Hnew E for the rotation parts of the head's poses H and the eye's pose in the
+// head E). False while no app sends poses, or when the newest is old (no game frames are coming, or the app
+// stopped) or the two are far apart in time (frames were missed).
+bool ControlPoseTurn(int eye, float r[9])
+{
+    if (!g_poses || eye < 0 || eye > 1 || g_poses->magic != kVuPosesMagic) return false;
+    VuPoseShare p;
+    if (!SeqRead(&g_poses->seq, &p, (const void *)g_poses, sizeof(p), nullptr) || p.count < 2) return false;
+    const VuPose &c = p.ring[(p.count - 1) % kVuPoseRing], &o = p.ring[(p.count - 2) % kVuPoseRing];
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    if (now.QuadPart - c.qpc > f.QuadPart / 2 || c.qpc - o.qpc > f.QuadPart / 2 || c.qpc < o.qpc) return false;
+    auto R = [](const float *m, int i, int j) { return (double)m[i * 4 + j]; };   // HmdMatrix34_t: rows of 4
+    const float *E = p.eyeToHead[eye];
+    double t[9], u[9];
+    for (int i = 0; i < 3; ++i)   // t = Hold^T Hnew
+        for (int j = 0; j < 3; ++j) t[i * 3 + j] = R(o.head, 0, i) * R(c.head, 0, j) + R(o.head, 1, i) * R(c.head, 1, j) + R(o.head, 2, i) * R(c.head, 2, j);
+    for (int i = 0; i < 3; ++i)   // u = t E
+        for (int j = 0; j < 3; ++j) u[i * 3 + j] = t[i * 3] * R(E, 0, j) + t[i * 3 + 1] * R(E, 1, j) + t[i * 3 + 2] * R(E, 2, j);
+    double m[9];
+    for (int i = 0; i < 3; ++i)   // m = E^T u
+        for (int j = 0; j < 3; ++j) m[i * 3 + j] = R(E, 0, i) * u[j] + R(E, 1, i) * u[3 + j] + R(E, 2, i) * u[6 + j];
+    const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if (!(fabs(det - 1.0) < 0.01)) return false;   // not a rotation (an eye's pose not sent, or garbage)
+    for (int k = 0; k < 9; ++k) r[k] = (float)m[k];
+    return true;
 }
 
 // A capture for the app (capture.cpp); caller holds g_workLock.
@@ -460,6 +505,10 @@ int ControlMergeFile(Config &file, const Config &cur, char *kept, size_t keptSiz
 // compositor is not passing through the hooks.
 void ControlTick()
 {
+    if (g_poses) {   // the app sends SteamVR's head poses only while they are of use
+        const uint32_t want = g_cfg.headModel == 2 && g_cfg.enabled && g_cfg.mode == Mode::Temporal ? 1u : 0u;
+        if (g_poses->wanted != want) g_poses->wanted = want;
+    }
     if (!g_sh) return;
     int32_t seq = g_sh->settingsSeq;
     if (!(seq & 1) && seq != g_lastSettingsSeq) {

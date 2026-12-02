@@ -148,6 +148,11 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
         const std::wstring dp = ReadStr(ini, L"temporal", L"depth", L"off");
         c.depthAlpha = !dp.empty() && towlower(dp[0]) == L'a';   // alpha
     }
+    {
+        const std::wstring hm = ReadStr(ini, L"temporal", L"headModel", L"affine");
+        const wchar_t h0 = hm.empty() ? L'a' : towlower(hm[0]);
+        c.headModel = h0 == L'p' ? 2 : (h0 == L't' ? 1 : 0);   // pose, turn, affine
+    }
 
     c.gazeFollow = ReadBool(ini, L"eyes", L"followGaze", d.gazeFollow);
     c.gazeShow = ReadBool(ini, L"eyes", L"showGaze", d.gazeShow);
@@ -270,10 +275,11 @@ void PrintConfig(const Config &c)
          c.sharpHistory, c.bilinearEdges, c.gazeFollow, c.gazeShow, c.gazeOffset[0], c.gazeOffset[1]);
     LOGI("config: temporal maxWeight=%.1f clipGamma=%.2f residualTol=%.3f sampleSigma=%.2f minNewWeight=%.3f lkEps=%.4f "
          "searchLambda=%.4f clipReject=%.2f localTrust=%.2f localGate=%.2f localRatio=%.2f temporalArea=%.2f gazeArea=%.2f maxStreams=%d "
-         "linkPools=%d linkGapMs=%.1f detectContent=%d probeWindowMs=%d commandLists=%d opticalFlow=%s depth=%s",
+         "linkPools=%d linkGapMs=%.1f detectContent=%d probeWindowMs=%d commandLists=%d opticalFlow=%s depth=%s headModel=%s",
          c.maxWeight, c.clipGamma, c.residualTol, c.sampleSigma, c.minNewWeight, c.lkEps, c.searchLambda, c.clipReject,
          c.localTrust, c.localGate, c.localRatio, c.temporalArea, c.gazeArea, c.maxStreams, c.linkPools, c.linkGapMs, c.detectContent,
-         c.probeWindowMs, c.commandLists, c.fsrFlow ? "fsr3" : "default", c.depthAlpha ? "alpha" : "off");
+         c.probeWindowMs, c.commandLists, c.fsrFlow ? "fsr3" : "default", c.depthAlpha ? "alpha" : "off",
+         c.headModel == 2 ? "pose" : (c.headModel == 1 ? "turn" : "affine"));
     LOGI("config: match min=%dx%d aspect=[%.2f, %.2f] requireShared=%d followCopies=%d maxArraySize=%d onlySizes=%zu excludeSizes=%zu",
          c.minWidth, c.minHeight, c.minAspect, c.maxAspect, c.requireShared, c.followCopies, c.maxArraySize,
          c.onlySizes.size(), c.excludeSizes.size());

@@ -123,6 +123,10 @@ struct Config {
                                      // (anything proportional to 1/distance), as a VRChat avatar shader could write it: head
                                      // movement with parallax in the global fit, each pixel's motion from its own depth, and
                                      // history dropped where the depth it was made at doesn't match (something was in front)
+    int headModel = 0;               // headModel (an experiment): 0 affine (the fit of the head's motion as it always was),
+                                     // 1 turn (a fit that knows how a turn moves a wide picture: the edges more, and up or
+                                     // down away from the centre lines), 2 pose (that fit on top of SteamVR's head poses,
+                                     // which the app sends). depth=alpha comes with 1 at least.
 
     // [eyes] eye tracking (Bigscreen Beyond 2e)
     bool gazeFollow = false;         // the temporal area follows the gaze

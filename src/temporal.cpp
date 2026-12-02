@@ -107,7 +107,8 @@ constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OU
                    SHAPE_FXPRE = 128, SHAPE_FXPOST = 256,   // FXAA before / after the upscale
                    SHAPE_SHARPHIST = 512,                    // Lanczos-3 history resampling
                    SHAPE_FSRFLOW = 1024,                     // FSR 3's optical flow in place of SEARCH
-                   SHAPE_DEPTH = 2048;                       // [temporal] depth=alpha: the depth variants, and the depth history
+                   SHAPE_DEPTH = 2048,                       // [temporal] depth=alpha: the depth variants, and the depth history
+                   SHAPE_HMODEL = 4096;                      // the head model (headModel=turn / pose; depth=alpha has it too)
 constexpr UINT TF_TINT = 1, TF_FORCE = 2, TF_RESET = 4, TF_PROBE = 8, TF_PRIME = 16, TF_BILINEAR = 32, TF_MARGIN = 64,
                TF_SHARPOUT = 128;
 constexpr UINT kStateBytes = 64;
@@ -1164,6 +1165,23 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
               ((s->foveated || !geo.full) ? SHAPE_OUTER : 0u) | (!geo.full ? SHAPE_MARGIN : 0u) |
               (g_cfg.localTrust > 0.0f ? SHAPE_LOCAL : 0u) | (g_cfg.sharpHistory ? SHAPE_SHARPHIST : 0u) |
               (g_cfg.fsrFlow ? SHAPE_FSRFLOW : 0u) | (g_cfg.depthAlpha && s->dhist[0].tex ? SHAPE_DEPTH : 0u);
+    if (g_cfg.headModel > 0 || (r.shape & SHAPE_DEPTH)) {
+        r.shape |= SHAPE_HMODEL;
+        // headModel=pose: each slice's turn since the last game frame, from SteamVR's head poses (the app sends
+        // them), and its projection; without them, the fit alone
+        bool known = g_cfg.headModel == 2 && n <= 2;
+        for (UINT z = 0; z < n && known; ++z) {
+            const int eye = n == 2 ? (int)(link->first + z) : s->side;
+            const float *pj = (eye == 0 || eye == 1) ? g_cfg.eyeProj + eye * 4 : nullptr;
+            float rot[9];
+            known = pj && pj[1] > pj[0] && pj[2] != pj[3] && ControlPoseTurn(eye, rot);
+            if (!known) break;
+            float *pr = z ? p.poseR1 : p.poseR0;
+            for (int i = 0; i < 3; ++i) { pr[i * 4] = rot[i * 3]; pr[i * 4 + 1] = rot[i * 3 + 1]; pr[i * 4 + 2] = rot[i * 3 + 2]; }
+            memcpy(z ? p.proj1 : p.proj0, pj, 4 * sizeof(float));
+        }
+        p.poseInfo[0] = known ? 1.0f : 0.0f;
+    }
     const int fx = EnsureFxaa(ds, ts, g_cfg.fxaa);
     if (fx == kFxaaBefore) r.shape |= SHAPE_FXPRE;
     if (fx == kFxaaAfter) r.shape |= SHAPE_FXPOST;
@@ -1242,7 +1260,7 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
         }
     } else {
         BindCS(ctx, { s->cur[4].srv.Get(), s->prev[4].srv.Get(), s->flowPrev.srv.Get(), s->ctrl.srv.Get() }, { s->flow4.uav.Get() });
-        Indirect(SH_T_SEARCH, A_SEARCH);
+        Indirect((r.shape & SHAPE_HMODEL) ? SH_T_SEARCH_H : SH_T_SEARCH, A_SEARCH);   // (with the head poses' turn as a predictor)
     }
     Mark();
     BindCS(ctx, { s->pack[1].srv.Get(), s->pack[2].srv.Get(), s->pack[3].srv.Get(), s->prev[1].srv.Get(),
@@ -1275,15 +1293,16 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
                { s->prev[1].uav.Get(), s->prev[2].uav.Get(), s->prev[3].uav.Get(), s->prev[4].uav.Get(), s->flowPrev.uav.Get() });
         Indirect(SH_T_COPY, A_COPY);
     };
-    const bool depth = (r.shape & SHAPE_DEPTH) != 0;
+    const bool depth = (r.shape & SHAPE_DEPTH) != 0, hmodel = (r.shape & SHAPE_HMODEL) != 0;
     BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), depth ? src : nullptr }, { s->model.uav.Get() });
-    Indirect(depth ? SH_T_GLOBAL_D : SH_T_GLOBAL, A_GLOBAL);
+    Indirect(depth ? SH_T_GLOBAL_D : (hmodel ? SH_T_GLOBAL_H : SH_T_GLOBAL), A_GLOBAL);
     if (overlap) Outer();
     Mark();
     BindCS(ctx, { s->flowLoc.srv.Get(), s->model.srv.Get(), s->flowPrev.srv.Get(), s->pack[1].srv.Get(), s->prev[1].srv.Get(),
                   s->ctrl.srv.Get(), depth ? src : nullptr },
            { s->flow2.uav.Get() });
     if (depth) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_D : SH_T_REFINE_G_D, A_REFINE);
+    else if (hmodel) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_H : SH_T_REFINE_G_H, A_REFINE);
     else Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE : SH_T_REFINE_G, A_REFINE);
     Mark();
 

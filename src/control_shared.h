@@ -205,6 +205,30 @@ typedef struct VuCapture {
     VuCaptureEye eye[2];              // [0] the left eye (or the only one known), [1] the right
 } VuCapture;
 
+// SteamVR's head poses for [temporal] headModel=pose: the pose of the head each game frame was rendered with,
+// as IVRCompositor::GetFrameTiming reports it, which the DLL turns into each eye's turn between the last two game
+// frames. A mapping of its own beside the channel (the channel's name + VU_POSES_SUFFIX), which the DLL creates and
+// the app writes (a seqlock, like the channel's): neither side's channel layout changes, and an app or a DLL from
+// before it leaves it alone (since 0.7.0).
+#define VU_POSES_SUFFIX L".poses"
+enum : uint32_t { kVuPosesMagic = 0x53505556u /* "VUPS" */, kVuPoseRing = 8 };
+typedef struct VuPose {
+    uint32_t frame;                   // SteamVR's frame index when the game frame with this pose was first shown
+    uint32_t reserved;
+    int64_t qpc;                      // QueryPerformanceCounter when the app saw it
+    float head[12];                   // the head's pose the game rendered that frame with (HmdMatrix34_t, standing space)
+} VuPose;
+typedef struct VuPoseShare {
+    uint32_t magic, size;             // set by the DLL
+    volatile uint32_t wanted;         // set by the DLL: 1 while it uses the poses (headModel=pose), so the app sends them
+    volatile int32_t seq;             // the app's seqlock over what follows
+    uint32_t count;                   // poses written so far (one per game frame); the last kVuPoseRing are in the ring
+                                      // (index = n % kVuPoseRing)
+    uint32_t reserved;
+    float eyeToHead[2][12];           // each eye's pose in the head (IVRSystem::GetEyeToHeadTransform; left, right)
+    VuPose ring[kVuPoseRing];
+} VuPoseShare;
+
 typedef struct VuShared {
     uint32_t magic, layout, size, reserved0;
     volatile int32_t statusSeq;
