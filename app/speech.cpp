@@ -241,6 +241,7 @@ DWORD WINAPI HttpThread(LPVOID)
 CRITICAL_SECTION g_rxCs;
 std::deque<std::string> g_inbox;
 volatile LONG g_rxClosed = 0;
+volatile LONG g_rxWhy = 0;   // how the receiving ended: WinHTTP's error, or -1 for the runtime's goodbye
 
 DWORD WINAPI ReceiveThread(LPVOID param)
 {
@@ -250,8 +251,15 @@ DWORD WINAPI ReceiveThread(LPVOID param)
     for (;;) {
         DWORD n = 0;
         WINHTTP_WEB_SOCKET_BUFFER_TYPE type = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
-        if (WinHttpWebSocketReceive(ws, buf.data(), (DWORD)buf.size(), &n, &type) != NO_ERROR) break;
-        if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+        const DWORD e = WinHttpWebSocketReceive(ws, buf.data(), (DWORD)buf.size(), &n, &type);
+        if (e != NO_ERROR) {
+            InterlockedExchange(&g_rxWhy, (LONG)e);
+            break;
+        }
+        if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+            InterlockedExchange(&g_rxWhy, -1);
+            break;
+        }
         msg.append(buf.data(), n);
         if (msg.size() > (4u << 20)) break;   // (an event is a few kilobytes)
         if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE || type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
@@ -287,6 +295,10 @@ constexpr const char *kBarKey = "zakhazerd.vrupscale.captions";
 constexpr int kBarPixels = 960;       // the bar's picture: under the 1000 the DLL takes for an eye's
 constexpr float kFontPixels = 34;     // its text at textSize 100
 constexpr int kAudible = 60;          // a sample this large is sound (16 bits: about -55 dB)
+// The sound goes to the runtime in messages of exactly this many samples (40 ms). Its v0.3.0 drops the connection
+// at some sequences of messages of unequal length while it tells speakers apart (the same sequence every time;
+// seen at a change of speaker); with messages of one length, whichever, it never did.
+constexpr size_t kPiece = 640;
 
 template <class T> void SafeRelease(T *&p)
 {
@@ -463,6 +475,7 @@ struct Worker {
     bool paused = false;
     DWORD lastLoud = 0, lastHeard = 0;
     std::vector<int16_t> recent;   // the last moments of sound not sent (it is quiet), for when there is sound again
+    std::vector<int16_t> outbox;   // sound on its way out, until it fills a message (kPiece)
 
     // what was heard
     SpeechText text;
@@ -542,7 +555,16 @@ struct Worker {
             runtimeError = L"no free port on this computer for the speech runtime";
             return false;
         }
-        const std::wstring bin = exe.substr(0, exe.rfind(L'\\')), logPath = DataDir() + L"\\speech-runtime.log";
+        const std::wstring bin = exe.substr(0, exe.rfind(L'\\'));
+        // its own messages: next to the settings (tests: next to the log they name)
+        std::wstring logPath = DataDir() + L"\\speech-runtime.log";
+        wchar_t named[MAX_PATH * 2];
+        const DWORD nn = GetEnvironmentVariableW(L"VRUPSCALE_SPEECH_LOG", named, MAX_PATH * 2);
+        if (nn > 1 && nn < MAX_PATH * 2) {
+            const std::wstring test(named, nn);
+            const size_t slash = test.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) logPath = test.substr(0, slash) + L"\\speech-runtime.log";
+        }
         std::wstring cmd = L"\"" + exe + L"\" serve --host 127.0.0.1 --port " + std::to_wstring(port) + L" --no-ui --asr.model.path \"" + model +
                            L"\" --asr.backend.gpu -1 --asr.backend.threads " + std::to_wstring(cfg.threads) +
                            L" --asr.endpointing.enable=true --asr.batching.enabled=false";
@@ -555,6 +577,7 @@ struct Worker {
                                                      { L"OMP_WAIT_POLICY", L"PASSIVE" } });
         SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
         HANDLE out = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) LogLine(L"runtime: its messages can't be kept in %ls (%lu)", logPath.c_str(), GetLastError());
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
         if (out != INVALID_HANDLE_VALUE) {
@@ -655,6 +678,7 @@ struct Worker {
         fed = 0;
         paused = false;
         recent.clear();
+        outbox.clear();
     }
 
     bool Send(const void *data, size_t bytes, bool isText)
@@ -668,7 +692,7 @@ struct Worker {
     {
         if (ws && !g_rxClosed) return true;
         if (ws) {
-            LogLine(L"runtime: the connection closed");
+            LogLine(L"runtime: the connection closed (%ld)", (long)g_rxWhy);
             CloseSocket();
         }
         const DWORD now = GetTickCount();
@@ -724,12 +748,12 @@ struct Worker {
     // ---- the sound
     bool SendSound(const int16_t *s, size_t n)
     {
-        for (size_t at = 0; at < n;) {
-            const size_t m = std::min<size_t>(n - at, 1600);   // a tenth of a second a message
-            if (!Send(s + at, m * sizeof(int16_t), false)) return false;
-            at += m;
-        }
-        return true;
+        outbox.insert(outbox.end(), s, s + n);
+        size_t at = 0;
+        bool ok = true;
+        for (; ok && outbox.size() - at >= kPiece; at += kPiece) ok = Send(outbox.data() + at, kPiece * sizeof(int16_t), false);
+        outbox.erase(outbox.begin(), outbox.begin() + (ptrdiff_t)std::min(at, outbox.size()));
+        return ok;
     }
 
     // What the program played since the last turn goes to the runtime.
@@ -745,6 +769,7 @@ struct Worker {
         if (!paused && now - lastLoud > 4000 && now - lastHeard > 2500 && text.Pending().empty()) {
             paused = true;
             recent.clear();
+            outbox.clear();   // (a rest of silence)
             LogLine(L"sound: quiet; not listening until there is some");
         }
         if (paused) {

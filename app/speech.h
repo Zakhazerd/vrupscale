@@ -19,7 +19,8 @@
 // Translation's ([translate] deeplKey, source, target).
 //
 // Tests: VRUPSCALE_SPEECH_URL=ws://127.0.0.1:<port> stands in for the runtime (test/fake_speech.py; none is
-// started then), VRUPSCALE_SPEECH_WAV for the game's sound (sound.h), VRUPSCALE_SPEECH_LOG names the log.
+// started then), VRUPSCALE_SPEECH_WAV for the game's sound (sound.h), VRUPSCALE_SPEECH_LOG names the log (the
+// helper's own messages, speech-runtime.log, then go next to it instead of the settings folder).
 #pragma once
 
 #include <stdint.h>

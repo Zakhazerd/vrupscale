@@ -99,7 +99,7 @@ def serve(conn):
         send_frame(conn, 1, json.dumps(obj, ensure_ascii=False).encode('utf-8'))
 
     event({'type': 'session.created', 'session': {'input_audio_format': 'pcm16', 'model': 'stand-in', 'sample_rate': 16000}})
-    rate, samples, peak, loud, logged, largest, at = 16000, 0, 0, 0, 0, 0, 0
+    rate, samples, peak, loud, logged, largest, smallest, at = 16000, 0, 0, 0, 0, 0, 0, 0
     pending, pending_op = b'', 2
     try:
         while True:
@@ -124,6 +124,7 @@ def serve(conn):
                 continue
             # sound: 16-bit samples
             largest = max(largest, len(data))
+            smallest = min(smallest or len(data), len(data))
             n = len(data) // 2
             values = struct.unpack('<%dh' % n, data[:n * 2])
             p = max((abs(v) for v in values), default=0)
@@ -133,7 +134,7 @@ def serve(conn):
             heard = samples / rate
             if int(heard) > logged:
                 logged = int(heard)
-                log(event='sound', seconds=round(heard, 3), loud=round(loud / rate, 3), peak=peak, largest=largest)
+                log(event='sound', seconds=round(heard, 3), loud=round(loud / rate, 3), peak=peak, largest=largest, smallest=smallest)
             while at < len(SCRIPT) and SCRIPT[at]['at'] <= heard:
                 s = SCRIPT[at]
                 at += 1
@@ -145,7 +146,7 @@ def serve(conn):
                 log(event='sent', at=round(heard, 3), script=s)
     except (ConnectionError, OSError):
         pass
-    log(event='closed', seconds=round(samples / rate, 3), loud=round(loud / rate, 3), peak=peak, largest=largest, sent=at)
+    log(event='closed', seconds=round(samples / rate, 3), loud=round(loud / rate, 3), peak=peak, largest=largest, smallest=smallest, sent=at)
 
 
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

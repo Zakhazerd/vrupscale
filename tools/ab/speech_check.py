@@ -108,7 +108,8 @@ check(bool(sound) and expect_lo <= last.get('seconds', 0) <= expect_hi, 'the sou
 loud_len = TONE1[1] - TONE1[0] + TONE2[1] - TONE2[0]
 check(bool(sound) and abs(last.get('loud', 0) - loud_len) < 0.5 and 2900 <= last.get('peak', 0) <= 3000,
       'none of the tone is lost: %.1f s of %.1f s, as loud as played (%s)' % (last.get('loud', 0), loud_len, last.get('peak')))
-check(bool(sound) and 0 < last.get('largest', 0) <= 3200, 'in pieces of a tenth of a second at most (%s bytes)' % last.get('largest'))
+check(bool(sound) and last.get('largest', 0) == 1280 and last.get('smallest', 0) == 1280,
+      'in messages of one length, 40 ms each: the runtime drops the connection over unequal ones (%s to %s bytes)' % (last.get('smallest'), last.get('largest')))
 sent = [e for e in srv if e.get('event') == 'sent']
 check(len(sent) == len(SCRIPT), 'the stand-in said all of its script (%d of %d events)' % (len(sent), len(SCRIPT)))
 
