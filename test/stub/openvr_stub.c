@@ -283,19 +283,21 @@ static void *g_apps[40] = { (void *)AddManifest, (void *)RemoveManifest, (void *
 // from the top left ("move x y", "down x y", "up x y", "leave", "scroll dy", "wait n": n polls
 // without input), turned into OpenVR's events (y up from the bottom of the mouse scale).
 typedef uint64_t Handle;
-static const Handle kMain = 0x1001, kThumb = 0x1002, kLabel0 = 0x2000;
+static const Handle kMain = 0x1001, kThumb = 0x1002, kLabel0 = 0x2000, kCaptions = 0x3000;
 static float g_mouseW = 1, g_mouseH = 1;
 static int g_pages = 0;
 static const char *__stdcall OvErrName(int e) { return e == 12 ? "VROverlayError_PermissionDenied" : "VROverlayError_Stub"; }
 // Overlays in the room (the app's translation labels, key "...label.N"): each call is logged as
 // "label N"; their pictures go to STUB_DUMP_DIR as label_N_MMM.bmp. STUB_LABEL_ERR: CreateOverlay's error.
-static int g_labelPics[64];
+// The caption bar for speech (key "...captions") is logged as "captions"; its pictures are captions_MMM.bmp.
+static int g_labelPics[64], g_captionPics;
 static const char *Name(Handle h)
 {
     static char b[4][24];
     static int k = 0;
     if (h == kMain) return "main";
     if (h == kThumb) return "thumbnail";
+    if (h == kCaptions) return "captions";
     if (h < kLabel0 || h >= kLabel0 + 64) return "?";
     k = (k + 1) & 3;
     snprintf(b[k], sizeof(b[k]), "label %d", (int)(h - kLabel0));
@@ -306,6 +308,10 @@ static int __stdcall CreateOverlay(const char *key, const char *name, Handle *h)
     const char *dot = strrchr(key, '.');
     const int n = dot ? atoi(dot + 1) : -1, e = Env("STUB_LABEL_ERR", 0);
     Log("CreateOverlay key=%s name=%s -> %d", key, name, e);
+    if (!e && dot && strcmp(dot, ".captions") == 0) {
+        *h = kCaptions;
+        return 0;
+    }
     if (e || n < 0 || n >= 64) return e ? e : 12;
     *h = kLabel0 + (Handle)n;
     return 0;
@@ -317,6 +323,13 @@ static int __stdcall SetTransformAbsolute(Handle h, int origin, Mat34 *m)
 {
     Log("SetOverlayTransformAbsolute %s origin %d pos %.4f %.4f %.4f right %.4f %.4f %.4f up %.4f %.4f %.4f back %.4f %.4f %.4f", Name(h), origin,
         m->m[0][3], m->m[1][3], m->m[2][3], m->m[0][0], m->m[1][0], m->m[2][0], m->m[0][1], m->m[1][1], m->m[2][1], m->m[0][2], m->m[1][2],
+        m->m[2][2]);
+    return 0;
+}
+static int __stdcall SetTransformDevice(Handle h, uint32_t device, Mat34 *m)
+{
+    Log("SetOverlayTransformTrackedDeviceRelative %s device %u pos %.4f %.4f %.4f right %.4f %.4f %.4f up %.4f %.4f %.4f back %.4f %.4f %.4f", Name(h),
+        device, m->m[0][3], m->m[1][3], m->m[2][3], m->m[0][0], m->m[1][0], m->m[2][0], m->m[0][1], m->m[1][1], m->m[2][1], m->m[0][2], m->m[1][2],
         m->m[2][2]);
     return 0;
 }
@@ -405,6 +418,7 @@ static int __stdcall SetTexture(Handle h, void **tex)   // Texture_t: handle, ty
     char dir[400], path[512];
     if (GetEnvironmentVariableA("STUB_DUMP_DIR", dir, sizeof(dir))) {
         if (h == kThumb) snprintf(path, sizeof(path), "%s\\thumb.bmp", dir);
+        else if (h == kCaptions) snprintf(path, sizeof(path), "%s\\captions_%03d.bmp", dir, g_captionPics++);
         else if (h >= kLabel0 && h < kLabel0 + 64)
             snprintf(path, sizeof(path), "%s\\label_%d_%03d.bmp", dir, (int)(h - kLabel0), g_labelPics[h - kLabel0]++);
         else snprintf(path, sizeof(path), "%s\\page_%03d.bmp", dir, g_pages++);
@@ -469,6 +483,7 @@ __declspec(dllexport) uint32_t VR_InitInternal2(int *err, int type, const char *
     g_overlay[1] = (void *)CreateOverlay;
     g_overlay[3] = (void *)DestroyOverlay;
     g_overlay[33] = (void *)SetTransformAbsolute;
+    g_overlay[35] = (void *)SetTransformDevice;
     g_overlay[43] = (void *)ShowOverlay;
     g_overlay[44] = (void *)HideOverlay;
     g_system[8] = (void *)DXGIOutputInfo;

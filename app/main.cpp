@@ -4,6 +4,7 @@
 #include "changelog.h"
 #include "core.h"
 #include "gameres.h"
+#include "speech.h"
 #include "translate.h"
 #include "ui.h"
 #include "update.h"
@@ -40,7 +41,7 @@ enum : int {
     IDC_DEFAULTS, IDC_SAVED, IDC_OPENLOG, IDC_OPENFOLDER, IDC_STATUS, IDC_DETAIL, IDC_TEXLIST, IDC_TEXHINT, IDC_EVENTS,
     IDC_TICKALL, IDC_SHARPHIST, IDC_BILEDGES, IDC_GAMERES, IDC_GAZEFOLLOW, IDC_GAZESHOW, IDC_CALIBRATE, IDC_CALCLEAR,
     IDC_GAZESTATUS, IDC_CALSTATUS, IDC_UPDATE, IDC_CHANGELOG, IDC_WITHVR, IDC_SHARPAREA, IDC_SHARPAREAVAL, IDC_FXAA,
-    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW,
+    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW, IDC_SPEECH,
 };
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_SAVE, TIMER_PUSH, TIMER_INSTALL, TIMER_REPLAN, TIMER_TIP, TIMER_VR };
 const UINT WM_APP_SYNCLIST = WM_APP + 1, WM_APP_GAMERES = WM_APP + 2, WM_APP_PROJ = WM_APP + 3, WM_APP_UPDCHECK = WM_APP + 4,
@@ -96,6 +97,9 @@ bool g_vrPage = true;
 volatile LONG g_linkDash = 1;        // the link thread keeps the lasting connection for it
 // Translation (translate.h): its labels are SteamVR overlays, so it needs the lasting connection as well.
 volatile LONG g_linkTr = 0;
+// Captions for speech (speech.h): the switch ([speech] enabled), and the lasting connection for its caption bar.
+bool g_speechOn = false;
+volatile LONG g_linkSp = 0;
 bool g_vrSeen = false;               // SteamVR ran during this run
 bool g_vrQuitting = false;           // SteamVR asked the app to quit; its processes are still closing
 bool g_closingWithVR = false;
@@ -146,8 +150,8 @@ const RectF kCardEye = { 24, 672, kColW, 210 };
 const RectF kCardTemp = { 386, 214, kColW, 332 };
 const RectF kCardVR = { 386, 560, kColW, 322 };   // SteamVR, and the settings file
 const RectF kCardTex = { 748, 214, kColW, 262 };
-const RectF kCardEv = { 748, 490, kColW, 218 };
-const RectF kCardTr = { 748, 722, kColW, 160 };   // Translation
+const RectF kCardEv = { 748, 490, kColW, 186 };
+const RectF kCardTr = { 748, 690, kColW, 192 };   // Translation, and captions for speech
 const RectF kList = { kCardTex.x + 14, kCardTex.y + 52, kColW - 28, 160 };
 const RectF kLog = { kCardEv.x + 14, kCardEv.y + 52, kColW - 28, kCardEv.h - 66 };
 constexpr float kRowH = 40, kLogLineH = 15;
@@ -361,6 +365,7 @@ void ModelToUi()
     SetCheck(IDC_GAZESHOW, g_s.gazeShow != 0);
     SetCheck(IDC_WITHVR, g_withVR);
     SetCheck(IDC_TRANSLATE, g_s.translate != 0);
+    SetCheck(IDC_SPEECH, g_speechOn);
     const bool temporal = g_s.mode == kVuModeTemporal;
     for (int id : { IDC_HIST, IDC_MOVING, IDC_TOL, IDC_SHARPHIST, IDC_OFLOW }) Enable(id, temporal);
     Enable(IDC_AREA, g_s.mode != kVuModeBilinear);
@@ -401,6 +406,45 @@ void SyncTranslate()
     app::TranslateSet(on);
     g_linkTr = on ? 1 : 0;
     if (g_linkWake) SetEvent(g_linkWake);
+}
+
+// Captions for speech: the switch as the page has it. The worker follows, and the connection to SteamVR its bar
+// needs is kept.
+void SyncSpeech()
+{
+    if (g_speechOn && !app::SpeechWantsLink()) app::SpeechReload();   // going on: the settings as the file has them now
+    app::SpeechSet(g_speechOn);
+    g_linkSp = g_speechOn ? 1 : 0;
+    if (g_linkWake) SetEvent(g_linkWake);
+}
+
+void SetSpeech(bool on)
+{
+    g_speechOn = on;
+    app::WriteIniString(L"speech", L"enabled", on ? L"1" : L"0");
+    SyncSpeech();
+}
+
+// What it is doing, in a few words after the switch's label (the whole line is in its tooltip).
+void UpdateSpeechUi()
+{
+    const wchar_t *note = L"";
+    if (g_speechOn) switch (app::SpeechGetStatus().state) {
+        case app::SpeechStatus::NoFiles: note = L"needs speech files"; break;
+        case app::SpeechStatus::NoKey: note = L"needs a DeepL key"; break;
+        case app::SpeechStatus::NoSteamVR: note = L"needs SteamVR"; break;
+        case app::SpeechStatus::NoProgram: note = L"needs VRChat"; break;
+        case app::SpeechStatus::Starting: note = L"loading"; break;
+        case app::SpeechStatus::Running: note = L"listening"; break;
+        case app::SpeechStatus::Trouble: note = L"trouble"; break;
+        default: break;
+    }
+    if (ui::Widget *w = W(IDC_SPEECH)) {
+        if (w->note != note) {
+            w->note = note;
+            Invalidate();
+        }
+    }
 }
 
 std::wstring g_trNote;        // what a button of the card just did (shown for a while)
@@ -1030,6 +1074,7 @@ void RefreshStatus()
     }
     UpdateGazeUi();
     UpdateTranslateUi();
+    UpdateSpeechUi();
     SetText(IDC_STATUS, status);
     SetText(IDC_DETAIL, detail);
     SetStatusColor(color);
@@ -1134,7 +1179,7 @@ DWORD WINAPI LinkThread(LPVOID)
             continue;
         }
         if (quitSeen) continue;   // SteamVR is closing: nothing more until it has
-        const bool want = g_linkWant != 0, keep = want || g_linkDash != 0 || g_linkTr != 0;
+        const bool want = g_linkWant != 0, keep = want || g_linkDash != 0 || g_linkTr != 0 || g_linkSp != 0;
         if (keep && !app::VrLinkIsOpen() && GetTickCount() - lastOpen > 3000) {
             lastOpen = GetTickCount();
             std::wstring err;
@@ -1612,6 +1657,7 @@ void CreateControls()
     AddWidget(IDC_TRKEY, Kind::Button, { R.x + 20, R.y + 114, 118, 32 }, L"Paste key");
     AddWidget(IDC_TRCOPY, Kind::Button, { R.x + 148, R.y + 114, 150, 32 }, L"Copy command", ui::BtnPrimary);
     W(IDC_TRCOPY)->visible = false;
+    AddWidget(IDC_SPEECH, Kind::Toggle, { R.x + 20, R.y + 154, R.w - 40, 26 }, L"Speech captions");
 }
 
 // ---- drawing ------------------------------------------------------------------------------------
@@ -2001,6 +2047,18 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"while this is off or without a key. Each text is sent once: translations are kept until the app closes.\n\n"
                L"Needs Upscaling on. Japanese to English unless the settings file says otherwise ([translate] source and "
                L"target). Default off. Ctrl+F11 in VR.";
+    case IDC_SPEECH: {
+        title = L"Speech captions";
+        std::wstring t = L"Shows what people say in VRChat as captions in your language, in a bar low in your view. Each "
+                         L"speaker gets a mark in a colour of their own.\n\n"
+                         L"The speech is turned into text on this PC. The text goes to DeepL for translation, with the key "
+                         L"above. Nothing is sent while this is off or without a key.\n\n"
+                         L"Needs NVIDIA's speech files in a \"speech\" folder beside the app (the README says which). Uses "
+                         L"Translation's languages: Japanese to English unless the settings file says otherwise. Default off.";
+        const app::SpeechStatus st = app::SpeechGetStatus();
+        if (g_speechOn && !st.line.empty()) t += L"\n\nNow: " + st.line;
+        return t;
+    }
     case IDC_TRKEY:
         title = L"DeepL key";
         return L"Takes your DeepL API key from the clipboard: copy it at deepl.com (Account, API keys; the free plan "
@@ -2532,6 +2590,10 @@ void OnToggle(int id)
         SyncTranslate();
         UpdateTranslateUi();
         break;
+    case IDC_SPEECH:
+        SetSpeech(w->on);
+        UpdateSpeechUi();
+        break;
     }
 }
 
@@ -2554,6 +2616,7 @@ void OnButton(int id)
         memcpy(d.gazeOffset, g_s.gazeOffset, sizeof(d.gazeOffset));   // and what was measured: the calibration
         memcpy(d.eyeProj, g_s.eyeProj, sizeof(d.eyeProj));            // and SteamVR's projection
         g_s = d;
+        if (g_speechOn) SetSpeech(false);
         ModelToUi();
         Changed(true);
         SyncTranslate();
@@ -2562,7 +2625,10 @@ void OnButton(int id)
     case IDC_TRKEY: {
         // the key comes from the clipboard: the page has no text field, and none of it is shown
         const std::wstring text = ClipboardText();
-        if (app::TranslateSetKey(text)) TranslateNote(L"DeepL key taken from the clipboard and saved in the settings file.");
+        if (app::TranslateSetKey(text)) {
+            app::SpeechReload();   // (captions for speech use the same key)
+            TranslateNote(L"DeepL key taken from the clipboard and saved in the settings file.");
+        }
         else TranslateNote(text.empty() ? L"The clipboard is empty: copy your DeepL API key first (deepl.com, Account, API keys)."
                                         : L"What is on the clipboard doesn't look like a DeepL API key: copy the key first.");
         break;
@@ -2792,6 +2858,10 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         StartLink();
         app::TranslateStart();
         SyncTranslate();
+        app::SpeechStart();
+        g_speechOn = app::ReadIniString(L"speech", L"enabled") == L"1";
+        SetCheck(IDC_SPEECH, g_speechOn);
+        SyncSpeech();
         if (g_vrPage) {
             VrMakeThumbnail();
             SetTimer(h, TIMER_VR, 33, nullptr);
@@ -2949,6 +3019,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         else
             RestoreGameResOnExit();
         app::TranslateStop();   // (its labels go while the connection is still there)
+        app::SpeechStop();      // (its bar too, and its helper process ends)
         StopLink();   // (after the restore, which may use its connection)
         KillTimer(h, TIMER_SAVE);
         KillTimer(h, TIMER_REPLAN);
@@ -3064,7 +3135,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     bool doInstall = false, doUninstall = false, force = false, headless = false;
     std::wstring statusFile, steamvr, gameRes, report;
     bool gameResTest = false, updateTest = false, checkUpdate = false, changeLogTest = false, showChangeLog = false;
-    bool launchArg = false, finishDll = false, linkTest = false, translateTest = false;
+    bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false;
     std::vector<std::wstring> sets;
     int waitMs = 3000;
     for (int i = 1; i < argc; ++i) {
@@ -3092,6 +3163,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         else if (a == L"--finish-dll-update") finishDll = headless = true;   // update SteamVR's copy once SteamVR is gone
         else if (a == L"--test-steamvr-link") linkTest = headless = true;   // self-test of the startup manifest
         else if (a == L"--test-translate") translateTest = headless = true;   // self-test of the translation's parts (no network)
+        else if (a == L"--test-speech") speechTest = headless = true;         // self-test of the speech captions' parts (no sound, no network)
     }
     LocalFree(argv);
 
@@ -3110,6 +3182,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         if (translateTest) {
             ui::Startup(inst);   // (GDI+, for the labels' pictures)
             code = app::TranslateSelfTest(out) ? 14 : code;
+            ui::Shutdown();
+        }
+        if (speechTest) {
+            ui::Startup(inst);   // (GDI+, for the caption bar's picture)
+            code = app::SpeechSelfTest(out) ? 15 : code;
             ui::Shutdown();
         }
         if (checkUpdate) {
