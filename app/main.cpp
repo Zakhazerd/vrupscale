@@ -4,6 +4,7 @@
 #include "changelog.h"
 #include "core.h"
 #include "gameres.h"
+#include "poses.h"
 #include "speech.h"
 #include "translate.h"
 #include "ui.h"
@@ -1179,7 +1180,7 @@ DWORD WINAPI LinkThread(LPVOID)
             continue;
         }
         if (quitSeen) continue;   // SteamVR is closing: nothing more until it has
-        const bool want = g_linkWant != 0, keep = want || g_linkDash != 0 || g_linkTr != 0 || g_linkSp != 0;
+        const bool want = g_linkWant != 0, keep = want || g_linkDash != 0 || g_linkTr != 0 || g_linkSp != 0 || app::PoseFeedWantsLink();
         if (keep && !app::VrLinkIsOpen() && GetTickCount() - lastOpen > 3000) {
             lastOpen = GetTickCount();
             std::wstring err;
@@ -2856,6 +2857,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SetTimer(h, TIMER_PUSH, 100, nullptr);
         RefreshUpdateUi();
         StartLink();
+        app::PoseFeedStart();   // (idle unless the DLL asks for SteamVR's head poses)
         app::TranslateStart();
         SyncTranslate();
         app::SpeechStart();
@@ -3020,6 +3022,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             RestoreGameResOnExit();
         app::TranslateStop();   // (its labels go while the connection is still there)
         app::SpeechStop();      // (its bar too, and its helper process ends)
+        app::PoseFeedStop();
         StopLink();   // (after the restore, which may use its connection)
         KillTimer(h, TIMER_SAVE);
         KillTimer(h, TIMER_REPLAN);
@@ -3135,7 +3138,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     bool doInstall = false, doUninstall = false, force = false, headless = false;
     std::wstring statusFile, steamvr, gameRes, report;
     bool gameResTest = false, updateTest = false, checkUpdate = false, changeLogTest = false, showChangeLog = false;
-    bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false;
+    bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false, posesTest = false;
     std::vector<std::wstring> sets;
     int waitMs = 3000;
     for (int i = 1; i < argc; ++i) {
@@ -3164,6 +3167,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         else if (a == L"--test-steamvr-link") linkTest = headless = true;   // self-test of the startup manifest
         else if (a == L"--test-translate") translateTest = headless = true;   // self-test of the translation's parts (no network)
         else if (a == L"--test-speech") speechTest = headless = true;         // self-test of the speech captions' parts (no sound, no network)
+        else if (a == L"--test-poses") posesTest = headless = true;           // self-test of the head poses for the DLL (VRUPSCALE_TEST_OPENVR: a stand-in)
     }
     LocalFree(argv);
 
@@ -3189,6 +3193,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
             code = app::SpeechSelfTest(out) ? 15 : code;
             ui::Shutdown();
         }
+        if (posesTest) code = app::PoseFeedSelfTest(out) ? 16 : code;
         if (checkUpdate) {
             app::UpdateInfo u = app::CheckForUpdate(Widen(VU_APP_VERSION));
             out += Fmt(L"check: %s%s, latest %s, newer %d, zip %s (%llu bytes), sha256 %s, sha asset %s\n", u.ok ? L"ok" : L"FAILED: ",

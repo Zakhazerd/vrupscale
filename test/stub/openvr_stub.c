@@ -157,6 +157,41 @@ static void __stdcall DevicePoses(int origin, float seconds, Pose *poses, uint32
 }
 static void *g_system[48] = { 0, 0, (void *)ProjectionRaw };
 
+// IVRCompositor_029's frame timing, for the app's head poses (app/poses.cpp): the pose the game rendered its newest
+// frame with, a game frame every STUB_FRAME_MS (default 45), the head turning STUB_TURN degrees a second to the left
+// (default 30) at 0 1.6 0; SteamVR's frame index counts 11 ms frames.
+typedef struct {
+    uint32_t size, frameIndex, presents, misPresented, dropped, reprojection;
+    double systemSeconds;
+    float ms[16];
+    Pose hmd;
+    uint32_t vsyncsReady, vsyncsToFirstView;
+    float transferMs;
+} FrameTiming;
+static int g_timings = 0;
+static bool __stdcall GetFrameTiming(FrameTiming *t, uint32_t framesAgo)
+{
+    if (!t || t->size != sizeof(FrameTiming)) {
+        Log("GetFrameTiming: size %u, not %u", t ? t->size : 0, (unsigned)sizeof(FrameTiming));
+        return false;
+    }
+    const int frameMs = Env("STUB_FRAME_MS", 45), turn = Env("STUB_TURN", 30);
+    const DWORD now = GetTickCount(), game = now / (DWORD)frameMs;
+    const double yaw = fmod((double)turn * (double)game * frameMs / 1000.0, 360.0) * 0.01745329252;
+    memset(t, 0, sizeof(*t));
+    t->size = sizeof(*t);
+    t->frameIndex = now / 11;
+    t->presents = 1;
+    const float c = (float)cos(yaw), s = (float)sin(yaw);
+    Mat34 m = { { { c, 0, s, 0 }, { 0, 1, 0, 1.6f }, { -s, 0, c, 0 } } };
+    t->hmd.m = m;
+    t->hmd.result = 200;
+    t->hmd.valid = t->hmd.connected = true;
+    if (g_timings++ < 3) Log("GetFrameTiming ago %u -> frame %u, game frame %lu", framesAgo, t->frameIndex, (unsigned long)game);
+    return true;
+}
+static void *g_compositor[53];
+
 // IVRApplications_008: one application (the app's), state in STUB_APP_FILE ("installed auto binary")
 // so it lasts between runs; STUB_APP_FILE missing = not installed.
 static char g_appBin[1024];
@@ -480,6 +515,7 @@ __declspec(dllexport) uint32_t VR_InitInternal2(int *err, int type, const char *
 {
     g_system[5] = (void *)EyeToHead;
     g_system[12] = (void *)DevicePoses;
+    g_compositor[10] = (void *)GetFrameTiming;
     g_overlay[1] = (void *)CreateOverlay;
     g_overlay[3] = (void *)DestroyOverlay;
     g_overlay[33] = (void *)SetTransformAbsolute;
@@ -519,6 +555,7 @@ __declspec(dllexport) void *VR_GetGenericInterface(const char *ver, int *err)
     if (strcmp(ver, "FnTable:IVRSystem_026") == 0) return (void *)g_system;
     if (strcmp(ver, "FnTable:IVRApplications_008") == 0) return (void *)g_apps;
     if (strcmp(ver, "FnTable:IVROverlay_028") == 0) return (void *)g_overlay;
+    if (strcmp(ver, "FnTable:IVRCompositor_029") == 0) return (void *)g_compositor;
     if (err) *err = 105;   // VRInitError_Init_InterfaceNotFound
     return NULL;
 }
