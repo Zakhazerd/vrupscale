@@ -551,6 +551,206 @@ Placement PlaceBlock(const EyeView &le, float cx, float cy, float w, float h, fl
     return p;
 }
 
+// ---- the head's pose for a capture ---------------------------------------------------------------
+
+M34 Inverse(const M34 &m)
+{
+    M34 o;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) o.m[r][c] = m.m[c][r];
+        o.m[r][3] = -(m.m[0][r] * m.m[0][3] + m.m[1][r] * m.m[1][3] + m.m[2][r] * m.m[2][3]);
+    }
+    return o;
+}
+
+float TurnBetween(const M34 &a, const M34 &b)
+{
+    // the trace of a^T b is 1 + 2 cos(angle)
+    float tr = 0;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) tr += a.m[r][c] * b.m[r][c];
+    const float cs = std::max(-1.0f, std::min(1.0f, 0.5f * (tr - 1.0f)));
+    // near 0 the cosine is flat: the sine of the angle from the difference of the two instead
+    float d2 = 0;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) d2 += (a.m[r][c] - b.m[r][c]) * (a.m[r][c] - b.m[r][c]);
+    const float small = 2.0f * asinf(std::min(1.0f, sqrtf(d2 / 8.0f)));   // |a - b|^2 = 8 sin^2(angle / 2)
+    return (cs > 0.99f ? small : acosf(cs)) * 57.29577951f;
+}
+
+V3 PositionOf(const M34 &m) { return { m.m[0][3], m.m[1][3], m.m[2][3] }; }
+
+const wchar_t *FramePoses::KindName(int kind)
+{
+    switch (kind) {
+    case kGuess: return L"the guess";
+    case kNewer: return L"the frame after";
+    case kBase: return L"the frame counted";
+    case kOlder: return L"the frame before";
+    }
+    return L"?";
+}
+
+void FramePoses::Reset() { *this = FramePoses(); }
+
+int FramePoses::Entries(const FrameEntry *e, int n)
+{
+    if (n <= 0) return 0;
+    // SteamVR started anew (its frame index is far behind what is known): everything known is of the old one
+    if (!seq_.empty() && (int32_t)(e[n - 1].frame - seq_.back().e.frame) < -100000) Reset();
+    // none of these is known and there are known ones: records in between may have been missed, and
+    // with them the count
+    if (!seq_.empty() && (int32_t)(e[0].frame - seq_.back().e.frame) > 0) offsets_.clear();
+    int fresh = 0;
+    for (int i = 0; i < n; ++i) {
+        if (seq_.empty() || (int32_t)(e[i].frame - seq_.back().e.frame) > 0) {
+            Rec r;
+            r.e = e[i];
+            r.number = next_++;
+            seq_.push_back(r);
+            ++fresh;
+            continue;
+        }
+        for (size_t k = seq_.size(); k-- > 0 && (int32_t)(e[i].frame - seq_[k].e.frame) <= 0;)
+            if (seq_[k].e.frame == e[i].frame) {
+                if (seq_[k].e.presents != e[i].presents || TurnBetween(seq_[k].e.head, e[i].head) > 1e-3f) changing_ = true;
+                seq_[k].e = e[i];
+                break;
+            }
+    }
+    if (seq_.size() > 256) seq_.erase(seq_.begin(), seq_.begin() + (ptrdiff_t)(seq_.size() - 256));
+    return fresh;
+}
+
+void FramePoses::Capture(uint32_t shown)
+{
+    counted_ = false;
+    base_ = seq_.empty() ? -1 : seq_.back().number;
+    if (!shown || seq_.empty()) {
+        offsets_.clear();
+        lastShown_ = 0;
+        return;
+    }
+    if (lastShown_ && (int32_t)(shown - lastShown_) <= 0) offsets_.clear();   // the DLL counts anew
+    lastShown_ = shown;
+    offsets_.push_back(seq_.back().number - (long long)shown);
+    if (offsets_.size() > 15) offsets_.erase(offsets_.begin());
+    if (offsets_.size() < 5) return;
+    long long mode = 0;
+    int votes = 0;
+    for (long long a : offsets_) {
+        int n = 0;
+        for (long long b : offsets_) n += a == b ? 1 : 0;
+        if (n > votes) {
+            votes = n;
+            mode = a;
+        }
+    }
+    if (votes * 5 < (int)offsets_.size() * 3) return;   // no difference that six captures in ten agree on: the two are not in step
+    base_ = (long long)shown + mode;
+    counted_ = true;
+}
+
+bool FramePoses::Entry(int kind, FrameEntry *e) const
+{
+    if (base_ < 0 || kind < kNewer || kind > kOlder) return false;
+    const long long want = base_ + (kind == kNewer ? 1 : (kind == kOlder ? -1 : 0));
+    for (size_t k = seq_.size(); k-- > 0 && seq_[k].number >= want;)
+        if (seq_[k].number == want) {
+            *e = seq_[k].e;
+            return true;
+        }
+    return false;
+}
+
+bool FramePoses::Recent(int back, FrameEntry *e) const
+{
+    if (back < 0 || back >= (int)seq_.size()) return false;
+    *e = seq_[seq_.size() - 1 - (size_t)back].e;
+    return true;
+}
+
+M34 FramePoses::ToStanding(const M34 &pose, const M34 now[3], int space)
+{
+    // the head at one moment in the standing space and in that one: what takes the one to the other
+    return space >= 1 && space <= 2 ? Mul(Mul(now[0], Inverse(now[space])), pose) : pose;
+}
+
+int FramePoses::Space(const M34 &pose, const M34 now[3], const bool valid[3])
+{
+    int best = 0;
+    for (int s = 0; s < 3; ++s) {
+        if (!valid[s] || !valid[0]) {
+            spaceCost_[s] = 1e9f;
+            continue;
+        }
+        const M34 q = ToStanding(pose, now, s);
+        const float off = TurnBetween(q, now[0]) + 100.0f * Length(Sub(PositionOf(q), PositionOf(now[0])));   // degrees and centimetres
+        spaceCost_[s] = (spaceCost_[s] > 1e8f ? 0.0f : 0.8f * spaceCost_[s]) + off;
+        // (the standing space unless another is clearly nearer: where two spaces are one, it is that)
+        if (s > 0 && spaceCost_[s] < spaceCost_[best] - 1.0f) best = s;
+    }
+    return best;
+}
+
+namespace {
+constexpr float kTellApart = 0.004f;    // radians: kinds closer together than this say nothing
+constexpr float kStill = 0.002f;        // radians: a text this near where it was has stayed (a reading's own jitter is about 0.001)
+constexpr float kEvidenceCap = 0.05f;   // radians: beyond this a reading was of something else
+constexpr double kForget = 0.985;       // each reading that counts, the earlier ones count this much less
+constexpr double kEnough = 5.0;         // readings (weighted) before a kind is judged
+constexpr double kMostly = 0.8;         // a kind is the one once it is sure to keep the text still in this share of them ...
+constexpr double kNoLonger = 0.6;       // ... and stays the one until it does in no more than this
+// The share that `good` of `n` readings make sure of: the lower end of what they leave likely (Wilson's interval
+// at two standard deviations). 17 of 17 make sure of 0.8.
+double SureOf(double good, double n)
+{
+    if (n <= 0) return 0;
+    const double z2 = 4.0, p = good / n;
+    return (p + z2 / (2 * n) - 2.0 * sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n);
+}
+}
+
+void FramePoses::Evidence(const float e[kKinds], const bool has[kKinds])
+{
+    if (!has[kGuess] || !has[kBase] || !has[kOlder]) return;   // (those three are there at every capture)
+    float lo = 1e9f, hi = 0;
+    for (int k = 0; k < kKinds; ++k)
+        if (has[k]) {
+            lo = std::min(lo, e[k]);
+            hi = std::max(hi, e[k]);
+        }
+    // Says something only if the kinds differ (the head's turn changed between the two captures) and
+    // one of them kept the text still (else the reading itself moved: other words, or the world).
+    const float still = kStill + 0.25f * std::min(hi, kEvidenceCap);
+    if (hi - lo < kTellApart || lo > still) return;
+    for (int k = 0; k < kKinds; ++k) {
+        sum2_[k] *= kForget;
+        weight_[k] *= kForget;
+        good_[k] *= kForget;
+        if (!has[k]) continue;
+        const double v = std::min(e[k], kEvidenceCap);
+        sum2_[k] += v * v;
+        weight_[k] += 1.0;
+        good_[k] += e[k] <= still ? 1.0 : 0.0;
+    }
+    // The kind of record that kept the text still nearly every time is the captured frame's. A kind
+    // that does so only most of the time is not: the texts would jump whenever it is the wrong one.
+    int best = -1;
+    for (int k = kNewer; k <= kOlder; ++k)
+        if (weight_[k] >= kEnough && (best < 0 || good_[k] / weight_[k] > good_[best] / weight_[best])) best = k;
+    if (best >= 0 && SureOf(good_[best], weight_[best]) >= kMostly) decided_ = best;
+    else if (decided_ >= 0 && good_[decided_] < kNoLonger * weight_[decided_]) decided_ = -1;
+}
+
+float FramePoses::Rms(int kind, float *weight) const
+{
+    if (weight) *weight = (float)weight_[kind];
+    return weight_[kind] > 0 ? (float)sqrt(sum2_[kind] / weight_[kind]) : 0.0f;
+}
+
+float FramePoses::Still(int kind) const { return weight_[kind] > 0 ? (float)(good_[kind] / weight_[kind]) : 0.0f; }
+
 // ---- colours and the label's picture ------------------------------------------------------------
 
 namespace {
@@ -700,6 +900,133 @@ void DrawPattern(Gray &g, float cx, float cy, int w, int h, uint32_t seed)
             v ^= v >> 13; v *= 0x5bd1e995u; v ^= v >> 15;
             g.px[(size_t)py * g.w + px] = (v & 1) ? 230 : 40;
         }
+}
+
+// A head for FramePoses' test: where it is at a time (ms), turning to and fro and swaying.
+float YawAt(double ms) { return (float)(25.0 * sin(ms * 6.283185307 / 2300.0) + 10.0 * sin(ms * 6.283185307 / 900.0)); }
+M34 HeadAt(double ms, bool moving = true)
+{
+    const float yaw = (moving ? YawAt(ms) : 12.0f) * 0.01745329252f, c = cosf(yaw), s = sinf(yaw);
+    M34 m;
+    m.m[0][0] = c; m.m[0][2] = s;
+    m.m[2][0] = -s; m.m[2][2] = c;
+    m.m[0][3] = moving ? (float)(0.02 * sin(ms / 700.0)) : 0.0f;
+    m.m[1][3] = 1.6f;
+    return m;
+}
+
+// A run of FramePoses against a game whose frames take three or four refreshes of a 75 Hz display, each rendered with
+// the head's pose 25 ms before it is first shown, with a capture three times a second and one text on a wall 3 m away.
+// model: when SteamVR hands out a frame's record: 0 a millisecond before the frame is first shown, 1 when the next
+// frame is, 2 when the frame before it is, 3 nine milliseconds after it is first shown. count: the DLL counts the
+// frames shown. raw: the records' poses are in another tracking space than the standing one.
+struct PoseRun {
+    int decided = -1, decidedAt = 0, space = 0, everDecided = 0;
+    bool counted = false;
+    float bestStill = 0;                  // the share of the readings in which the best kind of record kept the text still
+    float worstUsed = 0, usedRms = 0;     // degrees the text was put off its place: with the pose used, once a kind was decided on
+    float worstGuess = 0, guessRms = 0;   // ... and with the guess, over all the run
+};
+PoseRun RunPoses(int model, bool count, bool raw, bool moving)
+{
+    const double vsync = 1000.0 / 75.0;
+    std::vector<double> shownAt;   // when each frame is first shown
+    uint32_t seed = 12345u + (uint32_t)model * 77u;
+    auto Rand = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) & 0xffffu;
+    };
+    for (double t = 0; t < 31000.0; t += vsync * (3 + (int)(Rand() % 2))) shownAt.push_back(t);
+    const int frames = (int)shownAt.size();
+    M34 room;   // the raw space in the standing one
+    {
+        const float c = cosf(0.5f), s = sinf(0.5f);
+        room.m[0][0] = c; room.m[0][2] = s; room.m[2][0] = -s; room.m[2][2] = c;
+        room.m[0][3] = 1.0f; room.m[2][3] = 2.0f;
+    }
+    auto Rendered = [&](int j) { return HeadAt(shownAt[(size_t)j] - 25.0, moving); };
+    auto OutAt = [&](int j) {   // when frame j's record is handed out
+        if (model == 1) return j + 1 < frames ? shownAt[(size_t)j + 1] + 0.5 : 1e18;
+        if (model == 2) return j > 0 ? shownAt[(size_t)j - 1] + 2.0 : -1.0;
+        return shownAt[(size_t)j] + (model == 3 ? 9.0 : -1.0);
+    };
+    FramePoses poses;
+    auto Feed = [&](double now) {   // the eight newest records handed out by then, oldest first
+        std::vector<FrameEntry> e;
+        for (int j = 0; j < frames && OutAt(j) <= now; ++j) {
+            FrameEntry f;
+            f.frame = (uint32_t)lround(shownAt[(size_t)j] / vsync) + 50000u;
+            f.presents = 1;
+            f.head = raw ? Mul(Inverse(room), Rendered(j)) : Rendered(j);
+            e.push_back(f);
+        }
+        const size_t n = std::min<size_t>(8, e.size());
+        poses.Entries(e.data() + (e.size() - n), (int)n);
+    };
+    const V3 text = { 0.3f, 1.7f, -3.0f };
+    PoseRun r;
+    V3 before[FramePoses::kKinds];
+    bool hadBefore[FramePoses::kKinds] = {};
+    double sumUsed = 0, sumGuess = 0;
+    int nUsed = 0, nGuess = 0, captures = 0;
+    for (double t = 500.0; t < 30000.0; t += 333.0) {
+        const double at = t + (double)(Rand() % 1300) / 100.0;
+        int j = 0;
+        while (j + 1 < frames && shownAt[(size_t)j + 1] <= at) ++j;   // the frame on display
+        Feed(at + 0.3);
+        poses.Capture(count ? (uint32_t)j + 1000u : 0u);
+        ++captures;
+        // the head as the guess has it (half a frame back), in the three spaces
+        const M34 guess = HeadAt(at - 22.0, moving);
+        const M34 now[3] = { guess, Mul(Inverse(room), guess), M34() };
+        const bool valid[3] = { true, true, false };
+        Feed(at + 45.0);
+        FrameEntry wanted;
+        if (poses.Decided() >= FramePoses::kNewer && !poses.Entry(poses.Decided(), &wanted)) Feed(at + 100.0);   // (waited for)
+        FrameEntry newest;
+        if (poses.Entry(FramePoses::kBase, &newest) || poses.Entry(FramePoses::kOlder, &newest)) r.space = poses.Space(newest.head, now, valid);
+        // what the capture shows: the text as the frame's own pose sees it, read a little off
+        const float jitter = ((float)(Rand() % 2001) - 1000.0f) * 0.5e-6f * 3.0f;
+        const V3 seen = Add(Apply(Inverse(Rendered(j)), text), V3{ jitter, -jitter, 0 });
+        M34 pose[FramePoses::kKinds];
+        bool has[FramePoses::kKinds] = { true, false, false, false };
+        pose[FramePoses::kGuess] = guess;
+        for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k) {
+            FrameEntry e;
+            has[k] = poses.Entry(k, &e);
+            if (has[k]) pose[k] = FramePoses::ToStanding(e.head, now, r.space);
+        }
+        const int use = poses.Decided() >= 0 && has[poses.Decided()] ? poses.Decided() : FramePoses::kGuess;
+        const float offUsed = Length(Sub(Apply(pose[use], seen), text)) / 3.0f * 57.29577951f;
+        const float offGuess = Length(Sub(Apply(guess, seen), text)) / 3.0f * 57.29577951f;
+        if (poses.Decided() >= 0) {
+            r.worstUsed = std::max(r.worstUsed, offUsed);
+            sumUsed += offUsed * offUsed;
+            ++nUsed;
+        }
+        r.worstGuess = std::max(r.worstGuess, offGuess);
+        sumGuess += offGuess * offGuess;
+        ++nGuess;
+        float e[FramePoses::kKinds] = {};
+        bool both[FramePoses::kKinds] = {};
+        for (int k = 0; k < FramePoses::kKinds; ++k) {
+            const V3 here = has[k] ? Apply(pose[k], seen) : V3();
+            both[k] = has[k] && hadBefore[k];
+            if (both[k]) e[k] = Length(Sub(here, before[k])) / 3.0f;
+            before[k] = here;
+            hadBefore[k] = has[k];
+        }
+        const int was = poses.Decided();
+        poses.Evidence(e, both);
+        if (was < 0 && poses.Decided() >= 0 && !r.decidedAt) r.decidedAt = captures;
+        r.everDecided += poses.Decided() >= 0 ? 1 : 0;
+        r.counted = poses.Counted();
+    }
+    r.decided = poses.Decided();
+    for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k) r.bestStill = std::max(r.bestStill, poses.Still(k));
+    r.usedRms = nUsed ? (float)sqrt(sumUsed / nUsed) : 0.0f;
+    r.guessRms = nGuess ? (float)sqrt(sumGuess / nGuess) : 0.0f;
+    return r;
 }
 
 } // namespace
@@ -923,6 +1250,46 @@ int TranslateCoreSelfTest(std::wstring &report)
         check(ok1 && b.grow > 1.0f && b.fontPx >= 10.9f && b.w > 180 && c.w <= 990 && c.h <= 990,
               Fmt(L"labels: a translation is drawn on the text's background; a long one gets a larger label (%.2fx at %.0f px), none a "
                   L"texture of 1000 pixels", b.grow, b.fontPx));
+    }
+
+    // ---- the head's pose for a capture
+    {
+        const M34 a = HeadAt(100.0), b = HeadAt(160.0);
+        const M34 back = Mul(Inverse(a), a);
+        check(TurnBetween(a, a) < 1e-3f && fabsf(TurnBetween(a, b) - fabsf(YawAt(160.0) - YawAt(100.0))) < 0.01f &&
+              TurnBetween(back, M34()) < 1e-3f && Length(PositionOf(back)) < 1e-5f,
+              Fmt(L"poses: the turn between two poses (%.3f degrees), and a pose's inverse", TurnBetween(a, b)));
+    }
+    {
+        // SteamVR's records handed out as each frame is first shown, a millisecond before the compositor draws it
+        const PoseRun r = RunPoses(0, true, false, true);
+        check(r.decided == FramePoses::kBase && r.decidedAt <= 40 && r.counted && r.worstUsed < 0.06f && r.guessRms > 4.0f * r.usedRms,
+              Fmt(L"poses: records that come with their frames: texts stay stillest with %s, known after %d captures; from then on they are placed "
+                  L"within %.3f degrees (the guess: %.2f in the middle, %.2f at worst)", FramePoses::KindName(r.decided), r.decidedAt, r.worstUsed,
+                  r.guessRms, r.worstGuess));
+        // ... when the frame has been shown and the next one comes
+        const PoseRun late = RunPoses(1, true, false, true);
+        check(late.decided == FramePoses::kNewer && late.worstUsed < 0.06f,
+              Fmt(L"poses: records that come a frame late: %s is the one (within %.3f degrees)", FramePoses::KindName(late.decided), late.worstUsed));
+        // ... when the game starts on the frame, a frame before it is shown
+        const PoseRun early = RunPoses(2, true, false, true);
+        check(early.decided == FramePoses::kOlder && early.worstUsed < 0.06f,
+              Fmt(L"poses: records that come a frame early: %s is the one (within %.3f degrees)", FramePoses::KindName(early.decided), early.worstUsed));
+        // ... 9 ms after the frame is first shown: one capture in five is noticed before its record is there
+        const PoseRun mid = RunPoses(3, true, false, true);
+        const PoseRun midBlind = RunPoses(3, false, false, true);
+        check(mid.decided == FramePoses::kBase && mid.counted && mid.worstUsed < 0.06f && midBlind.decided == -1 && midBlind.everDecided == 0,
+              Fmt(L"poses: records that come while their frame is shown: by the DLL's count of frames each capture gets its own (within %.3f degrees); "
+                  L"without the count no kind is right every time (the best in %.0f%% of the readings), and the guess stays", mid.worstUsed,
+                  100.0f * midBlind.bestStill));
+        // the records' poses in the raw tracking space, a room turned and shifted against the standing one
+        const PoseRun raw = RunPoses(0, true, true, true);
+        check(raw.space == 1 && raw.decided == FramePoses::kBase && raw.worstUsed < 0.06f,
+              Fmt(L"poses: records in the raw tracking space are found to be (space %d) and brought to the standing one (within %.3f degrees)", raw.space,
+                  raw.worstUsed));
+        // a head that holds still says nothing about which record it is
+        const PoseRun still = RunPoses(0, true, false, false);
+        check(still.decided == -1 && still.worstUsed < 0.06f, L"poses: while the head is still nothing is decided, and nothing needs to be");
     }
     return fails;
 }

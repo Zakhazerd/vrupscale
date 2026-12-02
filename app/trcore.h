@@ -130,6 +130,84 @@ struct Placement {
 // that depth, parallel to the picture.
 Placement PlaceBlock(const EyeView &le, float cx, float cy, float w, float h, float angleDeg, float depth);
 
+// ---- the head's pose for a capture ---------------------------------------------------------------
+
+M34 Inverse(const M34 &m);                        // of a rotation and a position
+float TurnBetween(const M34 &a, const M34 &b);    // degrees between two poses' orientations
+V3 PositionOf(const M34 &m);
+
+// SteamVR's record of a game frame (IVRCompositor::GetFrameTiming).
+struct FrameEntry {
+    uint32_t frame = 0;      // SteamVR's frame index
+    uint32_t presents = 0;   // how often the frame had been shown when this was read
+    M34 head;                // the head's pose the game rendered the frame with, in the space SteamVR keeps it in
+};
+
+// Which of SteamVR's frame records belongs to a capture, so that its texts are placed with the pose
+// the captured frame was rendered with and not with a guess at it.
+//
+// Three things about those records are not written down anywhere and are found out here, while it
+// runs, with the guess as what is used until they are:
+//   - Which record. The records are numbered as they come (Entries), and the DLL counts the game
+//     frames the compositor shows (a capture carries the count, `shown`). The two run in step, so
+//     the difference between the newest record when a capture is noticed and the capture's count is
+//     the same for every capture, but for a capture taken just as a frame changes. The difference
+//     most captures agree on gives each capture its "base" record. Without a count from the DLL the
+//     base is the newest record when the capture was noticed.
+//   - Whether that base is the frame captured, or the record after it, or the one before
+//     (SteamVR may hand out a frame's record before the frame is shown, or after). Settled by what
+//     the poses are for: a text read again while the head turns stays where it was in the world
+//     with the right pose and jumps with a wrong one (Evidence).
+//   - Which tracking space the poses are in (Space).
+class FramePoses {
+public:
+    enum { kGuess = 0, kNewer = 1, kBase = 2, kOlder = 3, kKinds = 4 };
+    static const wchar_t *KindName(int kind);
+
+    void Reset();
+    // SteamVR's records as they are now, oldest first. Returns how many were new.
+    int Entries(const FrameEntry *e, int n);
+    // A capture has been noticed (Entries called just before): the DLL's count of frames shown when
+    // it was taken, 0 if it gave none.
+    void Capture(uint32_t shown);
+    // The capture's record of that kind (kNewer, kBase, kOlder). False while it is not there.
+    bool Entry(int kind, FrameEntry *e) const;
+    bool Counted() const { return counted_; }     // the base was found by counting frames
+    bool Changing() const { return changing_; }   // a record was seen to change after it first appeared
+    int Known() const { return (int)seq_.size(); }
+    // The record `back` places before the newest known (0: the newest). False: there is none.
+    bool Recent(int back, FrameEntry *e) const;
+
+    // Which tracking space the records' poses are in: 0 the standing space, 1 the raw one, 2 the
+    // seated one. now[]: the head's pose at one moment in those three (valid[]: which were had).
+    // The space in which the records lie nearest the head, over the last captures.
+    int Space(const M34 &pose, const M34 now[3], const bool valid[3]);
+    static M34 ToStanding(const M34 &pose, const M34 now[3], int space);
+
+    // A text read at two captures running: how far apart (radians, as seen from the head) the two
+    // readings put it in the world with each kind of pose; has[]: which kinds were there both
+    // times. Counts only where the kinds differ enough to tell them apart.
+    void Evidence(const float e[kKinds], const bool has[kKinds]);
+    int Decided() const { return decided_; }      // the kind that keeps texts still, -1 while that is not known
+    float Rms(int kind, float *weight = nullptr) const;   // radians, over the readings that counted
+    float Still(int kind) const;                  // the share of those in which the kind kept the text still
+
+private:
+    struct Rec {
+        FrameEntry e;
+        long long number = 0;
+    };
+    std::vector<Rec> seq_;             // the records known, oldest first (the last 256)
+    long long next_ = 1;
+    std::vector<long long> offsets_;   // newest record's number minus the capture's count, of the last captures
+    uint32_t lastShown_ = 0;
+    long long base_ = -1;
+    bool counted_ = false, changing_ = false;
+    float spaceCost_[3] = { 0, 0, 0 };
+    double sum2_[kKinds] = { 0, 0, 0, 0 }, weight_[kKinds] = { 0, 0, 0, 0 }, good_[kKinds] = { 0, 0, 0, 0 };
+    int decided_ = -1;
+};
+
 // ---- colours and the label's picture ------------------------------------------------------------
 
 // The colours a text is written in: its background and its ink, from the picture (32-bit BGRA rows,

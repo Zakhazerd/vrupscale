@@ -7,6 +7,12 @@
 // can tell how far away a text is from where it sits in each. One CopySubresourceRegion per eye and
 // capture is all that happens here: nothing is read back, and the picture the compositor shows is not
 // touched.
+//
+// Which game frame a capture shows: a game hands the compositor another texture with every frame, so
+// each eye's frames are counted by the changes of the texture drawn for it. A capture carries the
+// count (VuCaptureEye::reserved; 0 from a DLL before this) and how long that frame had been on show
+// (VuCapture::reserved: microseconds + 1), and the app finds SteamVR's record of that frame by them:
+// the pose the game rendered it with (app/trcore.h, FramePoses).
 #include "internal.h"
 #include "control_shared.h"
 
@@ -39,6 +45,10 @@ LONGLONG g_drawQpc[2] = {};    // each eye's last draw
 LONGLONG g_pause[2] = {};      // how long after the other eye's last draw each eye's turn started
 int g_firstEye = 0;
 LONGLONG g_sinceQpc = 0;       // the first draw since Translation was switched on
+// the game frame each eye shows: the texture last drawn for it, since when, and how many there have been
+const TexState *g_shownTex[2] = {};
+LONGLONG g_shownQpc[2] = {};
+uint32_t g_shownCount[2] = {};
 
 void DropEye(EyeTex &e) { e = EyeTex(); }
 
@@ -145,6 +155,7 @@ void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int si
     e.picW = geo.outW;
     e.picH = geo.outH;
     e.side = side;
+    e.reserved = g_shownCount[eye];
     g_round.eyes |= 1u << eye;
     if (live) g_round.gazeLive = 1;
 }
@@ -158,6 +169,12 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
     const bool both = ts->src.ArraySize == 2;   // an array of the two eyes
     if (!g_sinceQpc) g_sinceQpc = now;
     const int eye = side == 1 ? 1 : 0;
+    for (int e = 0; e < 2; ++e) {   // another texture than the last one drawn for the eye: the game's next frame
+        if (!(side >= 0 ? e == eye : both) || g_shownTex[e] == ts) continue;
+        g_shownTex[e] = ts;
+        g_shownQpc[e] = now;
+        if (!++g_shownCount[e]) g_shownCount[e] = 1;
+    }
     const LONGLONG firstSeen = g_drawQpc[g_firstEye];   // the first eye's last draw before this one
     if (side >= 0) {
         if (g_drawQpc[1 - eye] > g_drawQpc[eye]) {   // the other eye was drawn since: this eye's turn starts
@@ -200,6 +217,10 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         g_round = VuCapture();
         g_round.round = ++g_rounds;
         g_round.qpc = now;
+        // how long the frame it shows had been on show (of the eye it starts with)
+        const int e = both && side < 0 ? 0 : eye;
+        const LONGLONG us = g_shownQpc[e] ? (now - g_shownQpc[e]) * 1000000 / f : -1;
+        g_round.reserved = us < 0 ? 0 : (int32_t)(us > 2000000000 ? 2000000000 : us) + 1;
     }
     if (both && side < 0) {
         TakeEye(ctx, ts, 0, 0, 0);
@@ -219,6 +240,7 @@ void CaptureTick(LONGLONG now)
         DropEye(g_eye[1]);
         g_lastQpc = 0;
         g_drawQpc[0] = g_drawQpc[1] = g_pause[0] = g_pause[1] = g_sinceQpc = 0;
+        g_shownTex[0] = g_shownTex[1] = nullptr;   // (the counts go on: the app tells a new count from an old one by its going back)
         g_firstEye = 0;
         if (g_loggedOn) LOGI("translate: off");
         g_loggedOn = g_loggedFail = g_loggedIdle = false;

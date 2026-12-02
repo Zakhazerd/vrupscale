@@ -10,6 +10,12 @@
 # the stub (CC, as build.sh) and Python 3 (PYTHON). FACTOR=1.3 upscales the scene (default 1.0),
 # SECONDS_ON=n the length (default 36), VRUPSCALE_TEST_DEFERRED=1 draws through command lists,
 # HEAD="x y z yaw" puts the head elsewhere (metres, degrees to the left; default "0 1.6 0 0").
+# VRUPSCALE_TEST_TEXT_SCENE=unsteady shows signs that read differently from capture to capture;
+# VRUPSCALE_TEST_TEXT_SCENE=turning shows signs that stand still while the head swings (SWING="degrees
+# ms", default "8 2500"; a game frame every FRAME_MS, default 45): the labels must stand still too,
+# placed with the pose each captured frame was rendered with. RECORDS=late: the stub hands out a
+# frame's record a frame late. POSE=guess|after|counted|before: [translate] poseFrame.
+# SET="section.key=value;..." adds settings to the run's settings file (upscale.mode=fsr).
 set -u
 . "$(dirname "$0")/common.sh"
 [ $# -ge 2 ] || { sed -n '2,12p' "$0"; exit 2; }
@@ -26,6 +32,15 @@ LEN=${SECONDS_ON:-36}
 HEAD=${HEAD:-0 1.6 0 0}
 APP=$VU_ROOT/build/vrupscale.exe
 [ -f "$APP" ] || { echo "no $APP: run build.sh first" >&2; exit 1; }
+# the stub's head: still, but for the turning scene, where it swings as the scene's does (by the clock)
+export STUB_TURN=0
+unset STUB_SWING STUB_RECORDS_LATE
+if [ "${VRUPSCALE_TEST_TEXT_SCENE:-}" = turning ]; then
+  grep -q STUB_SWING "$VU_ROOT/test/stub/openvr_stub.c" || { echo "the turning scene needs the stub's swinging head (STUB_SWING), which test/stub/openvr_stub.c doesn't have"; exit 2; }
+  export STUB_SWING="${SWING:-8 2500}" STUB_FRAME_MS="${FRAME_MS:-45}"
+  [ "${RECORDS:-}" = late ] && export STUB_RECORDS_LATE=1
+fi
+POSESET=${POSE:+;translate.poseFrame=$POSE}${SET:+;$SET}
 D=$2
 ab_prepare "$1" "$D"
 D=$(cd "$D" && pwd)
@@ -40,7 +55,7 @@ $PYTHON "$VU_ROOT/test/fake_deepl.py" $PORT "$(ab_winpath "$D")\\deepl.log" &
 DEEPL=$!
 
 export VRUPSCALE_CONTROL="$CH" VRUPSCALE_TEST_SERVE=$LEN VRUPSCALE_TEST_SERVE_TEXT=1
-export VRUPSCALE_TEST_SERVE_SET="upscale.upscaleFactor=$FACTOR;translate.enabled=1;translate.source=en-US;translate.target=ja;translate.deeplKey=$KEY;translate.captureSize=1024;app.checkUpdates=0;app.manageResolution=0"
+export VRUPSCALE_TEST_SERVE_SET="upscale.upscaleFactor=$FACTOR;translate.enabled=1;translate.source=en-US;translate.target=ja;translate.deeplKey=$KEY;translate.captureSize=1024;app.checkUpdates=0;app.manageResolution=0$POSESET"
 ab_exe "$D" 180 &
 COMP=$!
 i=0
@@ -69,4 +84,4 @@ if ! grep -q "app exit" "$D/out.txt"; then   # (only the test's own copy: never 
 fi
 wait $APPSH 2>/dev/null
 kill $DEEPL 2>/dev/null
-$PYTHON "$VU_ROOT/tools/ab/translate_check.py" "$D" "$KEY" $HEAD
+RECORDS="${RECORDS:-}" POSE="${POSE:-}" $PYTHON "$VU_ROOT/tools/ab/translate_check.py" "$D" "$KEY" $HEAD

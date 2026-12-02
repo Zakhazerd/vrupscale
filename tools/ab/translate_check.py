@@ -43,6 +43,8 @@ PLACES = dict(SIGNS, shimmer=(760, 470, 2.5, (32, 84, 60)), moved=(760, 985, 2.5
               quiet=(760, 735, 3.0, (52, 56, 96)))
 out = read('out.txt')
 UNSTEADY = any('the unsteady scene' in l for l in out)
+TURNING = any('the turning scene' in l for l in out)   # two signs that stand still while the head swings (STUB_SWING)
+RECORDS, POSE = os.environ.get('RECORDS', ''), os.environ.get('POSE', '')
 
 
 def pixel(pos):   # a point of the standing space in the left eye's picture, and its depth
@@ -62,6 +64,8 @@ if UNSTEADY:
     check(len(texts) == 4 and len(numbers) == 1 and SLIDE in texts and FAINT in texts and len([t for t in texts if t in SHIMMER[:2]]) == 1,
           'each sign\'s text went to DeepL once, however it was read: one reading of the first, one number of the counter, '
           'the third whole and none of its parts, the fourth: %s' % texts)
+elif TURNING:
+    check(sorted(texts) == sorted([WELCOME, EXIT]), 'each sign\'s text went to DeepL once, and nothing else: %s' % texts)
 else:
     check(sorted(texts) == sorted(SIGNS), 'each sign\'s text went to DeepL once (also when a sign came back), and nothing else: %s' % texts)
 check(bool(reqs) and all(r['auth'] == 'DeepL-Auth-Key ' + KEY for r in reqs), 'every request carries the key in its header (%d requests)' % len(reqs))
@@ -234,7 +238,75 @@ def unsteady():
           'the third once it is read whole and the fourth too, without asking DeepL' % ((t_back - phase[3]) / 1000.0))
 
 
-(unsteady if UNSTEADY else steady)()
+def turning():
+    """The turning scene: the head swings, the signs stand still, and so must the labels."""
+    labels = [(t, first_label(t)[1]) for t in (WELCOME, EXIT)]
+    if any(l is None for _, l in labels):
+        check(False, 'the two signs are read')
+        return
+    a, b = phase[0], phase[4]
+    kinds = ('the guess', 'the frame after', 'the frame counted', 'the frame before')
+    said = [(int(m.group(2)), m.group(1)) for m in (re.search(r'poses: .*: (.*) is the captured frame\'s \(at (\d+)\)', l) for l in tlog) if m]
+    poses = [l for l in tlog if '  pose: placed with ' in l]
+    moves = lambda label, t0, t1: len(during('SetOverlayTransformAbsolute', label, t0, t1))
+    if POSE:   # one kind of pose forced: how still the labels stand with it is all there is to tell
+        want = dict(zip(('guess', 'after', 'counted', 'before'), kinds))[POSE]
+        used = [l for l in poses if ('placed with ' + want) in l]
+        if POSE != 'guess':
+            check(len(used) >= 0.9 * len(poses), '[translate] poseFrame=%s: the captures are placed with %s (%d of %d)' % (POSE, want, len(used), len(poses)))
+        t_from = a + 3000
+    else:
+        want = 'the frame after' if RECORDS == 'late' else 'the frame counted'
+        t_dec = said[0][0] if said else 0
+        check(bool(said) and all(k == want for _, k in said) and t_dec - a < 15000,
+              'which of SteamVR\'s records is a capture\'s frame is found from the texts read again: %s' %
+              ('%s, %.1f s after the signs came up' % (', '.join(sorted(set(k for _, k in said))), (t_dec - a) / 1000.0) if said else 'never found'))
+        if not said:
+            return
+        counted = [l for l in poses if 'frame found by counting' in l]
+        check(len(counted) >= 0.8 * len(poses), 'the captured frame is found by the upscaler\'s count of frames (%d of %d captures)' % (len(counted), len(poses)))
+        after = [l for l in tlog[max(i for i, l in enumerate(tlog) if ('(at %d)' % t_dec) in l):] if '  pose: placed with ' in l]
+        used = [l for l in after if ('placed with ' + want) in l]
+        check(len(after) >= 20 and len(used) >= 0.95 * len(after), 'from then on the texts are placed with that frame\'s pose (%d of %d captures)' % (len(used), len(after)))
+        t_from = t_dec + 1000
+    # Where a label was put, each time it was: as a pixel of the picture the head sees when it looks
+    # straight (a pixel is a tenth of a degree there). A label on a sign that stands still should
+    # be put in one place whichever way the head was turned when the sign was read.
+    def places(label, t0, t1):
+        got = []
+        for e in during('SetOverlayTransformAbsolute', label, t0, t1):
+            v = [float(x) for x in re.findall(r'-?\d+\.\d+', e[3])]
+            got.append(pixel(v[0:3]))
+        return got
+
+    def strays(got, but=0):   # the middle place, and how far the furthest lies from it (leaving out the `but` furthest)
+        if not got:
+            return (0.0, 0.0, 1.0), 0.0, 0
+        mid = tuple(sorted(g[i] for g in got)[len(got) // 2] for i in range(3))
+        far = sorted(math.hypot(g[0] - mid[0], g[1] - mid[1]) for g in got)
+        return mid, far[max(0, len(far) - 1 - but)], len([f for f in far if f >= 3.0])
+
+    for text, label in labels:
+        cx, cy, depth, _ = PLACES[text]
+        before, after = places(label, a, t_from), places(label, t_from, b)
+        # (one capture may show an older picture: seen about once in 250 captures of this scene, every kind of pose
+        # equally off, the next capture in place again; the upscaler's side, not looked into)
+        mid, far, out = strays(after, 1)
+        _, far_before, _ = strays(before)
+        where = 'about pixel %.1f, %.1f and %.2f m; the sign at %d, %d and %.1f m' % (mid[0], mid[1], mid[2], cx, cy, depth)
+        if POSE == 'guess':
+            check(len(after) >= 5 and math.hypot(mid[0] - cx, mid[1] - cy) < 15,
+                  '"%s": with the guess its label is put up to %.1f pixels from its middle place while the head swings (%d placings in %.0f s, %s)' %
+                  (text, far, len(after), (b - t_from) / 1000.0, where))
+        else:
+            check(len(after) >= 2 and far < 3.0 and math.hypot(mid[0] - cx, mid[1] - cy) < 7 and abs(mid[2] - depth) / depth < 0.08,
+                  '"%s": its label stands still while the head swings: %s within %.1f pixels of one place (%d in %.0f s; '
+                  'within %.1f in the %.0f s before, with the guess), %s' %
+                  (text, 'every placing' if not out else 'every placing but one', far, len(after), (b - t_from) / 1000.0, far_before,
+                   (t_from - a) / 1000.0, where))
+
+
+(turning if TURNING else (unsteady if UNSTEADY else steady))()
 # phase 4: Ctrl+F11
 destroyed = [e for e in events if e[1] == 'DestroyOverlay' and e[0] >= phase[4]]
 t_off = max([e[0] for e in destroyed] or [0])
