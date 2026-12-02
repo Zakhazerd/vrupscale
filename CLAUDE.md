@@ -2,7 +2,7 @@
 
 vrupscale upscales VR eye images inside SteamVR's compositor. It has two parts:
 - **`dxgi.dll`:** a proxy DLL that sits next to `vrcompositor.exe` in `SteamVR\bin\win64`. It hooks D3D11 and replaces each eye texture the compositor samples with an upscaled "proxy". There are three modes: Temporal (TAAU with motion estimated from colour alone; the game supplies no motion vectors), FSR 1 and bilinear.
-- **`vrupscale.exe`:** the control app. It installs the DLL, changes settings live over shared memory, sets VRChat's SteamVR resolution and updates itself from GitHub releases. It also translates text in view (see "Open: Translation"), from pictures the DLL hands it.
+- **`vrupscale.exe`:** the control app. It installs the DLL, changes settings live over shared memory, sets VRChat's SteamVR resolution and updates itself from GitHub releases. It also translates text in view (see "Open: Translation"), from pictures the DLL hands it, and captions what people say in VRChat (see "Open: speech captions").
 
 The README covers user-facing behaviour, every setting and the build. This file holds what the README doesn't: the working rules, the build on Windows, the code map, and the work in progress.
 
@@ -24,7 +24,7 @@ The `u1` variant in `tools/ab/run.sh` uses these settings.
   - Patching SteamVR's own shaders or compositor internals beyond the D3D11 hooks we have. That was ruled out.
   - Anything loaded into VRChat's process. EAC protects it; vrupscale only ever touches `vrcompositor.exe`.
 - **Licences.** Ported code keeps its licence: `third_party/ffx/LICENSE*.txt`, shipped in `LICENSES/` by `tools/package.sh`. Most of AMD's FidelityFX SDK 2.x is under a binary-only licence. Its `Kits/FidelityFX/docs/license.md` lists the files that are MIT, so check that list before porting anything else from it.
-- **Translation's network use.** The owner chose DeepL, with a key of their own (2026-11-18). The recognised texts go there and nothing else goes anywhere: no pictures, no other service, no telemetry. Ask the owner before adding a provider or sending anything more. Never put a real key in a test, a log or a commit; tests use `test/fake_deepl.py` on 127.0.0.1.
+- **Translation's network use.** The owner chose DeepL, with a key of their own (2026-11-18). The recognised texts go there and nothing else goes anywhere: no pictures, no other service, no telemetry. Ask the owner before adding a provider or sending anything more. Never put a real key in a test, a log or a commit; tests use `test/fake_deepl.py` on 127.0.0.1. Speech captions (the owner's choice of 2026-12-01) send the sentences heard to DeepL the same way; the sound itself stays on the PC, with NVIDIA's speech runtime run locally and reachable from this PC only. The app downloads none of that runtime or its models: ask before it does.
 - **Working with the owner.** No flattery. Don't ask them for what you can work out or look up. Report when something is done rather than sending progress updates. Give a plain account of what was measured and what wasn't.
 
 ## Writing for users
@@ -100,6 +100,7 @@ sh tools/shaders.sh           # after shader edits (runs Microsoft's compiler un
 | `cmp.py <dirA>[:tag] <dirB>[:tag] [-v]` | Compares two runs per variant: IDENTICAL, or the differing values and PSNR. Exits 0 only if everything is identical. On Windows run it as `python tools/ab/cmp.py`. |
 | `quality.sh <dll> <dir> ["extra settings"]` | The quality table: FSR 1 vs temporal against ground truth per region (background, grating, trail, object, whole, steadiness), plus flow error against the true motion. `MOTION=40` is fast and `100` very fast and jerky. `W=1000 H=1100 FACTOR=1.0 FRAMES=16` is closer to a headset. `FULL=1` adds all the quality checks. |
 | `translate.sh <dll> <dir>` | Translation end to end, Windows only (it needs Windows' English OCR): the harness shows signs with text in stereo, `build/vrupscale.exe` reads them against the OpenVR stub and `test/fake_deepl.py`, and `translate_check.py` checks what was sent, drawn and placed: 26 checks. `VRUPSCALE_TEST_TEXT_SCENE=unsteady` in the environment shows the unsteady scene instead (four signs read differently, or not at all, from one capture to the next; each text must reach DeepL once and its label must stay): 20 checks. Options: `FACTOR=1.3`, `HEAD="x y z yaw"`, `VRUPSCALE_TEST_DEFERRED=1`. Needs `CC` for the stub and `python3`. Put `<dir>` on C: (the scratchpad): on F: the logs' writes stall for up to 1.5 s now and then, which fails its timing checks. It refuses to start (exit 2) while any vrupscale.exe is open: the app runs as one instance, so the test's copy would quit at once. If its copy doesn't close when asked, it kills that one by its Windows process id. (Until 2026-11-19 it ran anyway and killed every vrupscale.exe, which closed the owner's open app once.) |
+| `speech.sh <dir>` | Speech captions end to end, Windows only: a sound file stands in for VRChat's sound, `test/fake_speech.py` for the speech runtime (it "hears" a short conversation in it), `test/fake_deepl.py` for DeepL and the OpenVR stub for SteamVR; `speech_check.py` checks what the app sent, asked and showed: 19 checks. Needs `build/vrupscale.exe`, `CC` for the stub and `python3`; no model and no runtime. Put `<dir>` on C:. Like `translate.sh` it refuses to start while a vrupscale.exe is open. |
 
 **Standard check for a change meant to leave the picture alone** (refactors, speed-ups):
 
@@ -113,6 +114,7 @@ python3 tools/ab/cmp.py /tmp/ab_before /tmp/ab_after     # every variant: IDENTI
 Add variants that cover the code touched (v7/v10–v14 for FSR 1 mode, v9 for no command lists, v5/v6/v12/v14 for FXAA). Then run `selftest.sh` both ways.
 
 **On the owner's PC (real GPU):**
+- **Not while the owner is in VR.** Before anything that loads the CPU or GPU (benchmarks, the speech model, harness runs), check that `VRChat.exe`, `vrcompositor.exe` and `vrupscale.exe` are not running; VR gets started without notice. See "Open: speech captions" for the day this was learnt.
 - **Eye tracker:** Bigscreen's real `VRCFTMemmapData` gaze mapping exists whenever its eye tracking client runs. On the owner's PC that is always, since `BeyondHID.exe` (the Beyond driver) runs in the background. Since 2026-11-19 the harness sets `VRUPSCALE_GAZE_MAP` to a name of its own, and the DLL and the stand-in both use it, so the gaze test runs there too and never touches the real data. It still skips (with a note on the RESULT line) if that name is taken, which only happens if you point `VRUPSCALE_GAZE_MAP` at the real data. (Before 2026-11-18 the test wrote into the real mapping; from then until 2026-11-19 it skipped whenever Bigscreen's client ran.)
 - **GPU times:** `run.sh STATS=1` gives no usable times. The same pass varied up to 17× between identical runs, probably because its sparse frames let the GPU clock down. Use the sustained-load performance section instead: `VRUPSCALE_TEST_PERF_ONLY=1 sh tools/ab/selftest.sh build/dxgi.dll <dir>`, adding `VRUPSCALE_TEST_EXTRA=opticalFlow=fsr3` (or any other `[temporal]` lines) to time other settings. Its small passes repeat within about 0.005 ms. Accumulate and output still vary 2–4× between runs at 2756², so its "cheaper than" timing checks can fail from noise (one did, in one of six runs).
 
@@ -158,13 +160,17 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
   - `ocr.cpp`: Windows.Media.Ocr by vtable slot (MinGW-w64 has no header for it; the IDs and method orders come from Windows' metadata). One language per engine. An `Ocr` belongs to its thread.
   - `trcore.cpp`: the plain computation, all covered by `--test-translate`: words into blocks, what is worth translating, which readings are one text (`ReadingSimilarity`, `CarryNumbers`, `CutAtEdge`), pixel ↔ ray, distance from the two eyes (`StereoDepth`), a label's place and colours, its picture (GDI+).
   - `deepl.cpp`: DeepL's `/v2/translate` and `/v2/usage` over WinHTTP. `VRUPSCALE_DEEPL_URL` replaces the server, with one on 127.0.0.1 or localhost only.
-  - `main.cpp`: the Translation card (`IDC_TRANSLATE`, `IDC_TRKEY`, `IDC_TRCOPY`), `SyncTranslate` (the switch from the page, Ctrl+F11 mirrored from the DLL, Restore defaults), and `g_linkTr`, which keeps the lasting connection open while it is on.
+  - `main.cpp`: the Translation card (`IDC_TRANSLATE`, `IDC_TRKEY`, `IDC_TRCOPY`, and `IDC_SPEECH` for speech captions, whose switch is `[speech] enabled` and not part of the settings the DLL shares), `SyncTranslate` (the switch from the page, Ctrl+F11 mirrored from the DLL, Restore defaults), and `g_linkTr`, which keeps the lasting connection open while it is on.
+- Speech captions (see "Open: speech captions" for how they work):
+  - `sound.cpp`: one program's sound by Windows' process loopback, on a thread of its own. Its COM interfaces are declared in the file (an older MinGW-w64 has no header for them); `VuActivateOp` must stay outside the unnamed namespace, or GCC at -O2 drops the calls through it (the app crashed at the first capture until it was moved; -O1 hid it).
+  - `spcore.cpp`: the plain parts, all covered by `--test-speech`: the runtime's events, utterances into sentences (`SpeechText`), the bar's picture and place, 48 to 16 kHz.
+  - `speech.cpp`: the worker (the helper process, its socket over WinHTTP, the sound fed to it, sentences, the bar's overlay) and a DeepL thread of its own. `VRUPSCALE_SPEECH_URL` (a `ws://127.0.0.1:` address only) replaces the helper, `VRUPSCALE_SPEECH_WAV` the game's sound.
 - Testing it without SteamVR: build `test/stub/openvr_stub.c` (its header has the command), then run `vrupscale.exe --settings <test ini> --channel <name> --from-steamvr` with `VRUPSCALE_TEST_OPENVR` (the stub), `VRUPSCALE_TEST_STEAMVR_FLAG` (an existing file), `STUB_LOG`, `STUB_OVERLAY_EVENTS` (a laser script) and `STUB_DUMP_DIR` (the pictures sent) set. `Save()` rewrites the ini key by key on the window's thread: with a test ini on F: that took about 1.1 s, during which the page doesn't respond.
 
 `test/`:
 - `fake_compositor.cpp` and `temporal_tests.inc`: the harness. `DrawWindow` is a pass like SteamVR's VR View: an eye's texture over a window's whole target.
-- `stub/openvr_stub.c`: stands in for `openvr_api.dll`, including Translation's label overlays, the eyes (64 mm apart) and a head pose (`STUB_HEAD`). `stub/fakegaze.c`: stands in for Bigscreen's eye tracking client.
-- `capture_test.inc`: the DLL's captures (21 checks, in the self-test). `text_scene.inc`: signs with text in stereo for `translate.sh` (`VRUPSCALE_TEST_SERVE_TEXT=1`), and its unsteady scene (`VRUPSCALE_TEST_TEXT_SCENE=unsteady`). `fake_deepl.py`: DeepL's stand-in.
+- `stub/openvr_stub.c`: stands in for `openvr_api.dll`, including Translation's label overlays, the speech captions' bar, the eyes (64 mm apart) and a head pose (`STUB_HEAD`). `stub/playwav.c`: plays a sound file, as the program whose sound the app captures in a test by hand. `stub/fakegaze.c`: stands in for Bigscreen's eye tracking client.
+- `capture_test.inc`: the DLL's captures (21 checks, in the self-test). `text_scene.inc`: signs with text in stereo for `translate.sh` (`VRUPSCALE_TEST_SERVE_TEXT=1`), and its unsteady scene (`VRUPSCALE_TEST_TEXT_SCENE=unsteady`). `fake_deepl.py`: DeepL's stand-in. `fake_speech.py`: the speech runtime's (its realtime socket, a script of what it "hears").
 
 `tools/`:
 - `shaders.sh` and `compile_shaders.cpp`: build `shaders.bin`. `package.sh`: the release zip. `release_notes.py`: the release notes. `fonts.py`, `icon.py`: app assets.
@@ -290,7 +296,7 @@ Measured on the owner's PC (RTX 3090, 2026-11-18; `translate.sh` with its folder
 - `translate.sh`: 26 of 26 at factor 1.0, at 1.3 with the head at -0.4 1.2 0.5 turned -40°, with the head at 0.3 1.5 -0.2 turned 25°, and through command lists. Signs at 2 m and 4 m came out at 2.03–2.04 m and 3.98–4.03 m. A capture was in memory 38 ms after it was taken (30 of that is the wait), read in 9–10 ms (1024², English), distances in 1–2 ms.
 - OCR alone: 15–16 ms for a 1536² picture of English text. Japanese: not measured (no pack on this PC).
 - The DLL's cost on the compositor's thread (its stats line, the text scene at 64 fps): 1.9–2.0 ms per second in hooks with Translation on, 1.85–1.9 off; the longest call 0.04–0.18 ms either way, and 0.2 ms in the second it is switched on (the two textures are made then). GPU time per batch of upscale work: the same within its noise (1.2–1.7 ms). The copies' own GPU time was not isolated.
-- `--test-translate`: 25 checks then (30 now), all pass, including turned text (Windows reports the angle clockwise, and its boxes are in the upright picture).
+- `--test-translate`: 25 checks then (31 now), all pass, including turned text (Windows reports the angle clockwise, and its boxes are in the upright picture).
 
 The first try in the headset (2026-11-19, Japanese recognition installed, the owner's DeepL key, `dev` 3b13d88): it works, but one text went to DeepL many times. Nothing else was reported: not how the labels sit, hold still or read.
 
@@ -331,6 +337,54 @@ Follow-ups noticed, not done:
 - A short word's first label can take seconds, since Windows' OCR reads it in a quarter to two thirds of the pictures; a recogniser that reads short words would cure it (next item).
 - If Windows' OCR reads too little in real worlds, the next step, which the owner knows about, is a neural scene-text model (PaddleOCR on ONNX Runtime): a much bigger job.
 - Translations are kept in memory only. A file would save DeepL characters across runs, and would be a record of what was read (other people's chat boxes too): ask first.
+- No CHANGELOG entry yet: it goes in when this is released.
+
+## Open: speech captions (`dev`, not released, not tried in a headset, not tried with Japanese speech)
+
+The owner asked for it on 2026-12-01: captions of what people say, translated as they speak, with NVIDIA's new transcriber for several speakers if it fits. Chosen of the options put to them: VRChat's sound only; DeepL with their key; a caption bar that follows the view; and the download of NVIDIA's runtime and two models for a trial (about 880 MB, into the ignored `build\speech`).
+
+What NVIDIA has (read on 2026-12-01 from the model cards and the runtime's repository):
+- **The multi-person transcriber** is `nvidia/multitalker-parakeet-streaming-0.6b-v1`: English only, and only in NVIDIA's Python framework. Not usable for Japanese.
+- **`nvidia/nemotron-3.5-asr-streaming-0.6b`** (2026-06-04, OpenMDW-1.1): streaming speech to text in 40 language-locales, Japanese among them (its card: 11.5 to 13.9% of characters wrong on read Japanese, by how much delay it is allowed). One stream of text, no speakers.
+- **`nvidia/diar_streaming_sortformer_4spk-v2`** (CC-BY-4.0): tells up to four speakers apart, streaming.
+- **NeMo-Speech.cpp** (`github.com/NVIDIA/NeMo-Speech.cpp`, Apache-2.0, v0.3.0 of 2026-10-30): NVIDIA's own native runtime for these, with Windows archives. Its program `nemo-speech.exe serve` answers on a local port with a realtime WebSocket: 16-bit sound in, JSON events out (`...transcription.delta` pieces as they are spoken, `...transcription.completed` per utterance with each word's speaker).
+
+How it works:
+1. **Sound** (`sound.cpp`): Windows' process loopback of `VRChat.exe` (`[speech] program`), found in the list of running programs. No handle to VRChat is opened and nothing is loaded into it. 16 kHz mono straight from Windows.
+2. **The helper** (`speech.cpp`): the app finds `nemo-speech.exe` and the two `.gguf` models under `[speech] folder` (default: `speech` beside the app, else in the settings folder; the archives unpacked as they are) and starts `nemo-speech.exe serve` on 127.0.0.1 with a free port, a key made for the run (`NEMO_SPEECH_HTTP_API_KEY`), `--asr.backend.gpu -1 --asr.backend.threads 2`, endpointing on, `OMP_WAIT_POLICY=PASSIVE`, at below-normal priority, in a job object that ends it with the app. `NEMO_SPEECH_MODEL_DIR` points at the models' folder and the model paths are files that exist, so the runtime never fetches a model itself. It runs only while the switch is on, SteamVR runs, a DeepL key is set and VRChat runs (30 s longer, in case VRChat restarts).
+3. **Feeding it**: a tenth of a second per message. Time in which VRChat plays nothing is sent as silence (an utterance ends by the pause after it, `pauseMs` 600). After 4 s without a sample of 60 or more (of 32768) and nothing being said, nothing is sent until there is sound again; the 0.3 s before it go first.
+4. **Sentences** (`SpeechText` in `spcore.cpp`): a sentence goes to DeepL as soon as its full stop or question mark is heard, without waiting for the utterance's end; the rest at the end, split where another speaker takes over. A long utterance without a full stop is cut at a comma. Each sentence once per run (a cache); the two sentences before it go along as DeepL's `context`.
+5. **The bar** (`DrawCaptions`, `CaptionPlace`): one overlay (`zakhazerd.vrupscale.captions`), `SetOverlayTransformTrackedDeviceRelative` to the headset, 16 degrees under straight ahead, 40 degrees wide, 1.2 m away, its bottom edge fixed. 960 pixels wide, up to three rows; a speaker's sentences in a row share a line with a mark in that speaker's colour; a faint "…" while something is being said or translated. A caption stays 5 to 12 s by its length.
+
+Why a helper process, and why the CPU (measured on the owner's PC, 7800X3D and RTX 3090, 2026-12-01 and 02):
+- With VRChat and SteamVR running: the model transcribed a file 5.7 times faster than real time on the CPU, 4.2 times on the RTX 3090 through Vulkan (which VRChat was using).
+- Loaded into a process through the runtime's C interface (`nemo_speech_asr_c.dll`), it kept about 7 cores busy and has no setting for its threads (v0.3.0's `nemo_speech_asr_backend_config` holds only `gpu`; `OMP_NUM_THREADS` changes nothing). The runtime's own program has `--asr.backend.threads`.
+- As the helper, fed at the speed of speech, PC otherwise idle: 2 threads with speakers told apart 1.12 cores (1.47 without `OMP_WAIT_POLICY=PASSIVE`), without speakers 0.49 cores; 3 threads 1.18; 1 thread doesn't keep up (text up to 5.7 s late). Telling speakers apart less often (`--asr.diar.chunk` 12 or 25) saves nothing.
+- Text arrives 50 to 60 ms after its sound in the middle; with speakers 1 in 20 pieces 0.5 s late, the worst 0.85 s; without speakers all within 60 ms.
+- Memory 1.06 GB with speakers, 0.88 GB without. Ready 2 to 8 s after its start with the model in Windows' file cache.
+- Told the language (`ja-JP`), it gives no text for English speech; a code it doesn't know (`ja`) makes it tell the language itself. `SpeechLanguageCode` has the codes the model file names.
+
+Checked on that PC:
+- `vrupscale.exe --test-speech`: 26 checks. `tools/ab/speech.sh`: 19 of 19 (stand-ins for the runtime, DeepL and SteamVR, a sound file for VRChat). `translate.sh` 26 of 26 and the app's other self-tests as before; `--test-translate` has one check more (DeepL's context), 31.
+- With the real runtime and a spoken English conversation (Windows' two voices) as the sound file: every sentence heard after the model had loaded came out right, with the two voices in two colours; the helper ran at below-normal priority and was gone when the app closed.
+- The real capture: `test/stub/playwav.c` playing that conversation at -34 dB as `[speech] program=playwav.exe`. Samples arrived as played (peak 625 for 620), the program was found within 1.5 s and its closing noticed within a second, and the real runtime transcribed it.
+- The helper's connections while it ran: listening on 127.0.0.1 only, one connection, from the app. Killing the app ended the helper within 0.4 s.
+
+Not verified, in the order it matters:
+- **Japanese speech.** There was no Japanese sound on the PC (no Japanese voice in Windows, nothing downloaded for it). All speech tried was English from Windows' voices.
+- **VRChat's voices**: many at once, music under them, voices from far away. The model card's error rates are for read speech.
+- **The bar in a headset**: its place, size and readability, whether head-locked text is comfortable.
+- **The cost in VR**: frame times with the helper running next to VRChat.
+
+On 2026-12-01 the PC went down about eight minutes after speed tests that kept up to 7 cores busy, and once the GPU through Vulkan, while VRChat and SteamVR ran. Windows recorded an unexpected shutdown (Kernel-Power 41) and no blue screen; it has the same event 11 times in the 30 days before. Nothing shows that the tests caused it. Heavy tests are for when VRChat and SteamVR are closed (see Testing).
+
+Follow-ups noticed, not done:
+- **Getting the files.** The user has to download NVIDIA's archive and two models by hand. A button that fetches them (about 880 MB from GitHub and Hugging Face, with pinned SHA-256) needs the owner's OK: it is a new use of the network. Nothing of NVIDIA's is in the repository or the release, so `LICENSES/` is unchanged; shipping or fetching it would bring Apache-2.0 with its NOTICE, and the models' licences (OpenMDW-1.1, CC-BY-4.0).
+- **The README.** The owner has an uncommitted rewrite of README.md in the main checkout, so this work left it alone. A draft of the section is in `build\speech\README-speech-captions.md` (ignored); the app's status line and tooltip already point at the README.
+- No shortcut in VR (the DLL's Ctrl+F keys are all taken up to F11; one more needs the DLL and the control layout). The switch is on the page, in the dashboard too.
+- The runtime's GPU builds (Vulkan 21 MB, CUDA 485 MB) are not used. On a PC whose GPU has room they would take the CPU load away.
+- With `[speech] language=auto` the model tells the language, and what is already in the target language could be shown as it is, untranslated. Not built: everything heard goes to DeepL.
+- `tools/ab/translate.sh` and `speech.sh` read the app's Windows process id from `/proc/$!/winpid` right after starting it; in a subshell that can still be the shell's own id, so their "kill only the test's copy" fallback may miss. Seen with a scratch copy of the script, not with the scripts themselves.
 - No CHANGELOG entry yet: it goes in when this is released.
 
 ## History worth knowing
