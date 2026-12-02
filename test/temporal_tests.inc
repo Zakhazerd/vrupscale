@@ -2471,6 +2471,7 @@ static void RunAbDump(Gfx &g, const Sequence &mov, const char *iniBase, const ch
 
 #include "capture_test.inc"
 #include "depth_test.inc"
+#include "pose_test.inc"
 
 static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, bool sharedOk, bool qualityOnly)
 {
@@ -2498,6 +2499,10 @@ static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, 
     World world = MakeWorld(2200, 2000);
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "depth") == 0) {   // depth from alpha (tools/ab/depth.sh)
         RunDepthTest(g, world, tIniBase, reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
+        return;
+    }
+    if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "pose") == 0) {   // the 3D scene with head poses (tools/ab/pose.sh)
+        RunPoseTest(g, world, tIniBase, reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
         return;
     }
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "switch") == 0) {   // one test alone (while working on it)
