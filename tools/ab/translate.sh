@@ -14,7 +14,12 @@
 # VRUPSCALE_TEST_TEXT_SCENE=turning shows signs that stand still while the head swings (SWING="degrees
 # ms", default "8 2500"; a game frame every FRAME_MS, default 45): the labels must stand still too,
 # placed with the pose each captured frame was rendered with. RECORDS=late: the stub hands out a
-# frame's record a frame late. POSE=guess|after|counted|before: [translate] poseFrame.
+# frame's record a frame late. POSE=guess|after|counted|before|compositor: [translate] poseFrame.
+# CB=map (default; update, offset): the compositor's own record of each frame is in its distortion
+# shader's constant buffers at the eye draws, the DLL reads it at each capture and the app places the
+# texts with it; CB=0: no such buffers, and the app finds the frames' poses among SteamVR's records.
+# CB_LATE=1 (the turning scene): the buffers are a frame off, which the app must find out.
+# RAW="x y z yaw": the stub's raw tracking space, and the buffers' poses are in it.
 # ALPHA=1 (the first scene): depth in the pictures' alpha and [temporal] depth=alpha, with a right
 # eye's picture that tells the distances wrongly: the app must take them from the alpha.
 # SET="section.key=value;..." adds settings to the run's settings file (upscale.mode=fsr).
@@ -35,8 +40,10 @@ HEAD=${HEAD:-0 1.6 0 0}
 APP=$VU_ROOT/build/vrupscale.exe
 [ -f "$APP" ] || { echo "no $APP: run build.sh first" >&2; exit 1; }
 # the stub's head: still, but for the turning scene, where it swings as the scene's does (by the clock)
-export STUB_TURN=0
-unset STUB_SWING STUB_RECORDS_LATE
+export STUB_TURN=0 STUB_HEAD="$HEAD"
+export VRUPSCALE_TEST_TEXT_CB="${CB:-map}" VRUPSCALE_TEST_TEXT_CB_LATE="${CB_LATE:-0}"
+unset STUB_SWING STUB_RECORDS_LATE STUB_RAW
+[ -n "${RAW:-}" ] && export STUB_RAW="$RAW"
 if [ "${VRUPSCALE_TEST_TEXT_SCENE:-}" = turning ]; then
   grep -q STUB_SWING "$VU_ROOT/test/stub/openvr_stub.c" || { echo "the turning scene needs the stub's swinging head (STUB_SWING), which test/stub/openvr_stub.c doesn't have"; exit 2; }
   export STUB_SWING="${SWING:-8 2500}" STUB_FRAME_MS="${FRAME_MS:-45}"
@@ -74,7 +81,6 @@ grep -q "serving text" "$D/out.txt" 2>/dev/null || { echo "the compositor stand-
   export VRUPSCALE_TEST_OPENVR="$(ab_winpath "$D/openvr_stub.dll")" VRUPSCALE_TEST_STEAMVR_FLAG="$(ab_winpath "$D/steamvr.flag")"
   export STUB_LOG="$(ab_winpath "$D")\\stub.log" STUB_LOG_TIME=1 STUB_DUMP_DIR="$(ab_winpath "$D/pics")" STUB_QUIT_FILE="$(ab_winpath "$D")\\quit"
   export STUB_OVERLAY_HIDDEN=1 VRUPSCALE_DEEPL_URL="http://127.0.0.1:$PORT" VRUPSCALE_TRANSLATE_LOG="$(ab_winpath "$D")\\translate.log"
-  export STUB_HEAD="$HEAD"
   "$APP" --settings "$(ab_winpath "$D")\\vrupscale.ini" --channel "$CH" --from-steamvr &
   app=$!
   cat "/proc/$app/winpid" > "$D/app.pid" 2>/dev/null   # (its Windows process id, for the cleanup below)

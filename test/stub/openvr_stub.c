@@ -134,6 +134,8 @@ static void __stdcall AcknowledgeQuit(void) { Log("AcknowledgeQuit_Exiting"); }
 // STUB_HEAD ("x y z yaw": metres and degrees turned to the left; default 0 1.6 0 0), standing space.
 // STUB_SWING ("degrees ms") swings it that far to each side, once to and fro in that time, by the
 // clock (GetTickCount), so that a scene drawn by another program can swing with it (test/text_scene.inc).
+// STUB_RAW ("x y z yaw"): the raw tracking space is another than the standing one: a pose in it is that
+// matrix (as the head's) times the pose in the standing space. Without it the two are one.
 typedef struct { float m[3][4]; } Mat34;
 typedef struct { Mat34 m; float v[3], w[3]; int result; bool valid, connected; } Pose;
 // The head at a time (ms of GetTickCount); turn: degrees a second on top (GetFrameTiming's STUB_TURN).
@@ -166,7 +168,16 @@ static void __stdcall DevicePoses(int origin, float seconds, Pose *poses, uint32
     if (g_poses++ < 3) Log("GetDeviceToAbsoluteTrackingPose origin %d seconds %.3f count %u", origin, seconds, count);
     if (!count) return;
     memset(poses, 0, sizeof(Pose) * count);
-    poses[0].m = HeadAt((double)GetTickCount() + 1000.0 * seconds, 0, &poses[0].w[1]);   // (the same in every tracking space)
+    poses[0].m = HeadAt((double)GetTickCount() + 1000.0 * seconds, 0, &poses[0].w[1]);
+    char b[128];
+    float rx, ry, rz, ryaw;
+    if (origin == 2 && GetEnvironmentVariableA("STUB_RAW", b, sizeof(b)) && sscanf(b, "%f %f %f %f", &rx, &ry, &rz, &ryaw) == 4) {
+        const float c = (float)cos(ryaw * 0.01745329252), s = (float)sin(ryaw * 0.01745329252);
+        const Mat34 h = poses[0].m, r = { { { c, 0, s, rx }, { 0, 1, 0, ry }, { -s, 0, c, rz } } };
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j)
+                poses[0].m.m[i][j] = r.m[i][0] * h.m[0][j] + r.m[i][1] * h.m[1][j] + r.m[i][2] * h.m[2][j] + (j == 3 ? r.m[i][3] : 0);
+    }
     poses[0].result = 200;   // TrackingResult_Running_OK
     poses[0].valid = poses[0].connected = true;
 }

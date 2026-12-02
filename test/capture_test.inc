@@ -143,6 +143,7 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
     // does: a draw that doesn't tell which eye it shows must not give a picture (a texture per eye:
     // the right eye's was handed over as the left's, and the app put its labels 26 degrees off).
     bool sharedOk = true;
+    int posedWithout = 0;   // captures that carry a pose, with nothing at the draws to read one from
     for (int layout = 0; layout < 2 && sharedOk; ++layout) {
         for (int m = 0; m < 2 && sharedOk; ++m) {
             Ini(m == 0 ? "temporal" : "fsr", 1, 15.0f);
@@ -191,6 +192,7 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
                 ++rounds;
                 if (ev && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) ++signalled;
                 if (c.eyes == 3) ++stereo;
+                if (c.eye[0].poseValid || c.eye[1].poseValid) ++posedWithout;
                 bool where = c.eyes == 3;
                 for (int e = 0; e < 2 && where; ++e) {
                     const VuCaptureEye &ce = c.eye[e];
@@ -231,6 +233,79 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
     if (second && !sharedOk)
         printf("  skip the shared texture can't be opened from a second device here (0x%08lx): its pixels were not checked\n",
                (unsigned long)rd.hr);
+    CHECK(posedWithout == 0, "no capture carries a pose while the draws bind no record of the frame (%d did)", posedWithout);
+
+    // SteamVR's own record of each frame, in its distortion shader's constant buffers at the eye draws (temporal_tests.inc,
+    // CompBind): each eye's picture carries the pose of the frame it shows, from the second capture on (the first finds
+    // the buffers). With the default head model: the buffers are read for the captures alone.
+    {
+        Ini("temporal", 1, 15.0f);
+        ID3D11Texture2D *tex[2] = {};
+        ID3D11ShaderResourceView *v[2] = {};
+        for (int e = 0; e < 2; ++e) {
+            std::vector<Image> one = { mov.in[e][0] };
+            tex[e] = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, one, misc);
+            v[e] = MakeView(g, tex[e], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, -1);
+        }
+        const bool made = CompInit(g, 1);
+        int rounds = 0, posed = 0;
+        float worst = 0;
+        uint32_t last = 0;
+        {
+            VuCapture c = {};
+            ReadCapture(sh, c);
+            last = c.round;
+        }
+        const DWORD t0 = GetTickCount();
+        for (int i = 0; made && GetTickCount() - t0 < 1000; ++i) {
+            const int f = i % mov.frames;
+            const double a = 0.3 + 0.002 * i, ca = cos(a), sa = sin(a);
+            for (int e = 0; e < 2; ++e) {
+                const std::vector<uint8_t> b = Bytes(mov.in[e][f]);
+                g.ctx->UpdateSubresource(tex[e], 0, nullptr, b.data(), mov.in[e][f].w * 4, 0);
+                CompEye &ce = g_compEye[e];
+                const double Rm[9] = { ca, 0, sa, 0, 1, 0, -sa, 0, ca }, p[3] = { 0.4 + 0.064 * e + 0.001 * i, 1.5, -0.25 };
+                ce.valid = true;
+                ce.frameId = 700u + (uint32_t)i;
+                memcpy(ce.R, Rm, sizeof(Rm)); memcpy(ce.Rc, Rm, sizeof(Rm));
+                memcpy(ce.p, p, sizeof(p)); memcpy(ce.pc, p, sizeof(p));
+                ce.proj[0] = e ? -1.0 : -1.2; ce.proj[1] = e ? 1.2 : 1.0; ce.proj[2] = -1.1; ce.proj[3] = 1.05;
+            }
+            DrawWindow(g, win, v[1]);
+            DrawWindow(g, win, v[0]);
+            DrawEye(g, tgt, v[0], 0, nullptr, false);
+            DrawEye(g, tgt, v[1], 1, nullptr, false);
+            VuCapture c = {};
+            if (!ReadCapture(sh, c) || c.round == last) {
+                Sleep(4);
+                continue;
+            }
+            last = c.round;
+            if (++rounds >= 2) {
+                bool ok = c.eyes == 3;
+                for (int e = 0; e < 2 && ok; ++e) {
+                    const VuCaptureEye &ce = c.eye[e];
+                    const CompEye &want = g_compEye[e];
+                    ok = ce.poseValid == 1 && ce.poseFrame == want.frameId;
+                    for (int r = 0; r < 3 && ok; ++r) {
+                        for (int k = 0; k < 3; ++k) worst = std::max(worst, fabsf(ce.pose[r * 4 + k] - (float)want.R[r * 3 + k]));
+                        worst = std::max(worst, fabsf(ce.pose[r * 4 + 3] - (float)want.p[r]));
+                    }
+                }
+                if (ok && worst < 1e-4f) ++posed;
+            }
+            sh->captureAck = c.round;
+            Sleep(4);
+        }
+        CHECK(made && rounds >= 9 && posed == rounds - 1,
+              "the compositor's record of the frame at the eye draws: each eye's picture carries the pose its frame was rendered with, "
+              "from the second capture on (%d of %d, off by %.1g at most)", posed, rounds - 1, worst);
+        CompRelease();
+        g_compEye[0].valid = g_compEye[1].valid = false;
+        ClearAll(g);
+        for (int e = 0; e < 2; ++e) { SafeRelease(v[e]); SafeRelease(tex[e]); }
+        Settle(g);
+    }
 
     // the app stops taking them: one every two seconds; then off: the app is told, once
     {

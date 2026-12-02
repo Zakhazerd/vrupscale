@@ -8,11 +8,17 @@
 // capture is all that happens here: nothing is read back, and the picture the compositor shows is not
 // touched.
 //
-// Which game frame a capture shows: a game hands the compositor another texture with every frame, so
-// each eye's frames are counted by the changes of the texture drawn for it. A capture carries the
-// count (VuCaptureEye::reserved; 0 from a DLL before this) and how long that frame had been on show
-// (VuCapture::reserved: microseconds + 1), and the app finds SteamVR's record of that frame by them:
-// the pose the game rendered it with (app/trcore.h, FramePoses).
+// Which game frame a capture shows, and the pose the game rendered it with (the app places the texts
+// it reads with that pose). Two ways:
+//   - SteamVR's own record of the frame, which its distortion shader reads at the very draw the
+//     picture is taken at (compositor.cpp, CompositorPoseAtDraw): the eye's pose goes out with the
+//     picture (VuCaptureEye::pose). The buffers are watched while Translation is on, also when
+//     [temporal] headModel isn't pose. A draw's buffers are known from the first read on, and what
+//     SteamVR writes into them from then on: the first eye of the first capture has no pose.
+//   - Where that can't be read: a game hands the compositor another texture with every frame, so
+//     each eye's frames are counted by the changes of the texture drawn for it. A capture carries the
+//     count (VuCaptureEye::shown) and how long that frame had been on show (VuCapture::shownUs), and
+//     the app finds SteamVR's record of that frame by them (app/trcore.h, FramePoses).
 #include "internal.h"
 #include "control_shared.h"
 
@@ -39,6 +45,8 @@ LONGLONG g_openQpc = 0;        // when it was started
 LONGLONG g_lastQpc = 0;        // ... the same, kept once it is done (0: none since Translate went on)
 uint32_t g_rounds = 0;
 bool g_loggedOn = false, g_loggedFail = false, g_loggedIdle = false;
+int g_loggedPose = 0;          // what the log has said of the frames' poses: 1 read, 2 not read
+uint32_t g_poseless = 0;       // captures in a row without a pose from the compositor
 // Which eye the compositor draws first in a frame: the one that follows the longer pause. A capture
 // starts with that eye, so that its two eyes are of one frame.
 LONGLONG g_drawQpc[2] = {};    // each eye's last draw
@@ -96,7 +104,21 @@ ID3D11Texture2D *EnsureEye(int i, ID3D11Device *dev, UINT w, UINT h, DXGI_FORMAT
 void Publish()
 {
     g_open = false;
-    if (g_round.eyes) ControlPublishCapture(g_round);
+    if (!g_round.eyes) return;
+    // (said once each way: whether the pictures carry their frame's pose)
+    const VuCaptureEye *posed = (g_round.eyes & 1) && g_round.eye[0].poseValid ? &g_round.eye[0] :
+                                ((g_round.eyes & 2) && g_round.eye[1].poseValid ? &g_round.eye[1] : nullptr);
+    g_poseless = posed ? 0 : g_poseless + 1;
+    if (posed && g_loggedPose != 1) {
+        g_loggedPose = 1;
+        LOGI("translate: the pictures carry the pose their frame was rendered with, from the compositor's own record "
+             "(capture %u: SteamVR's frame %u)", g_round.round, posed->poseFrame);
+    } else if (!posed && g_poseless == 12 && g_loggedPose != 2) {
+        g_loggedPose = 2;
+        LOGI("translate: the compositor's record of the frames isn't read (the 'compositor poses' lines say why): the app "
+             "finds each picture's pose among SteamVR's frame records itself");
+    }
+    ControlPublishCapture(g_round);
 }
 
 // Straight ahead in an eye's picture (0..1 from the top left), from the projection SteamVR reports
@@ -155,7 +177,17 @@ void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int si
     e.picW = geo.outW;
     e.picH = geo.outH;
     e.side = side;
-    e.reserved = g_shownCount[eye];
+    e.shown = g_shownCount[eye];
+    if (side >= 0) {   // SteamVR's own record of the frame this draw shows: the eye's pose the game rendered it with
+        Ref<ID3D11DeviceContext1> ctx1;
+        ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)ctx1.Put());
+        CompPose cp;
+        if (CompositorPoseAtDraw(ctx, ctx1.Get(), side, cp) && cp.valid) {
+            e.poseValid = 1;
+            e.poseFrame = cp.frameId;
+            memcpy(e.pose, cp.render, sizeof(e.pose));
+        }
+    }
     g_round.eyes |= 1u << eye;
     if (live) g_round.gazeLive = 1;
 }
@@ -220,7 +252,7 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         // how long the frame it shows had been on show (of the eye it starts with)
         const int e = both && side < 0 ? 0 : eye;
         const LONGLONG us = g_shownQpc[e] ? (now - g_shownQpc[e]) * 1000000 / f : -1;
-        g_round.reserved = us < 0 ? 0 : (int32_t)(us > 2000000000 ? 2000000000 : us) + 1;
+        g_round.shownUs = us < 0 ? 0 : (int32_t)(us > 2000000000 ? 2000000000 : us) + 1;
     }
     if (both && side < 0) {
         TakeEye(ctx, ts, 0, 0, 0);
@@ -244,6 +276,8 @@ void CaptureTick(LONGLONG now)
         g_firstEye = 0;
         if (g_loggedOn) LOGI("translate: off");
         g_loggedOn = g_loggedFail = g_loggedIdle = false;
+        g_loggedPose = 0;
+        g_poseless = 0;
         VuCapture none = {};
         none.round = ++g_rounds;   // (tells the app the textures are gone)
         ControlPublishCapture(none);

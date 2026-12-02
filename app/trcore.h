@@ -170,9 +170,15 @@ struct FrameEntry {
 //     the poses are for: a text read again while the head turns stays where it was in the world
 //     with the right pose and jumps with a wrong one (Evidence).
 //   - Which tracking space the poses are in (Space).
+//
+// One more kind of pose comes with the capture itself where the DLL can read it (kComp): SteamVR's
+// compositor's own record of the frame its draw shows, read at the draw the picture was taken at
+// (src/compositor.cpp). That is the frame's pose by how it is read, so it is used first (Use), and the
+// records above are what is used when it isn't there. The readings judge it like the others: it is
+// left aside only once they make sure that it doesn't keep texts still (CompositorHolds).
 class FramePoses {
 public:
-    enum { kGuess = 0, kNewer = 1, kBase = 2, kOlder = 3, kKinds = 4 };
+    enum { kGuess = 0, kNewer = 1, kBase = 2, kOlder = 3, kComp = 4, kKinds = 5 };
     static const wchar_t *KindName(int kind);
 
     void Reset();
@@ -191,8 +197,9 @@ public:
 
     // Which tracking space the records' poses are in: 0 the standing space, 1 the raw one, 2 the
     // seated one. now[]: the head's pose at one moment in those three (valid[]: which were had).
-    // The space in which the records lie nearest the head, over the last captures.
-    int Space(const M34 &pose, const M34 now[3], const bool valid[3]);
+    // The space in which the records lie nearest the head, over the last captures. which: 0 SteamVR's
+    // frame records, 1 the compositor's own (each is kept track of by itself).
+    int Space(const M34 &pose, const M34 now[3], const bool valid[3], int which = 0);
     static M34 ToStanding(const M34 &pose, const M34 now[3], int space);
 
     // A text read at two captures running: how far apart (radians, as seen from the head) the two
@@ -202,6 +209,11 @@ public:
     int Decided() const { return decided_; }      // the kind that keeps texts still, -1 while that is not known
     float Rms(int kind, float *weight = nullptr) const;   // radians, over the readings that counted
     float Still(int kind) const;                  // the share of those in which the kind kept the text still
+    // False once the readings make sure that the compositor's record doesn't keep texts still.
+    bool CompositorHolds() const { return !compOff_; }
+    // The kind a capture's texts are placed with, of those it has: the one forced (0 or more), else
+    // the compositor's record while it holds, else the record found (Decided), else the guess.
+    int Use(const bool has[kKinds], int forced = -1) const;
 
 private:
     struct Rec {
@@ -214,9 +226,10 @@ private:
     uint32_t lastShown_ = 0;
     long long base_ = -1;
     bool counted_ = false, changing_ = false;
-    float spaceCost_[3] = { 0, 0, 0 };
-    double sum2_[kKinds] = { 0, 0, 0, 0 }, weight_[kKinds] = { 0, 0, 0, 0 }, good_[kKinds] = { 0, 0, 0, 0 };
+    float spaceCost_[2][3] = {};
+    double sum2_[kKinds] = {}, weight_[kKinds] = {}, good_[kKinds] = {};
     int decided_ = -1;
+    bool compOff_ = false;
 };
 
 // ---- colours and the label's picture ------------------------------------------------------------

@@ -12,7 +12,7 @@
 // Appended to the channel's name: an auto-reset event the DLL sets for every new capture (VuCapture).
 #define VU_CAPTURE_EVENT_SUFFIX L".capture"
 
-enum : uint32_t { kVuMagic = 0x31505556u /* "VUP1" */, kVuLayout = 6, kVuMaxTex = 16, kVuMaxStreams = 6,
+enum : uint32_t { kVuMagic = 0x31505556u /* "VUP1" */, kVuLayout = 7, kVuMaxTex = 16, kVuMaxStreams = 6,
                   kVuMaxExclude = 16, kVuEvents = 8 };
 
 enum : int32_t { kVuModeTemporal = 0, kVuModeFsr = 1, kVuModeBilinear = 2 };
@@ -184,6 +184,11 @@ typedef struct VuStatus {
 // the gaze while eye tracking is live, else on straight ahead. The copy is queued when the capture is
 // published and runs with the compositor's frame, so a reader waits a frame or two (kVuCaptureSettleMs)
 // before it copies the texture, and checks afterwards that `round` is still the same.
+//
+// Which game frame a picture shows, for the pose its texts are placed with (app/trcore.h, FramePoses): the
+// DLL counts each eye's game frames (`shown`, `shownUs`), by which the app finds SteamVR's record of the
+// frame; and where the DLL can read SteamVR's own record of the frame at the draw the picture is taken at
+// (src/compositor.cpp), the picture carries the eye's pose itself (`pose`; layout 7).
 enum : uint32_t { kVuCaptureSettleMs = 30 };
 typedef struct VuCaptureEye {
     uint64_t handle;                  // the shared texture; 0 = none
@@ -193,6 +198,12 @@ typedef struct VuCaptureEye {
     uint32_t cropX, cropY;            // where that part is in the texture the compositor shows
     uint32_t picX, picY, picW, picH;  // the eye's whole picture in that texture
     int32_t side;                     // 0 left eye, 1 right, -1 not known
+    uint32_t shown;                   // counts the game frames the compositor has shown for this eye (the texture
+                                      // drawn for it changing); 0: not counted
+    uint32_t poseFrame;               // with poseValid: SteamVR's id of the game frame the picture shows
+    float pose[12];                   // ... and the eye's pose the game rendered that frame with: the compositor's
+                                      // tracking space from the eye (rows of 4, as HmdMatrix34_t)
+    uint32_t poseValid;               // 1: the DLL read them from the compositor at this picture's draw
     uint32_t reserved;
 } VuCaptureEye;
 
@@ -201,7 +212,8 @@ typedef struct VuCapture {
     uint32_t eyes;                    // bit i: eye[i] was taken in this round (both, from the same frame, or one)
     int64_t qpc;                      // QueryPerformanceCounter when it was taken
     int32_t gazeLive;                 // centred on the gaze (else straight ahead)
-    int32_t reserved;
+    int32_t shownUs;                  // how long the frame it shows had been on show when it was taken, microseconds
+                                      // + 1 (of the eye it started with); 0: not known
     VuCaptureEye eye[2];              // [0] the left eye (or the only one known), [1] the right
 } VuCapture;
 

@@ -46,6 +46,12 @@ UNSTEADY = any('the unsteady scene' in l for l in out)
 TURNING = any('the turning scene' in l for l in out)   # two signs that stand still while the head swings (STUB_SWING)
 ALPHA = any('depth in the alpha' in l for l in out)    # depth in the pictures' alpha, and a right eye that misleads
 RECORDS, POSE = os.environ.get('RECORDS', ''), os.environ.get('POSE', '')
+# the compositor's own record of each frame in the scene (text_scene.inc, VRUPSCALE_TEST_TEXT_CB): how its buffers are
+# written ('' none), a frame off, in the stub's raw tracking space
+serving = ' '.join(l for l in out if 'serving text' in l)
+CB = (re.search(r"the compositor's records: (map|update|offset)", serving) or [None, ''])[1]
+CB_LATE, RAW = 'a frame off' in serving, 'in the raw space' in serving
+OWN = "placed with the compositor's record"
 
 
 def pixel(pos):   # a point of the standing space in the left eye's picture, and its depth
@@ -150,6 +156,22 @@ def picture(text, label, a, b):
     return False, 'no such picture among %s' % pics
 
 
+def own_records(least):
+    """The scene has the compositor's own record of each frame: the captures' texts are placed with it."""
+    poses = [l for l in tlog if '  pose: placed with ' in l]
+    if not CB or POSE or CB_LATE:
+        return
+    rest = poses[2:]   # (the first capture finds the buffers; what is written into them is known from then on)
+    used = [l for l in rest if OWN in l]
+    check(len(rest) >= least and len(used) >= 0.95 * len(rest) and not any('left aside' in l for l in tlog),
+          'the captures\' texts are placed with the compositor\'s own record of their frame, read by the DLL at the capture\'s draw '
+          '(%d of %d captures; buffers written by %s)' % (len(used), len(rest), CB))
+    if RAW:
+        there = [l for l in used if "the compositor's in the raw space" in l]
+        check(len(there) >= len(used) - 1 and len(used) > 0,
+              'the compositor\'s records are found to be in the raw tracking space and brought to the standing one (%d of %d)' % (len(there), len(used)))
+
+
 def first_label(text, index=0):
     found = [n for n in news if n[0] == text]
     return found[index] if len(found) > index else (text, None, 0, False)
@@ -163,6 +185,7 @@ def steady():
               'can\'t be (%d readings)' % (WELCOME in by_alpha, len(wrong)))
     else:
         check(not by_alpha, 'no distance is taken from the pictures\' alpha, which holds no depth')
+    own_records(40)
     # phase 0 and 1: the signs are read, their distance told, their labels placed and drawn
     for text, a, b in ((WELCOME, phase[0], phase[2]), (FEED, phase[0], phase[1]), (EXIT, phase[1], phase[2])):
         _, label, got, known = first_label(text)
@@ -202,6 +225,7 @@ def steady():
 
 def unsteady():
     """The unsteady scene: three signs read differently from one capture to the next."""
+    own_records(40)
     shimmer = [n for n in news if n[0] in SHIMMER]
     counter = [n for n in news if re.fullmatch(r'Visitors today \d+', n[0])]
     slide = [n for n in news if n[0] == SLIDE]
@@ -257,17 +281,29 @@ def turning():
         check(False, 'the two signs are read')
         return
     a, b = phase[0], phase[4]
-    kinds = ('the guess', 'the frame after', 'the frame counted', 'the frame before')
-    said = [(int(m.group(2)), m.group(1)) for m in (re.search(r'poses: .*: (.*) is the captured frame\'s \(at (\d+)\)', l) for l in tlog) if m]
+    kinds = ('the guess', 'the frame after', 'the frame counted', 'the frame before', 'the compositor\'s record')
+    said = [(int(m.group(2)), m.group(1)) for m in (re.search(r'poses: .*: (the frame \w+) is the captured frame\'s \(at (\d+)\)', l) for l in tlog) if m]
     poses = [l for l in tlog if '  pose: placed with ' in l]
     moves = lambda label, t0, t1: len(during('SetOverlayTransformAbsolute', label, t0, t1))
     if POSE:   # one kind of pose forced: how still the labels stand with it is all there is to tell
-        want = dict(zip(('guess', 'after', 'counted', 'before'), kinds))[POSE]
+        want = dict(zip(('guess', 'after', 'counted', 'before', 'compositor'), kinds))[POSE]
         used = [l for l in poses if ('placed with ' + want) in l]
         if POSE != 'guess':
             check(len(used) >= 0.9 * len(poses), '[translate] poseFrame=%s: the captures are placed with %s (%d of %d)' % (POSE, want, len(used), len(poses)))
         t_from = a + 3000
+    elif CB and not CB_LATE:   # the compositor's own record comes with each capture: nothing has to be found out
+        own_records(40)
+        t_from = a + 2000
     else:
+        t_aside = 0
+        if CB_LATE:   # the compositor's record is a frame off: the texts read again must show it
+            aside = [int(m.group(1)) for m in (re.search(r'poses: the compositor\'s record kept .* left aside \(at (\d+)\)', l) for l in tlog) if m]
+            t_aside = aside[0] if aside else 0
+            check(bool(aside) and t_aside - a < 15000,
+                  'a compositor\'s record that is a frame off is found out by the texts read again, and left aside (%s)' %
+                  ('%.1f s after the signs came up' % ((t_aside - a) / 1000.0) if aside else 'never'))
+            if not aside:
+                return
         want = 'the frame after' if RECORDS == 'late' else 'the frame counted'
         t_dec = said[0][0] if said else 0
         check(bool(said) and all(k == want for _, k in said) and t_dec - a < 15000,
@@ -277,6 +313,7 @@ def turning():
             return
         counted = [l for l in poses if 'frame found by counting' in l]
         check(len(counted) >= 0.8 * len(poses), 'the captured frame is found by the upscaler\'s count of frames (%d of %d captures)' % (len(counted), len(poses)))
+        t_dec = max(t_dec, t_aside)
         after = [l for l in tlog[max(i for i, l in enumerate(tlog) if ('(at %d)' % t_dec) in l):] if '  pose: placed with ' in l]
         used = [l for l in after if ('placed with ' + want) in l]
         check(len(after) >= 20 and len(used) >= 0.95 * len(after), 'from then on the texts are placed with that frame\'s pose (%d of %d captures)' % (len(used), len(after)))
@@ -313,7 +350,7 @@ def turning():
         else:
             check(len(after) >= 2 and far < 3.0 and math.hypot(mid[0] - cx, mid[1] - cy) < 7 and abs(mid[2] - depth) / depth < 0.08,
                   '"%s": its label stands still while the head swings: %s within %.1f pixels of one place (%d in %.0f s; '
-                  'within %.1f in the %.0f s before, with the guess), %s' %
+                  'within %.1f in the %.0f s before), %s' %
                   (text, 'every placing' if not out else 'every placing but one', far, len(after), (b - t_from) / 1000.0, far_before,
                    (t_from - a) / 1000.0, where))
 

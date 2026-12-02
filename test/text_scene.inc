@@ -37,6 +37,16 @@
 // 5 m away), and takes the two eyes' word away: the first sign is missing from the right eye's
 // picture, and the others sit in it where signs twice as far away would. The app must take the
 // signs' distances from the alpha.
+//
+// The compositor's own record of each frame (VRUPSCALE_TEST_TEXT_CB=map, the default; update, offset:
+// how the buffers are written, as temporal_tests.inc's CompBind says; 0: none): SteamVR's distortion
+// shader's constant buffers are bound at the eye draws, holding the pose the frame shown was "rendered"
+// with: the stub's head (STUB_HEAD, and its swing in the turning scene) and eyes. The DLL reads them at
+// the draw a picture is taken at, and the app places that picture's texts with the pose.
+// VRUPSCALE_TEST_TEXT_CB_LATE=1 (the turning scene): the buffers hold the frame before's, as a reader
+// a frame off would have it; the app must find that out and leave them aside. STUB_RAW="x y z yaw"
+// (the raw tracking space against the standing one, as the stub has it): the buffers' poses are in
+// the raw space, and the app must bring them to the standing one.
 
 struct TextSign {
     const wchar_t *text;
@@ -107,6 +117,36 @@ static TextSign TextSignTurned(const TextSign &s, float yaw, int eye)
     t.cx = (int)lroundf(((x - kTextEyeX[eye]) / -z - kTextL[eye]) / (kTextR[eye] - kTextL[eye]) * kTextW);
     t.cy = (int)lroundf((kTextTop - y0 / -z) / (kTextTop - kTextBottom) * kTextH);
     return t;
+}
+
+// The compositor's record of the frame an eye's draw shows (temporal_tests.inc, g_compEye): the eye of the
+// stub's head, turned `swing` degrees to the left on top of STUB_HEAD's, in the raw tracking space if
+// STUB_RAW names one (else the standing one).
+static void TextCompEye(int eye, float swing, uint32_t frameId)
+{
+    float x = 0, y = 1.6f, z = 0, yaw = 0, rx = 0, ry = 0, rz = 0, ryaw = 0;
+    sscanf(EnvStr("STUB_HEAD"), "%f %f %f %f", &x, &y, &z, &yaw);
+    const bool raw = sscanf(EnvStr("STUB_RAW"), "%f %f %f %f", &rx, &ry, &rz, &ryaw) == 4;
+    const double a = (double)(yaw + swing) * 0.01745329252, c = cos(a), s = sin(a);
+    double p[3] = { x + c * kTextEyeX[eye], y, z - s * kTextEyeX[eye] };   // the head's {c 0 s x; 0 1 0 y; -s 0 c z}, the eye at (+-0.032, 0, 0) in it
+    double turn = a;
+    if (raw) {   // raw from standing: the same kind of matrix
+        const double b = (double)ryaw * 0.01745329252, cb = cos(b), sb = sin(b);
+        const double q[3] = { cb * p[0] + sb * p[2] + rx, p[1] + ry, -sb * p[0] + cb * p[2] + rz };
+        memcpy(p, q, sizeof(p));
+        turn = a + b;
+    }
+    const double ct = cos(turn), st = sin(turn);
+    const double Rm[9] = { ct, 0, st, 0, 1, 0, -st, 0, ct };
+    CompEye &ce = g_compEye[eye];
+    ce.valid = true;
+    ce.frameId = frameId;
+    memcpy(ce.R, Rm, sizeof(ce.R));
+    memcpy(ce.Rc, Rm, sizeof(ce.Rc));
+    memcpy(ce.p, p, sizeof(ce.p));
+    memcpy(ce.pc, p, sizeof(ce.pc));
+    ce.proj[0] = kTextL[eye]; ce.proj[1] = kTextR[eye];
+    ce.proj[2] = kTextBottom; ce.proj[3] = kTextTop;   // (raw "top" is the tangent at the bottom edge, as the stub reports it)
 }
 
 // One eye's picture: a dark wall with the signs. 32-bit rows from the top, as R8G8B8A8. asGiven: each
@@ -194,6 +234,13 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     ViewWindow win;
     const bool depthAlpha = EnvStr("VRUPSCALE_TEST_TEXT_ALPHA")[0] == '1' && !unsteady && !turning;
     const bool vrView = EnvStr("VRUPSCALE_TEST_TEXT_VRVIEW")[0] != '0';   // (0: without the VR View's draws)
+    // the compositor's own record of each frame, in its distortion shader's constant buffers at the eye draws
+    const std::string cbm = EnvStr("VRUPSCALE_TEST_TEXT_CB");
+    const int cbMode = cbm == "0" || cbm == "none" ? 0 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : 1));
+    const bool cbLate = cbMode && EnvStr("VRUPSCALE_TEST_TEXT_CB_LATE")[0] == '1';
+    const bool cbOk = cbMode && CompInit(g, cbMode);
+    uint32_t cbFrame = 1000;
+    float cbSwing[2] = { 0, 0 };   // the head's swing in the newest game frame, and in the one before
     float swing = 0, swingMs = 0;
     if (turning) sscanf(EnvStr("STUB_SWING"), "%f %f", &swing, &swingMs);
     const DWORD frameMs = (DWORD)std::max(5, EnvStr("STUB_FRAME_MS")[0] ? atoi(EnvStr("STUB_FRAME_MS")) : 45);
@@ -201,8 +248,11 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     int cur = 0;   // which of the eyes' two textures the newest game frame is in
     const float slideW = unsteady ? (float)TextWidth(kSlideText, kSlideFont) : 0.0f;
     const float edge = TextCaptureEdge();
-    printf("serving text for %d s (phases from %d, %d, %d and %d s)%s\n", seconds, at[0], at[1], at[2], at[3],
-           unsteady ? ", the unsteady scene" : (turning ? ", the turning scene" : (depthAlpha ? ", depth in the alpha" : "")));
+    printf("serving text for %d s (phases from %d, %d, %d and %d s)%s%s%s%s\n", seconds, at[0], at[1], at[2], at[3],
+           unsteady ? ", the unsteady scene" : (turning ? ", the turning scene" : (depthAlpha ? ", depth in the alpha" : "")),
+           !cbMode ? "" : (!cbOk ? ", the compositor's records: buffers not made" :
+                           (cbMode == 1 ? ", the compositor's records: map" : (cbMode == 2 ? ", the compositor's records: update" : ", the compositor's records: offset"))),
+           cbLate ? ", a frame off" : "", cbOk && EnvStr("STUB_RAW")[0] ? ", in the raw space" : "");
     fflush(stdout);
     const DWORD start = GetTickCount();
     int shown = -1, drawn = -1;
@@ -240,6 +290,9 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
             game = GetTickCount() / frameMs;
             cur ^= 1;
             const float yaw = swingMs > 0 ? swing * 0.01745329252f * (float)sin((double)game * frameMs * 6.283185307179586 / swingMs) : 0.0f;
+            cbSwing[1] = cbSwing[0];
+            cbSwing[0] = yaw * 57.29577951f;
+            ++cbFrame;
             for (int e = 0; e < 2; ++e) {
                 const TextSign a = TextSignTurned(kSignWelcome, yaw, e), b = TextSignTurned(kSignExit, yaw, e);
                 const TextSign *signs[2] = { &a, &b };
@@ -278,6 +331,10 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
             DrawWindow(g, win, view[1 + 2 * cur]);   // SteamVR's VR View, both eyes over one another: the right eye's texture first
             DrawWindow(g, win, view[0 + 2 * cur]);
         }
+        if (cbOk) {   // the record of the frame these draws show (every pass shows a new frame but in the turning scene)
+            if (!turning) ++cbFrame;
+            for (int e = 0; e < 2; ++e) TextCompEye(e, cbSwing[cbLate ? 1 : 0], cbFrame - (cbLate ? 1u : 0u));
+        }
         DrawEye(g, tgt, view[0 + 2 * cur], 0, nullptr, false);
         DrawEye(g, tgt, view[1 + 2 * cur], 1, nullptr, false);
         g.ctx->Flush();
@@ -287,5 +344,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     for (int e = 0; e < 4; ++e) { SafeRelease(view[e]); SafeRelease(tex[e]); }
     win.Release();
     tgt.Release();
+    CompRelease();
+    g_compEye[0].valid = g_compEye[1].valid = false;
     printf("served\n");
 }

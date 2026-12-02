@@ -609,6 +609,7 @@ const wchar_t *FramePoses::KindName(int kind)
     case kNewer: return L"the frame after";
     case kBase: return L"the frame counted";
     case kOlder: return L"the frame before";
+    case kComp: return L"the compositor's record";
     }
     return L"?";
 }
@@ -698,19 +699,20 @@ M34 FramePoses::ToStanding(const M34 &pose, const M34 now[3], int space)
     return space >= 1 && space <= 2 ? Mul(Mul(now[0], Inverse(now[space])), pose) : pose;
 }
 
-int FramePoses::Space(const M34 &pose, const M34 now[3], const bool valid[3])
+int FramePoses::Space(const M34 &pose, const M34 now[3], const bool valid[3], int which)
 {
+    float *cost = spaceCost_[which ? 1 : 0];
     int best = 0;
     for (int s = 0; s < 3; ++s) {
         if (!valid[s] || !valid[0]) {
-            spaceCost_[s] = 1e9f;
+            cost[s] = 1e9f;
             continue;
         }
         const M34 q = ToStanding(pose, now, s);
         const float off = TurnBetween(q, now[0]) + 100.0f * Length(Sub(PositionOf(q), PositionOf(now[0])));   // degrees and centimetres
-        spaceCost_[s] = (spaceCost_[s] > 1e8f ? 0.0f : 0.8f * spaceCost_[s]) + off;
+        cost[s] = (cost[s] > 1e8f ? 0.0f : 0.8f * cost[s]) + off;
         // (the standing space unless another is clearly nearer: where two spaces are one, it is that)
-        if (s > 0 && spaceCost_[s] < spaceCost_[best] - 1.0f) best = s;
+        if (s > 0 && cost[s] < cost[best] - 1.0f) best = s;
     }
     return best;
 }
@@ -731,11 +733,19 @@ double SureOf(double good, double n)
     const double z2 = 4.0, p = good / n;
     return (p + z2 / (2 * n) - 2.0 * sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n);
 }
+// ... and the most they leave likely (the interval's upper end). 2 of 5 leave no more than 0.77, 5 of 10 no more than 0.77.
+double AtMost(double good, double n)
+{
+    if (n <= 0) return 1;
+    const double z2 = 4.0, p = good / n;
+    return (p + z2 / (2 * n) + 2.0 * sqrt(p * (1 - p) / n + z2 / (4 * n * n))) / (1 + z2 / n);
+}
 }
 
 void FramePoses::Evidence(const float e[kKinds], const bool has[kKinds])
 {
-    if (!has[kGuess] || !has[kBase] || !has[kOlder]) return;   // (those three are there at every capture)
+    // (the guess, the frame counted and the one before are there at every capture; or the compositor's record is)
+    if (!has[kGuess] || (!has[kComp] && (!has[kBase] || !has[kOlder]))) return;
     float lo = 1e9f, hi = 0;
     for (int k = 0; k < kKinds; ++k)
         if (has[k]) {
@@ -763,6 +773,16 @@ void FramePoses::Evidence(const float e[kKinds], const bool has[kKinds])
         if (weight_[k] >= kEnough && (best < 0 || good_[k] / weight_[k] > good_[best] / weight_[best])) best = k;
     if (best >= 0 && SureOf(good_[best], weight_[best]) >= kMostly) decided_ = best;
     else if (decided_ >= 0 && good_[decided_] < kNoLonger * weight_[decided_]) decided_ = -1;
+    // The compositor's own record is the frame's by how it is read, and needs no deciding. It is left aside only
+    // while the readings make sure that it does not keep texts still (read a frame off, say).
+    compOff_ = weight_[kComp] >= kEnough && AtMost(good_[kComp], weight_[kComp]) < kMostly;
+}
+
+int FramePoses::Use(const bool has[kKinds], int forced) const
+{
+    if (forced >= 0) return forced < kKinds && has[forced] ? forced : kGuess;
+    if (has[kComp] && !compOff_) return kComp;
+    return decided_ >= 0 && has[decided_] ? decided_ : kGuess;
 }
 
 float FramePoses::Rms(int kind, float *weight) const
@@ -941,15 +961,21 @@ M34 HeadAt(double ms, bool moving = true)
 // the head's pose 25 ms before it is first shown, with a capture three times a second and one text on a wall 3 m away.
 // model: when SteamVR hands out a frame's record: 0 a millisecond before the frame is first shown, 1 when the next
 // frame is, 2 when the frame before it is, 3 nine milliseconds after it is first shown. count: the DLL counts the
-// frames shown. raw: the records' poses are in another tracking space than the standing one.
+// frames shown. raw: the records' poses are in another tracking space than the standing one. comp: the capture
+// carries the compositor's own record of its frame (1), or of the frame before it, as if read a frame off (2), in
+// the raw space if `raw`.
 struct PoseRun {
     int decided = -1, decidedAt = 0, space = 0, everDecided = 0;
+    int compSpace = 0, compUsed = 0, compOffAt = 0, captures = 0;   // captures placed with the compositor's record; when it was left aside
+    bool compHolds = true;
+    float worstComp = 0;                  // degrees the text was put off its place with the compositor's record, where it was used
+    float worstLater = 0;                 // ... with whatever was used, over the run's second half
     bool counted = false;
     float bestStill = 0;                  // the share of the readings in which the best kind of record kept the text still
     float worstUsed = 0, usedRms = 0;     // degrees the text was put off its place: with the pose used, once a kind was decided on
     float worstGuess = 0, guessRms = 0;   // ... and with the guess, over all the run
 };
-PoseRun RunPoses(int model, bool count, bool raw, bool moving)
+PoseRun RunPoses(int model, bool count, bool raw, bool moving, int comp = 0)
 {
     const double vsync = 1000.0 / 75.0;
     std::vector<double> shownAt;   // when each frame is first shown
@@ -1011,15 +1037,26 @@ PoseRun RunPoses(int model, bool count, bool raw, bool moving)
         const float jitter = ((float)(Rand() % 2001) - 1000.0f) * 0.5e-6f * 3.0f;
         const V3 seen = Add(Apply(Inverse(Rendered(j)), text), V3{ jitter, -jitter, 0 });
         M34 pose[FramePoses::kKinds];
-        bool has[FramePoses::kKinds] = { true, false, false, false };
+        bool has[FramePoses::kKinds] = { true, false, false, false, false };
         pose[FramePoses::kGuess] = guess;
         for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k) {
             FrameEntry e;
             has[k] = poses.Entry(k, &e);
             if (has[k]) pose[k] = FramePoses::ToStanding(e.head, now, r.space);
         }
-        const int use = poses.Decided() >= 0 && has[poses.Decided()] ? poses.Decided() : FramePoses::kGuess;
+        if (comp && j >= comp - 1) {   // what the DLL read at the capture's draw
+            const M34 read = Rendered(j - (comp - 1)), there = raw ? Mul(Inverse(room), read) : read;
+            r.compSpace = poses.Space(there, now, valid, 1);
+            pose[FramePoses::kComp] = FramePoses::ToStanding(there, now, r.compSpace);
+            has[FramePoses::kComp] = true;
+        }
+        const int use = poses.Use(has);
         const float offUsed = Length(Sub(Apply(pose[use], seen), text)) / 3.0f * 57.29577951f;
+        if (use == FramePoses::kComp) {
+            ++r.compUsed;
+            r.worstComp = std::max(r.worstComp, offUsed);
+        }
+        if (t > 15000.0) r.worstLater = std::max(r.worstLater, offUsed);
         const float offGuess = Length(Sub(Apply(guess, seen), text)) / 3.0f * 57.29577951f;
         if (poses.Decided() >= 0) {
             r.worstUsed = std::max(r.worstUsed, offUsed);
@@ -1043,8 +1080,11 @@ PoseRun RunPoses(int model, bool count, bool raw, bool moving)
         if (was < 0 && poses.Decided() >= 0 && !r.decidedAt) r.decidedAt = captures;
         r.everDecided += poses.Decided() >= 0 ? 1 : 0;
         r.counted = poses.Counted();
+        if (!poses.CompositorHolds() && !r.compOffAt) r.compOffAt = captures;
     }
     r.decided = poses.Decided();
+    r.captures = captures;
+    r.compHolds = poses.CompositorHolds();
     for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k) r.bestStill = std::max(r.bestStill, poses.Still(k));
     r.usedRms = nUsed ? (float)sqrt(sumUsed / nUsed) : 0.0f;
     r.guessRms = nGuess ? (float)sqrt(sumGuess / nGuess) : 0.0f;
@@ -1330,6 +1370,29 @@ int TranslateCoreSelfTest(std::wstring &report)
         // a head that holds still says nothing about which record it is
         const PoseRun still = RunPoses(0, true, false, false);
         check(still.decided == -1 && still.worstUsed < 0.06f, L"poses: while the head is still nothing is decided, and nothing needs to be");
+    }
+    {
+        // the compositor's own record of the frame comes with each capture: used from the first one on, whatever SteamVR's
+        // frame records are like (here: no kind of them is right every time)
+        const PoseRun own = RunPoses(3, false, false, true, 1);
+        check(own.compUsed == own.captures && own.compHolds && own.worstComp < 0.06f,
+              Fmt(L"poses: the compositor's own record of a capture's frame is used from the first capture on (%d of %d), the text within "
+                  L"%.3f degrees", own.compUsed, own.captures, own.worstComp));
+        // ... in the raw tracking space
+        const PoseRun ownRaw = RunPoses(0, true, true, true, 1);
+        check(ownRaw.compSpace == 1 && ownRaw.compUsed == ownRaw.captures && ownRaw.worstComp < 0.06f,
+              Fmt(L"poses: the compositor's record in the raw tracking space is found to be (space %d) and brought to the standing one "
+                  L"(within %.3f degrees)", ownRaw.compSpace, ownRaw.worstComp));
+        // ... read a frame off: the readings show it, it is left aside, and SteamVR's record of the frame is used
+        const PoseRun off = RunPoses(0, true, false, true, 2);
+        check(!off.compHolds && off.compOffAt > 0 && off.compOffAt <= 40 && off.decided == FramePoses::kBase && off.worstLater < 0.06f,
+              Fmt(L"poses: a compositor's record that is a frame off does not keep texts still: left aside after %d captures, and %s is "
+                  L"used (within %.3f degrees from then on)", off.compOffAt, FramePoses::KindName(off.decided), off.worstLater));
+        // ... a frame off, with no frame records to fall back on: the guess
+        const PoseRun offBlind = RunPoses(3, false, false, true, 2);
+        check(!offBlind.compHolds && offBlind.decided == -1,
+              Fmt(L"poses: ... and with no record of SteamVR's that is right every time, the guess is (left aside after %d captures)",
+                  offBlind.compOffAt));
     }
     return fails;
 }

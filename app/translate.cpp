@@ -33,9 +33,10 @@ struct Config {
                                 // from now (negative: before now); 1e9 = half the game's frame time ago
     bool depthAlpha = false;    // [temporal] depth=alpha: the game's picture has depth in its alpha, from an avatar's shader
     float depthScale = 0.25f;   // ... as alpha = depthScale / distance in metres ([temporal] depthScale)
-    int poseFrame = -1;         // which pose a capture's texts are placed with: -1 SteamVR's record of the captured
-                                // frame once it is known which record that is (FramePoses), the guess until then;
-                                // or one of FramePoses' kinds, always
+    int poseFrame = -1;         // which pose a capture's texts are placed with: -1 the compositor's own record of the
+                                // captured frame where the capture carries it, else SteamVR's record of that frame once
+                                // it is known which record that is (FramePoses), the guess until then; or one of
+                                // FramePoses' kinds, always
     bool log = false;           // what was read and done, in translate.log next to the settings
     unsigned gen = 0;           // counts changes of the key and the languages
 };
@@ -92,7 +93,7 @@ void ReadConfig(Config &c)
     c.depthScale = scale.empty() ? d.depthScale : (float)wcstod(scale.c_str(), nullptr);
     const std::wstring frame = Trimmed(ReadIniString(L"translate", L"poseFrame"));
     c.poseFrame = frame == L"guess" ? FramePoses::kGuess : frame == L"after" ? FramePoses::kNewer : frame == L"counted" ? FramePoses::kBase :
-                  frame == L"before" ? FramePoses::kOlder : d.poseFrame;
+                  frame == L"before" ? FramePoses::kOlder : frame == L"compositor" ? FramePoses::kComp : d.poseFrame;
     c.log = !log.empty() && log[0] == L'1';
     wchar_t env[8];
     if (GetEnvironmentVariableW(L"VRUPSCALE_TRANSLATE_LOG", env, 8)) c.log = true;   // (tests)
@@ -470,6 +471,8 @@ struct Worker {
     FramePoses poses;
     int poseSpace = 0, poseSaid = -1, poseSaidSpace = 0;
     float poseSaidAt = 0;
+    int compSpace = 0, compSaid = 0, compSaidSpace = 0;   // the compositor's own records: their space; what the log has said (1 used, 2 left aside)
+    bool compThere = false;                               // the last capture carried one
     // The poses a capture's texts can be placed with, in the standing space (CapturePoses).
     struct Poses {
         M34 pose[FramePoses::kKinds];
@@ -769,24 +772,10 @@ struct Worker {
         Poses p;
         p.pose[FramePoses::kGuess] = FromRaw(standing.m);
         p.has[FramePoses::kGuess] = true;
-        if (!vrComp || cfg.poseFrame == FramePoses::kGuess) return p;
+        compThere = false;
+        if (cfg.poseFrame == FramePoses::kGuess) return p;
         const M34 now[3] = { FromRaw(standing.m), FromRaw(raw.m), FromRaw(seated.m) };
         const bool valid[3] = { standing.valid, raw.valid, seated.valid };
-        const int want = cfg.poseFrame >= 0 ? cfg.poseFrame : poses.Decided();
-        // The records as they are by now. A frame's record may come only once the frame has been
-        // shown: the one that is wanted is waited for (and, while it is not known which one that is,
-        // the one after the frame counted, for a moment: Evidence wants all three).
-        FrameEntry e;
-        const DWORD t0 = GetTickCount();
-        DWORD waited = 0;
-        for (;;) {
-            WithVr(4, [&](void **, void **) { PullFrames(); });
-            if (!poses.Known() || poses.Entry(want >= FramePoses::kNewer ? want : FramePoses::kNewer, &e)) break;
-            waited = GetTickCount() - t0;
-            if (waited >= (DWORD)(want >= FramePoses::kNewer ? 80 : 25)) break;
-            Sleep(4);
-        }
-        if (poses.Entry(FramePoses::kBase, &e) || poses.Entry(FramePoses::kOlder, &e)) poseSpace = poses.Space(e.head, now, valid);
         const float turning = 57.29577951f * sqrtf(standing.angular[0] * standing.angular[0] + standing.angular[1] * standing.angular[1] +
                                                    standing.angular[2] * standing.angular[2]);
         const float moving = sqrtf(standing.velocity[0] * standing.velocity[0] + standing.velocity[1] * standing.velocity[1] +
@@ -794,37 +783,85 @@ struct Worker {
         float off[FramePoses::kKinds] = {}, offCm[FramePoses::kKinds] = {};
         uint32_t frame[FramePoses::kKinds] = {};
         bool there[FramePoses::kKinds] = {};
-        for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k) {
-            there[k] = poses.Entry(k, &e);
-            if (!there[k]) continue;
-            frame[k] = e.frame;
-            p.pose[k] = FramePoses::ToStanding(e.head, now, poseSpace);
+        auto Near = [&](int k) {
             off[k] = TurnBetween(p.pose[k], now[0]);
             offCm[k] = 100.0f * Length(Sub(PositionOf(p.pose[k]), PositionOf(now[0])));
             // far from where the head is: not this head's pose (SteamVR had none for the frame, or it is in no space known here)
             p.has[k] = off[k] <= 3.0f + 0.25f * turning && offCm[k] <= 5.0f + 25.0f * moving;
+        };
+        // The compositor's own record of the frame the picture shows, which the DLL read at the draw the picture
+        // was taken at: the pose of the eye the texts are read in, so the head's, in whichever tracking space the
+        // compositor keeps it.
+        const VuCaptureEye &ce = c.eye[first];
+        if (ce.poseValid) {
+            RawM34 rm;
+            memcpy(rm.m, ce.pose, sizeof(rm.m));
+            const M34 head = Mul(FromRaw(rm), Inverse(view[first].toHead));
+            compSpace = poses.Space(head, now, valid, 1);
+            compThere = there[FramePoses::kComp] = true;
+            frame[FramePoses::kComp] = ce.poseFrame;
+            p.pose[FramePoses::kComp] = FramePoses::ToStanding(head, now, compSpace);
+            Near(FramePoses::kComp);
         }
-        p.use = want >= 0 && p.has[want] ? want : FramePoses::kGuess;
+        const int want = cfg.poseFrame >= 0 ? cfg.poseFrame : (p.has[FramePoses::kComp] && poses.CompositorHolds() ? (int)FramePoses::kComp : poses.Decided());
+        DWORD waited = 0;
+        if (vrComp) {
+            // SteamVR's frame records as they are by now. A frame's record may come only once the frame has been
+            // shown: the one that is wanted is waited for (and, while it is not known which one that is, the one
+            // after the frame counted, for a moment: Evidence wants all three). Nothing is waited for while the
+            // compositor's own record is what is used.
+            FrameEntry e;
+            const DWORD t0 = GetTickCount();
+            for (;;) {
+                WithVr(4, [&](void **, void **) { PullFrames(); });
+                if (want == FramePoses::kComp || !poses.Known() || poses.Entry(want >= FramePoses::kNewer ? want : FramePoses::kNewer, &e)) break;
+                waited = GetTickCount() - t0;
+                if (waited >= (DWORD)(want >= FramePoses::kNewer ? 80 : 25)) break;
+                Sleep(4);
+            }
+            if (poses.Entry(FramePoses::kBase, &e) || poses.Entry(FramePoses::kOlder, &e)) poseSpace = poses.Space(e.head, now, valid);
+            for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k) {
+                there[k] = poses.Entry(k, &e);
+                if (!there[k]) continue;
+                frame[k] = e.frame;
+                p.pose[k] = FramePoses::ToStanding(e.head, now, poseSpace);
+                Near(k);
+            }
+        }
+        p.use = poses.Use(p.has, cfg.poseFrame);
         if (g_log) {
-            LARGE_INTEGER f;
-            QueryPerformanceFrequency(&f);
-            const uint32_t shown = c.eye[first].reserved;
+            const wchar_t *const spaces[3] = { L"standing", L"raw", L"seated" };
+            const uint32_t shown = c.eye[first].shown;
             std::wstring upscaler = L"the upscaler counted no frames";
-            if (shown) upscaler = Fmt(L"the upscaler's frame %u, on show for %.1f ms when captured", shown, c.reserved > 0 ? (double)(c.reserved - 1) / 1000.0 : -1.0);
+            if (shown) upscaler = Fmt(L"the upscaler's frame %u, on show for %.1f ms when captured", shown, c.shownUs > 0 ? (double)(c.shownUs - 1) / 1000.0 : -1.0);
+            std::wstring own = L"the compositor's record: none";
+            if (ce.poseValid) {
+                own = Fmt(L"the compositor's record: frame %u", ce.poseFrame);
+                if (c.eyes == 3 && c.eye[1 - first].poseValid && c.eye[1 - first].poseFrame != ce.poseFrame)
+                    own += Fmt(L" (the other eye's picture shows frame %u)", c.eye[1 - first].poseFrame);
+            }
             std::wstring vsync;
             if (sinceVsync >= 0) vsync = Fmt(L"; vsync %llu was %.1f ms before", (unsigned long long)vsyncCount, sinceVsync * 1000.0f);
-            LogLine(L"  frames: %ls; SteamVR's when noticed: %ls%ls; now: %ls%ls", upscaler.c_str(), framesThen.c_str(), vsync.c_str(),
+            LogLine(L"  frames: %ls; %ls; SteamVR's when noticed: %ls%ls; now: %ls%ls", upscaler.c_str(), own.c_str(), framesThen.c_str(), vsync.c_str(),
                     FramesLine().c_str(), poses.Changing() ? L" (records change after they come)" : L"");
             std::wstring kinds;
-            for (int k = FramePoses::kNewer; k <= FramePoses::kOlder; ++k)
+            const int order[4] = { FramePoses::kComp, FramePoses::kNewer, FramePoses::kBase, FramePoses::kOlder };
+            for (int k : order) {
+                if (k == FramePoses::kComp ? !ce.poseValid : !vrComp) continue;
                 kinds += there[k] ? Fmt(L"%ls%ls %u: %.2f deg %.1f cm%ls", kinds.empty() ? L"" : L"; ", FramePoses::KindName(k), frame[k], off[k], offCm[k],
                                         p.has[k] ? L"" : L" (not this head's)")
                                   : Fmt(L"%ls%ls: not there", kinds.empty() ? L"" : L"; ", FramePoses::KindName(k));
-            LogLine(L"  pose: placed with %ls%ls. From the guess: %ls. Head turning %.0f deg/s, moving %.0f cm/s; %ls; records in the %ls space%ls",
-                    FramePoses::KindName(p.use), p.use == FramePoses::kGuess ? (want < 0 ? L" (not known yet which record is the frame's)" :
-                                                                                 want == FramePoses::kGuess ? L"" : L" (the record wanted is not usable)") : L"",
-                    kinds.c_str(), turning, 100.0f * moving, poses.Counted() ? L"frame found by counting" : L"frame taken as the newest when noticed",
-                    poseSpace == 0 ? L"standing" : (poseSpace == 1 ? L"raw" : L"seated"), waited ? Fmt(L"; waited %lu ms", (unsigned long)waited).c_str() : L"");
+            }
+            const wchar_t *why = L"";
+            if (p.use == FramePoses::kGuess && want != FramePoses::kGuess)
+                why = want >= 0 ? L" (the record wanted is not usable)" :
+                      ce.poseValid && p.has[FramePoses::kComp] ? L" (the compositor's record is left aside, and it is not known yet which of SteamVR's is the frame's)" :
+                                                                 L" (not known yet which record is the frame's)";
+            LogLine(L"  pose: placed with %ls%ls. From the guess: %ls. Head turning %.0f deg/s, moving %.0f cm/s; %ls; records in the %ls space%ls%ls",
+                    FramePoses::KindName(p.use), why, kinds.empty() ? L"no records" : kinds.c_str(), turning, 100.0f * moving,
+                    poses.Counted() ? L"frame found by counting" : L"frame taken as the newest when noticed", spaces[poseSpace],
+                    ce.poseValid ? Fmt(L", the compositor's in the %ls space", spaces[compSpace]).c_str() : L"",
+                    waited ? Fmt(L"; waited %lu ms", (unsigned long)waited).c_str() : L"");
         }
         return p;
     }
@@ -833,7 +870,25 @@ struct Worker {
     {
         float n = 0;
         poses.Rms(FramePoses::kBase, &n);
-        if (!g_log || (!always && poses.Decided() == poseSaid && poseSpace == poseSaidSpace && n < poseSaidAt + 10.0f && n > poseSaidAt - 5.0f)) return;
+        if (!g_log) return;
+        const int comp = !compThere ? 0 : (poses.CompositorHolds() ? 1 : 2);
+        if (comp && (comp != compSaid || compSpace != compSaidSpace)) {
+            float w = 0;
+            poses.Rms(FramePoses::kComp, &w);
+            const wchar_t *const spaces[3] = { L"standing", L"raw", L"seated" };
+            if (comp == 1)
+                LogLine(L"poses: the captures carry the compositor's own record of their frame (in the %ls space): the texts are placed with it (at %lu)",
+                        spaces[compSpace], (unsigned long)GetTickCount());
+            else
+                LogLine(L"poses: the compositor's record kept a text read again still in %.0f%% of %.0f readings: not the captured frame's as it is "
+                        L"read, and left aside (at %lu)", 100.0f * poses.Still(FramePoses::kComp), w, (unsigned long)GetTickCount());
+            always = true;
+        }
+        if (comp) {
+            compSaid = comp;
+            compSaidSpace = compSpace;
+        }
+        if (!always && poses.Decided() == poseSaid && poseSpace == poseSaidSpace && n < poseSaidAt + 10.0f && n > poseSaidAt - 5.0f) return;
         poseSaid = poses.Decided();
         poseSaidSpace = poseSpace;
         poseSaidAt = n;
@@ -841,10 +896,12 @@ struct Worker {
         for (int k = 0; k < FramePoses::kKinds; ++k) {
             float w = 0;
             const float rms = poses.Rms(k, &w);
+            if (k == FramePoses::kComp && !(w > 0)) continue;
             kinds += Fmt(L"%ls%ls in %.0f%% of %.0f (off by %.2f deg)", k ? L", " : L"", FramePoses::KindName(k), 100.0f * poses.Still(k), w, rms * 57.29577951f);
         }
         LogLine(L"poses: a text read again while the head's turn changed stayed where it was with %ls: %ls (at %lu)", kinds.c_str(),
-                poses.Decided() < 0 ? L"not known yet which record is the captured frame's; the guess is used" :
+                poses.Decided() < 0 ? (comp == 1 ? L"not known yet which of SteamVR's records is the captured frame's" :
+                                                   L"not known yet which record is the captured frame's; the guess is used") :
                                       Fmt(L"%ls is the captured frame's", FramePoses::KindName(poses.Decided())).c_str(),
                 (unsigned long)GetTickCount());
     }
@@ -1259,11 +1316,13 @@ struct Worker {
                     l.evHas[k] = cp.has[k];
                 }
                 l.evRound = c.round;
-                if (both[FramePoses::kGuess])
-                    LogLine(L"  label %d read again: off its last place by %.2f deg with the guess, %ls with the frame after, %.2f counted, %.2f before",
-                            best, e[FramePoses::kGuess] * 57.29577951f,
-                            both[FramePoses::kNewer] ? Fmt(L"%.2f", e[FramePoses::kNewer] * 57.29577951f).c_str() : L"-",
-                            e[FramePoses::kBase] * 57.29577951f, e[FramePoses::kOlder] * 57.29577951f);
+                if (both[FramePoses::kGuess]) {
+                    auto Deg = [&](int k) { return both[k] ? Fmt(L"%.2f", e[k] * 57.29577951f) : std::wstring(L"-"); };
+                    LogLine(L"  label %d read again: off its last place by %ls deg with the guess, %ls with the frame after, %ls counted, %ls before%ls",
+                            best, Deg(FramePoses::kGuess).c_str(), Deg(FramePoses::kNewer).c_str(), Deg(FramePoses::kBase).c_str(),
+                            Deg(FramePoses::kOlder).c_str(),
+                            both[FramePoses::kComp] ? Fmt(L", %ls with the compositor's record", Deg(FramePoses::kComp).c_str()).c_str() : L"");
+                }
                 poses.Evidence(e, both);
             } else {
                 l.evRound = 0;
@@ -1510,7 +1569,7 @@ struct Worker {
                     if (g_log && sys[kSysSinceVsync]) ((PFN_SinceVsync)sys[kSysSinceVsync])(&sinceVsync, &vsyncCount);
                 }) == 1;
                 // the game frame it shows, as the DLL counts them (0 from a DLL that doesn't)
-                poses.Capture(vr ? c.eye[(c.eyes & 1) ? 0 : 1].reserved : 0);
+                poses.Capture(vr ? c.eye[(c.eyes & 1) ? 0 : 1].shown : 0);
                 const std::wstring framesThen = g_log ? FramesLine() : std::wstring();
                 sh->captureAck = c.round;
                 lastCapture = now;

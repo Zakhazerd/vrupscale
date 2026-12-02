@@ -63,6 +63,7 @@ struct PendingMap {
 PendingMap g_pend[16];                    // under g_shLock
 
 volatile LONG g_wanted = 0;               // CompositorTick: the settings want the reader
+volatile LONG g_watch = 0;                // ... or Translation is on: its captures read the frame's pose (capture.cpp)
 
 // what the log has said once (each reason, once per session)
 volatile LONG g_saidReason[16] = {};
@@ -365,7 +366,7 @@ bool CompositorReaderWanted() { return g_wanted != 0; }
 bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, int side, CompPose &out)
 {
     out = CompPose();
-    if (!g_wanted) return false;
+    if (!g_wanted && !g_watch) return false;
     InterlockedIncrement(&g_draws);
     ID3D11Buffer *b[4] = {};
     UINT first[4] = {}, num[4] = {};
@@ -444,9 +445,11 @@ void CompositorNoteRun(int src, bool switched)
 void CompositorTick()
 {
     const LONG want = (g_cfg.headModel == 2 && g_cfg.poseSource != 2 && g_cfg.enabled && g_cfg.mode == Mode::Temporal) ? 1 : 0;
-    if (want == g_wanted) return;
+    const LONG watch = g_cfg.translate ? 1 : 0;   // (for the captures alone: CompositorReaderWanted stays the settings')
+    if (want == g_wanted && watch == g_watch) return;
     InterlockedExchange(&g_wanted, want);
-    if (!want) ReleaseAll();   // (nothing watched: the write detours pass everything on)
+    InterlockedExchange(&g_watch, watch);
+    if (!want && !watch) ReleaseAll();   // (nothing watched: the write detours pass everything on)
 }
 
 void CompositorLogStats(double seconds)
