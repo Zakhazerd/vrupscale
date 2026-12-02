@@ -6,13 +6,15 @@ vrupscale upscales VR eye images inside SteamVR's compositor. It has two parts:
 
 The README covers user-facing behaviour, every setting and the build. This file holds what the README doesn't: the working rules, the build on Windows, the code map, and the work in progress.
 
-The owner's repository is `Zakhazerd/vrupscale` on GitHub. Their setup:
-- RTX 3090, Bigscreen Beyond 2e with eye tracking, VRChat (around 22 fps in heavy worlds).
-- Native 1× on 4572×4572 per-eye textures.
-- Temporal area 0.6 (0.5 while following the gaze), Moving objects (`localTrust`) 0.8, `residualTol` 0.9, Bilinear edges on.
-- Sharpness 1.0, Sharpness area 0.8 while following the gaze.
+The owner's repository is `Zakhazerd/vrupscale` on GitHub. Their setup, as their own logs of 2026-12-01 show it (`vrupscale.log`, SteamVR's `vrcompositor.txt`):
+- RTX 3090, Bigscreen Beyond 2e with eye tracking at 75 Hz (5088×2544), VRChat. SteamVR's 100% is 3560×3560 per eye.
+- VRChat renders 2740×2740 per eye and the DLL makes 3562×3562 of it (1.3×). In the same session 1.5× (2372²), 2× (1780²) and 1× were tried too.
+- 45 new frames a second is typical (medians 44.7 and 46.2 over two half-hours; SteamVR's own average for VRChat: 21.6 ms of GPU a frame), 22 the worst, 60 the best. So a frame is shown once or twice, and 65% of SteamVR's presents were reprojected ones.
+- Temporal area 0.6 (0.7 while following the gaze, which is on), Moving objects (`localTrust`) 0.8, Motion tolerance (`residualTol`) 0.3, Sharp history and Bilinear edges on, FSR 3 optical flow on.
+- Sharpness 1.0, Sharpness area 0.6 (all of it while following the gaze).
+- The temporal passes take 1.5 ms of GPU per eye and new frame there (accumulate 0.60, output 0.37, FSR 3's search 0.28).
 
-The `u1` variant in `tools/ab/run.sh` uses these settings.
+The `u1` variant in `tools/ab/run.sh` is the owner's setup of October (1× on 4572², `residualTol` 0.9), not today's.
 
 ## Rules
 
@@ -100,7 +102,9 @@ sh tools/shaders.sh           # after shader edits (runs Microsoft's compiler un
 | `cmp.py <dirA>[:tag] <dirB>[:tag] [-v]` | Compares two runs per variant: IDENTICAL, or the differing values and PSNR. Exits 0 only if everything is identical. On Windows run it as `python tools/ab/cmp.py`. |
 | `quality.sh <dll> <dir> ["extra settings"]` | The quality table: FSR 1 vs temporal against ground truth per region (background, grating, trail, object, whole, steadiness), plus flow error against the true motion. `MOTION=40` is fast and `100` very fast and jerky. `W=1000 H=1100 FACTOR=1.0 FRAMES=16` is closer to a headset. `FULL=1` adds all the quality checks. |
 | `depth.sh <dll> <dir> ["extra settings"]` | The depth-from-alpha table (see "Open: depth from alpha"): a depth scene (panels at four distances in front of the world, the head moving sideways as well as turning, 8-bit inverse depth in alpha) through FSR 1, temporal, and temporal with `depth=alpha`, per region (far, near, edges, revealed, object, steadiness), plus each layer's per-cell motion error and confidence. `PARALLAX=1` (sideways movement; 0 none), `MOTION`, `W H FACTOR FRAMES`. |
-| `pose.sh <dll> <dir> ["A settings"] ["B settings"]` | The pose scene (see "Open: the head model"): a room in 3D through a Beyond 2e's projection, the head turning, tilting and moving, depth in alpha; FSR 1, temporal with A's settings and with B's (B's own win), per region (room, panels, edges, revealed, object, steadiness), plus the motion per cell. `TURN` (degrees a frame), `PARALLAX` (cm a frame), `STICK`, `MEASURE` (centred part measured), `POSES=1` (head poses to the DLL as the app sends them), `POSE_LAG=1`, `W H FACTOR FRAMES` (640×640 at 1.3). About 15 s. |
+| `pose.sh <dll> <dir> ["A settings"] ["B settings"]` | The pose scene (see "Open: the head model"): a room in 3D through a Beyond 2e's projection, the head turning, tilting and moving, depth in alpha; FSR 1, temporal with A's settings and with B's (B's own win), per region (room, panels, edges, revealed, object, steadiness), plus the motion per cell. `TURN` (degrees a frame), `PARALLAX` (cm a frame), `STICK`, `MEASURE` (centred part measured), `POSES=1` (head poses to the DLL as the app sends them), `POSE_LAG=1`, `W H FACTOR FRAMES` (640×640 at 1.3). About 15 s. `"none"` as B's settings: B is A. It also prints the two eyes' agreement ("two eyes") and, with `frames`, what the DLL counted (frames kept, drops, the poses' timing). More in the environment (the header of `test/pose_test.inc` lists them all): `VRUPSCALE_TEST_SEED` (the head's path: the noise floor is the spread over seeds; one seed repeats exactly), `_TREMOR`, `_SHARPNESS`, `_IPD`, `_OBJV` (the object's speed), `_ANIM` (a video on a wall), `_WALK` (walking with the stick), `_JITTER` with `_JITTER_N` and `_JITTER_MODE=rot\|proj\|cam`, `_DUMP=n` (raw frames for other measures), `_IDEAL=8:0.3,16:0.3` (the reference: the last N frames put together with the true geometry, nothing resampled twice; `:d` from 8-bit depth and poses, `:x` / `:s` the other eye's frames too), `_EXPORT` / `_EVAL` / `_NORUN` (the sequence out to files, another upscaler's outputs back in: how DLSS was measured). |
+| `oracle.sh <dll> <dir> <bits> ["settings"]` | The pose scene with the scene's truth in place of parts of the pipeline, to see what each part costs: B runs REFINE and ACCUM compiled with `ORACLE=<bits>` (1 true motion, 3 and whether each point was seen last frame, 11 and no colour clip; 7 / 15 with a known camera jitter) and gets the truth per output pixel through the DLL's test hooks. The pose scene's textures are raw: the `_X0` shaders. |
+| `variant.sh <out dir> NAME[+DEF=VALUE;...] ...` | Compiles permutations of `src/permutations.h` with more defines into `<out dir>/NAME.cso` (`tools/compile_variant.cpp`); with `VRUPSCALE_TEST_OVERRIDES=<out dir>` the pose scene's B run uses them in place of the DLL's own (`VRUPSCALE_TEST_OVERRIDES_A`: A's). For trying a shader constant without a build: `sh tools/ab/variant.sh build/v "T_ACCUMF_X0+FR_CLAMP=-1"`. |
 | `translate.sh <dll> <dir>` | Translation end to end, Windows only (it needs Windows' English OCR): the harness shows signs with text in stereo, `build/vrupscale.exe` reads them against the OpenVR stub and `test/fake_deepl.py`, and `translate_check.py` checks what was sent, drawn and placed: 26 checks. `VRUPSCALE_TEST_TEXT_SCENE=unsteady` in the environment shows the unsteady scene instead (four signs read differently, or not at all, from one capture to the next; each text must reach DeepL once and its label must stay): 20 checks. Options: `FACTOR=1.3`, `HEAD="x y z yaw"`, `VRUPSCALE_TEST_DEFERRED=1`. Needs `CC` for the stub and `python3`. Put `<dir>` on C: (the scratchpad): on F: the logs' writes stall for up to 1.5 s now and then, which fails its timing checks. It refuses to start (exit 2) while any vrupscale.exe is open: the app runs as one instance, so the test's copy would quit at once. If its copy doesn't close when asked, it kills that one by its Windows process id. (Until 2026-11-19 it ran anyway and killed every vrupscale.exe, which closed the owner's open app once.) |
 | `speech.sh <dir>` | Speech captions end to end, Windows only: a sound file stands in for VRChat's sound, `test/fake_speech.py` for the speech runtime (it "hears" a short conversation in it), `test/fake_deepl.py` for DeepL and the OpenVR stub for SteamVR; `speech_check.py` checks what the app sent, asked and showed: 19 checks. Needs `build/vrupscale.exe`, `CC` for the stub and `python3`; no model and no runtime. Put `<dir>` on C:. Like `translate.sh` it refuses to start while a vrupscale.exe is open. |
 
@@ -119,6 +123,7 @@ Add variants that cover the code touched (v7/v10–v14 for FSR 1 mode, v9 for no
 - **Not while the owner is in VR.** Before anything that loads the CPU or GPU (benchmarks, the speech model, harness runs), check that `VRChat.exe`, `vrcompositor.exe` and `vrupscale.exe` are not running; VR gets started without notice. See "Open: speech captions" for the day this was learnt.
 - **Eye tracker:** Bigscreen's real `VRCFTMemmapData` gaze mapping exists whenever its eye tracking client runs. On the owner's PC that is always, since `BeyondHID.exe` (the Beyond driver) runs in the background. Since 2026-11-19 the harness sets `VRUPSCALE_GAZE_MAP` to a name of its own, and the DLL and the stand-in both use it, so the gaze test runs there too and never touches the real data. It still skips (with a note on the RESULT line) if that name is taken, which only happens if you point `VRUPSCALE_GAZE_MAP` at the real data. (Before 2026-11-18 the test wrote into the real mapping; from then until 2026-11-19 it skipped whenever Bigscreen's client ran.)
 - **GPU times:** `run.sh STATS=1` gives no usable times. The same pass varied up to 17× between identical runs, probably because its sparse frames let the GPU clock down. Use the sustained-load performance section instead: `VRUPSCALE_TEST_PERF_ONLY=1 sh tools/ab/selftest.sh build/dxgi.dll <dir>`, adding `VRUPSCALE_TEST_EXTRA=opticalFlow=fsr3` (or any other `[temporal]` lines) to time other settings. Its small passes repeat within about 0.005 ms. Accumulate and output still vary 2–4× between runs at 2756², so its "cheaper than" timing checks can fail from noise (one did, in one of six runs).
+- **Checks that depend on real-time pacing fail now and then when the PC is busy** (2026-12-02, Unity open): of five full self-test runs, three failed one check each, a different one each time: "a larger picture: FSR 1 at most until each texture had a frame of it", "FSR 1 costs about the picture's size, not the texture's", and "replayed from command lists = issued one by one, every draw identical" (two real-time runs compared: the newest texture's draws were the same in every frame, an older texture's draw differed). The last one alone (`VRUPSCALE_TEST_ONLY=cl`) failed in 2 of 6 runs with that day's DLL and in 1 of 6 with the DLL of 12ad61a, so it was not the change under test. Run the self-test again before looking for a cause; why an older texture's draw can come out differently was not looked into.
 
 The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests.inc`. It acts like the compositor and draws a procedural scene with ground truth (sub-pixel head motion, a moving object, a grating above Nyquist). The `VRUPSCALE_TEST_*` environment variables are listed in the README's "Building from source" section; `VRUPSCALE_TEST_ONLY=abdump` is the `run.sh` mode.
 
@@ -136,12 +141,14 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
   - Hotkeys: `ApplyHotkey`. Ctrl+F1–F11 are on/off, mode, debug tint, sharpness, preset, sharp history, bilinear edges, calibrate, FXAA, the optical-flow experiment, and Translation.
   - `OnBeforeDraw` calls `CaptureAtDraw` (capture.cpp) for every draw that samples an upscaled eye texture, once that draw's upscale work is issued or queued.
   - Config apply and reload (`ApplyConfig`, `ApplyFileConfig`), stats, and the debug exports the harness uses (`VrUpscaleDebug*`).
+  - Two of those are test hooks for experiments with the scene's truth: `VrUpscaleDebugShader` puts bytecode the harness compiled in place of a compute shader, `VrUpscaleDebugExtra` (in `temporal.cpp`) binds one more view at t7 for REFINE and ACCUM. Each makes the command lists record again (`g_debugGen`). Nothing calls them in normal operation.
 - `temporal.cpp`:
   - Per-eye streams (history, pyramid, flow) and the eye pools: one history per eye across its swapchain textures and size changes.
   - Content rectangles (the game rendering into part of larger textures) and region planning (`PlanRegion`, `PlaceRegion`).
   - `IssueStream`, the pass sequence below.
+  - `[temporal] frames` (see "Open: frames"): the ring of the last input frames (`ring`), their eye poses and the counts for the log (`cams`, `kCamsStride`), the per-cell slide (`slide`); the passes RINGCHK, RINGCELL, RING and the `F` variants of GLOBAL, REFINE and ACCUM. `VrUpscaleDebugFrames` reads the counts for the harness.
 - `internal.h`: types shared by the two paths. `common.h`: `Config` and version. `config.cpp`: ini parsing.
-- `control.cpp`, `control_shared.h`: the app channel. Plain C layout; bump `kVuLayout` on any change. Beside it, the head poses' mapping (`VuPoseShare`, the channel's name + `.poses`) and `ControlPoseTurn` (see "Open: the head model").
+- `control.cpp`, `control_shared.h`: the app channel. Plain C layout; bump `kVuLayout` on any change. Beside it, the head poses' mapping (`VuPoseShare`, the channel's name + `.poses`) and `ControlPoseTurn` (see "Open: the head model"); `ControlPoseFrame` gives the eye's whole pose for `frames`.
 - `gaze.cpp`: Beyond 2e gaze from Bigscreen's `VRCFTMemmapData` shared memory (or the one `VRUPSCALE_GAZE_MAP` names, which the harness sets), placed in each eye's picture through its projection (`Proj`, raw "bottom" at the top edge). `log.cpp`: the log.
 - `capture.cpp`: Translation's pictures. While `[translate] enabled`, `captureHz` times a second, one `CopySubresourceRegion` per eye from the proxy into a shared texture of ours (`captureSize` px around the gaze, or straight ahead), published as `VuCapture` with an event. A capture starts with the eye the compositor draws first, so both eyes are of one frame. Nothing is read back. With no app acknowledging (`captureAck`), one capture every two seconds.
 - `permutations.h`: every compiled shader variant. `shaders.cpp` and `shader_pack.S` embed `gen/shaders.bin`.
@@ -176,7 +183,7 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
 - `capture_test.inc`: the DLL's captures (21 checks, in the self-test). `pose_test.inc`: the pose scene (`pose.sh`). `depth_test.inc`: the depth scene (`depth.sh`). `text_scene.inc`: signs with text in stereo for `translate.sh` (`VRUPSCALE_TEST_SERVE_TEXT=1`), and its unsteady scene (`VRUPSCALE_TEST_TEXT_SCENE=unsteady`). `fake_deepl.py`: DeepL's stand-in. `fake_speech.py`: the speech runtime's (its realtime socket, a script of what it "hears").
 
 `tools/`:
-- `shaders.sh` and `compile_shaders.cpp`: build `shaders.bin`. `package.sh`: the release zip. `release_notes.py`: the release notes. `fonts.py`, `icon.py`: app assets.
+- `shaders.sh` and `compile_shaders.cpp`: build `shaders.bin`. `compile_variant.cpp` (`ab/variant.sh`): shader variants for the harness, never in `shaders.bin`. `package.sh`: the release zip. `release_notes.py`: the release notes. `fonts.py`, `icon.py`: app assets.
 - `ab/`: the harness scripts above.
 
 ### Temporal pass sequence (one eye stream, `IssueStream` in `src/temporal.cpp`)
@@ -190,6 +197,7 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
 | SEARCH | L4 (1/16) | Integer block search, ±3 L4 px, seeded by last frame's flow. Writes `Flow4` (R16G16F, L4 px). With `fsr3` the OF passes replace it (below). |
 | LK | L3 grid | Pyramidal Lucas-Kanade L3 → L2 → L1, starting at `Flow4`·2. Writes `FlowLoc`. |
 | GLOBAL | 1 group/eye | Robust affine fit (IRLS) of `FlowLoc`: the head motion. OUTER runs beside it. |
+| (RINGCHK, RINGCELL, RING) | 1 group/eye, L3 cells, input | Only with `frames` (see "Open: frames"), round GLOBAL: is the oldest kept frame still where the poses put it, over the picture and per cell; then this frame into the ring. |
 | REFINE | L2 grid | Per cell: the global model unless a local candidate fits clearly better, plus a confidence. Writes `flow2`. COPY runs beside the accumulation. |
 | ACCUM ×2 | region | Reconstruction plus reprojected history (Catmull-Rom, or Lanczos-3 with Sharp history), YCoCg clip, residual rejection. The history is ping-ponged between two textures, and the GPU tracks which is current. |
 | OUT ×2 | region | RCAS (or copy) into the proxy, fading into OUTER across a band at the region's edge. |
@@ -208,6 +216,132 @@ Adding a temporal pass touches:
 - `BindCS` + `Indirect` in `IssueStream`.
 - A `SHAPE_*` bit if the pass is conditional.
 - Regenerated `shaders.bin`, then an A/B.
+
+## Open: what limits the picture (2026-12-02: FSR 4, jitter, exact motion, depth reprojection, the other eye)
+
+The question was which of four things would most improve the picture: FSR 4 on the owner's NVIDIA card (a DX12 conversion accepted), jitter through a SteamVR driver that turns the headset (another VRChat user does that, writes depth into alpha and feeds DLSS), exact motion from depth and SteamVR's poses (and depth reprojection at every refresh), and cross-eye checks. Each was measured in the harness before anything was built. The work log with every number is `build\deep-2026-12-02\LOG.md` (ignored by git, on the owner's PC only).
+
+**How it was measured.** The pose scene (640×640 → 832×832 at 1.3, 0.5° of turn and 0.3 cm of sideways movement a frame, which in pixels is 5°/s and 3 cm/s in the owner's headset at 45 fps; default settings, sharpness 0.5), PSNR against the true picture per region.
+- The scene's truth in place of parts of the pipeline, through the real DLL (`oracle.sh`); a reference that puts the last N frames together with the true geometry and resamples nothing twice (`_IDEAL`); other upscalers on the same frames (`_EXPORT` / `_EVAL`). DLSS ran in a program of its own (`build\deep-2026-12-02\dlss`, with the SDK in `build\vendor\dlss`), never part of the repository.
+- Noise floor: one head path repeats exactly. Over five paths (`VRUPSCALE_TEST_SEED`) the paired differences between two upscalers vary by 0.01 to 0.08 dB on the whole frame and up to 0.2 dB per region.
+- FLIP (NVIDIA's perceptual measure, `NVlabs/flip`, BSD-3; lower is better) gives the same order: FSR 1 0.0483, ours 0.0535, ours with the truth 0.0416, DLSS K 0.0480, DLSS M 0.0407.
+
+**The ladder** (dB; in brackets the difference to today's default and its spread over five head paths):
+
+| | whole frame | room |
+|---|---|---|
+| FSR 1 | 32.73 (+0.24 ± 0.02) | |
+| Temporal, default (affine) | 32.49 | 33.27 |
+| `headModel=pose` | 33.09 (+0.60 ± 0.04) | +0.89 |
+| `depth=alpha` + `headModel=pose` | 33.39 (+0.90 ± 0.01) | +1.18 |
+| the true motion, and the truth about what was seen last frame | 33.73 (+1.24 ± 0.02) | +1.62 |
+| and no colour clip, Lanczos-3 history | 34.50 (+2.01 ± 0.03) | +2.53 |
+| reference, 8 frames | 35.53 (+3.04 ± 0.08) | +3.96 |
+| reference, 16 frames | 36.24 (+3.75) | +5.02 |
+
+- Exact motion is worth 0.3 dB over what `depth=alpha` + `headModel=pose` estimate already. The 2 dB left to the reference are the accumulator's: the history is resampled every frame, which blurs it, so only a short memory pays. With the true motion, `maxWeight` 1 / 2 / 4 / 8 gives 33.73 / 33.10 / 32.29 / 31.75.
+- The reference places 8 frames by 8-bit inverse depth and the poses as well as by the true geometry (room and panels the same to 0.02 dB). That is what `frames` does (next section).
+
+**B. Jitter: no as things are, a small yes once `frames` works.**
+- A worn head jitters by itself. From about 2500 s of headset poses in the openhouse recordings (`build\deep-2026-12-02\headmotion.py`): it never turned slower than 0.3°/s. At the owner's 1187 px per tangent and 45 fps the last 8 frames cover the sub-pixel positions as 8 random offsets would (mean distance to the nearest sample 0.167 px in the middle; random 0.169, an 8-phase Halton pattern 0.142, one frame 0.382), and worse than 0.25 px in 0.05% of the time. Not in those recordings: a head resting on something.
+- In the harness (whole frame dB, without → with an 8-phase jitter of the game's camera, for an accumulator that is told the jitter, and for the reference): camera perfectly still 33.30 → 35.93, reference 29.88 → 38.01; head held still (its tremor moves the picture 0.15 px a frame) 34.38 → 34.95, reference 34.99 → 36.02; slow turn 34.44 → 34.45, reference 35.57 → 35.59. Through today's DLL, which is not told: nothing in PSNR, and 1.5 to 2.5 dB of steadiness lost while the head is still.
+- So jitter adds up to 1 dB in the stillest 3% of worn time and nothing otherwise. DLSS gains nothing from it under motion either (preset M at 2×: 31.57 without, 31.53 with).
+- The mechanism is sound: SteamVR's compositor warps every frame from the pose and the projection that frame was rendered with to the newest pose (its distortion shader's constants `g_SceneTextureData[].matRendered*` and `matProj`), so a jitter in the frame's own recorded pose is undone at display, if the pose it warps to doesn't carry it too. A rotation is a poor jitter on a wide picture, though: it moves a point at tangent u by 1 + u² times what it moves the centre (2.1 times at the edge of a 0.7 area on a Beyond 2e, 3 times at the picture's edge) and up or down as well, so 8 phases fall on 4 places where the factor is 2. A shifted projection would be uniform.
+- No driver was built or changed.
+
+**A. FSR 4, DLSS: no.**
+- FSR 4 doesn't run on an RTX 3090 from AMD's own distribution: FidelityFX SDK 2.4.0 has FSR 4.1.2 as signed DLLs for DX12 and Vulkan that need a Radeon RX 9000, 7000 or 6000 and fall back to FSR 3.1.6 elsewhere. Of the source that was public for a few hours in August 2025, AMD said it was posted "in error". Nothing was downloaded from anywhere but the vendors' own repositories. FSR 3.1.6's upscaler (MIT) was not run: it is FSR 2's design, whose accumulation lost 1.5 dB to ours here (`fsr2-experiments`).
+- DLSS needs no DX12: it runs on D3D11 (NGX with a project ID; 310.9.16 from `NVIDIA/DLSS`). Fed with the true motion and depth, slow turn, no jitter, whole frame dB: preset K 32.14, M 34.76, E 31.51, against ours with the same truth 34.44 and FSR 1 32.71. Camera still with jitter: M 35.75, ours with the truth 35.93. At 2×: M 31.57, ours with the truth 29.47; M at 2× is 1.5 to 2.9 dB under ours at 1.3×.
+- GPU time per eye at 2740² → 3562² on the RTX 3090: K 2.7 ms, M 10.7 to 11.1, E 1.45; ours takes 1.5 in the headset log. For both eyes of a game frame: ours 3.0, K 5.4, M 21 to 22 ms, of the 22 ms a frame has at 45 fps.
+- So the best model equals our accumulator given the same motion and depth, at 7 times the GPU time, and would still need the motion and depth made for it. `frames` reaches more.
+- Licence: the DLSS SDK (NVIDIA RTX SDKs License) lets an app ship its DLL, with attribution, for NVIDIA cards only, and forbids any use that would put the SDK under an open-source licence. Nothing of it is in the repository.
+
+**C1. Exact motion from depth and poses: mostly there.** `depth=alpha` + `headModel=pose` hold 0.9 of the 1.24 dB that the true motion gives today's accumulator. What exact geometry is worth shows only without the recursive history: `frames`.
+
+**C2. Depth reprojection at every refresh: not built.**
+- SteamVR's compositor has one: `vrcompositor.exe` 2.19.6 holds a depth reprojection ("frame hallucination": a mesh moved by the game's depth and motion vectors; settings `depthReprojection*`, shaders `frame_hallucination_depth_vs`, `mv_depth_consistency_cs`). Valve's notes of 2.17.7 listed it and then took it out ("This feature has not shipped"). It needs depth that the game submits; VRChat submits colour only (no depth-format texture all session in the headset log), and an avatar shader can't change what VRChat submits.
+- What SteamVR does at every refresh is the rotation-only warp above. So turning the head is already smooth between game frames. What judders at 45 fps is the head's own movement (parallax: under a pixel for a head swaying in front of something 2 m away, several px a frame for leaning past something near), moving things, and walking with the stick.
+- A depth warp in the DLL would run at every refresh (75 Hz, both eyes; about 0.3 to 0.5 ms an eye by OUT's cost, not measured) from the avatar shader's depth, and correct the head's movement only. It is a kind of frame generation, and why that was rejected is not on record here (it predates 0.6.0; the ini still has `frameGeneration=0`): ask the owner first.
+
+**D. The other eye: no, with 8-bit depth.**
+- With the eyes as far apart in pixels as the owner's headset has them (`VRUPSCALE_TEST_IPD=0.274` at this scene's size), the reference with the other eye's frame of the same moment gains 1.2 dB over one frame alone with the true geometry, and 0.0 with 8-bit depth. Added to 8 frames of this eye: +0.2 (true), -0.2 (8-bit). The other eye's 8 frames too: +0.6 (true), -1.3 (8-bit).
+- One step of 8-bit inverse depth moves a point further between the eyes (64 mm apart) than between frames (a head moves millimetres), so depth that places this eye's past frames exactly is too coarse for the other eye's.
+- How alike the two eyes' errors are is the "two eyes" row of `pose.sh`. `frames` improves it by 2.2 dB without any cross-eye work.
+
+## Open: frames (`[temporal] frames=N`, an experiment, harness only)
+
+What the measurements above asked for: an accumulator that resamples nothing twice. With `depth=alpha` and `headModel=pose`, the DLL keeps the last N input frames of each eye (2 to 16) and their eye poses, and puts every output pixel that belongs to the still world together from those frames' own pixels: the pixel's point by its depth, that point's place in each kept frame by SteamVR's poses. The history stays for everything else (moving things, edges between depths, what the kept frames don't show, movement the poses don't hold), and the result goes into the history too. Off (the default, `frames=0`), no pass and no texture of it exists.
+
+Settings (file only): `frames` (how many frames; 8 is what was measured most), `depthScale` (what the alpha means: alpha = depthScale / distance in metres; 0.25), `framesFit` (how far a kept frame's picture may lie from where the poses put it, input px; 0.25).
+
+How it works (`IssueStream`, in this order after LK):
+- **RINGCHK** (one group, 1024 points over the work area): each point of this frame, taken by its depth and the poses to the oldest kept frame; where that frame's depth there agrees, one Lucas-Kanade step over all points says how far that frame's picture lies from where the poses put it. For the whole work area and for each quarter of it (walking forward slides the quarters apart and the whole not at all); the largest counts.
+- **RINGCELL** (per 8×8 input px, an L3 cell): the same question cell by cell, on L1 luma (Pack1) over 16×16 px against the oldest kept frame filtered as L1 is. A running mean over the frames (one frame's answer is noisy: every frame is aliased its own way), and each frame looks first where the mean says, so a slide that builds up is followed however far it goes. Into `slide` (R32_UINT, two half floats).
+- **GLOBAL** (`T_GLOBAL_DF`): the fit, on top of the poses' whole motion (turn, and movement by each cell's depth: `PoseR*.w`). Then `RingAdvance`: the frame gets the next slot and its eye pose (`Cams`). All kept frames are dropped when the poses are missing, when the fit added more than 1 px to the poses' motion, or when RINGCHK's slide is over `framesFit`. It also counts for the log (below).
+- **RING**: the frame (colour as the passes read it, the alpha as it is) into its slot of `ring` (R8G8B8A8, the work area).
+- **REFINE** (`T_REFINE_DF`): how far a cell is for the frames goes into `flow2.w` (1 all, 0.75 nothing; anything above 0.5 still follows the head for the history). Nothing where the cell's own motion (LK) is more than 0.5 px from the model's or from the poses' alone; less where the fit adds to the poses' motion there (full to 0.1 px, nothing from 0.2: a cell too fine or too plain to show its own motion moves as the fit learnt from the others); less where RINGCELL's slide, the cell's or a neighbour's, is over `framesFit` (nothing from twice that).
+- **ACCUM** (`T_ACCUMF_*`, `T_ACCUML3F_*`): where the 3×3 input pixels round the output pixel are at one depth and the cell counts: the 2×2 pixels round the point's place in every kept frame that shows it (its depth there agrees), weighted by a Gaussian (0.3 output px) of their distance to the point; clamped to this frame's 3×3 colours widened by half their range (something that changes where nothing moves); blended over the history's result by how many frames show the point (3 of them: a little; all: no history at all) and by the cell's weight.
+
+The log (every `statsIntervalSec`, per stream that keeps frames): how many frames were kept beside each new one, how often they were dropped and why, and the poses' timing. Nothing tells the DLL which frame a pose belongs to, so `RingAdvance` compares the poses' motion at the picture's centre with the picture's own three ways: as they come, as if a frame late, as if a frame early. In the harness: 0.06 px a frame as they come against 0.62 and 0.62 (poses on time), and with `POSE_LAG=1` 0.63 to 0.65 as they come against 0.07 to 0.10 a frame late and 0.87 to 0.89 a frame early. The smallest names the timing; all three are small when the head is still.
+
+Measured (RTX 3090, 2026-12-02; pose scene 640×640 → 832×832, 32 frames, poses on; A = `depth=alpha` + `headModel=pose` + Sharp history, B = A + `frames`; dB):
+
+| Case | | room | panels | edges | revealed | whole | steadiness | two eyes |
+|---|---|---|---|---|---|---|---|---|
+| Slow turn (0.5°) | FSR 1 | 33.42 | 36.57 | 26.28 | 33.24 | 32.71 | 34.34 | 34.25 |
+| | A | 34.57 | 37.14 | 25.95 | 34.48 | 33.48 | 36.26 | 35.67 |
+| | `frames=4` | 35.62 | 37.82 | 26.01 | 34.74 | 34.09 | 36.54 | 36.17 |
+| | `frames=8` | 37.21 | 38.71 | 26.03 | 34.81 | 34.87 | 38.33 | 37.84 |
+| | `frames=16` | 37.77 | 39.03 | 26.02 | 34.66 | 35.11 | 39.26 | 38.62 |
+| Head held still | A | 35.21 | 36.91 | 25.75 | 30.99 | 33.68 | 37.68 | 36.81 |
+| | `frames=8` | 37.16 | 38.56 | 25.84 | 31.03 | 34.75 | 38.74 | 37.82 |
+| Fast turn (2°) | A | 33.88 | 36.12 | 26.03 | 37.08 | 33.26 | 35.44 | 34.59 |
+| | `frames=8` | 36.80 | 37.56 | 26.11 | 37.39 | 34.90 | 37.85 | 36.83 |
+| Area 0.6, slow turn | A | 32.60 | 35.24 | 25.48 | 29.86 | 31.23 | 33.45 | 33.28 |
+| | `frames=8` | 35.67 | 37.39 | 25.58 | 29.90 | 32.62 | 36.22 | 36.02 |
+
+- The moving object is the history's in every case (21.58 both ways in the slow turn).
+- Over five head paths (slow turn, `frames=8` against A): whole +1.33 ± 0.04, room +2.52 ± 0.08, panels +1.49 ± 0.05, steadiness +2.14 ± 0.05, two eyes +2.16 ± 0.06. No kept frames were dropped in any of them.
+- FLIP: FSR 1 0.0483, A 0.0444, `frames=8` 0.0386. DLSS preset M, given the true motion and depth of the same frames: 0.0407, whole frame 34.76 dB, at 10.7 to 11.1 ms an eye.
+- The reference with 8 frames and the true geometry: room 37.25, panels 39.80. The guards cost the panels a decibel (their texture is the finest; without the per-cell slide check 39.0, and the first prototype without any guard had 39.77).
+- Through command lists: the same numbers as drawing directly.
+- Sharpness. With the owner's settings (FSR 3 optical flow, Moving objects 0.8) at their sharpness 1.0: A 30.98, `frames=8` 31.42 (steadiness 33.44 → 35.11, two eyes 32.81 → 34.59). RCAS at 1.0 costs A 2.4 and B 3.2 dB against 0.75 here: at 0 / 0.25 / 0.5 / 0.75 the same settings give A 32.72 / 33.29 / 33.49 / 33.42 and `frames=8` 33.92 / 34.67 / 34.88 / 34.64. A picture that is already sharp wants less of it.
+- What the guards do (slow turn, `frames=8`, B against A; "as A" means within 0.05 dB in every region):
+
+| What happens | Before the guard that answers it | Now |
+|---|---|---|
+| Turning with the stick, 0.05 / 0.15 / 0.5 px a frame (the poses don't show it) | room 25.8 at 0.15 (A 34.5) | room +0.2 / as A / as A |
+| Walking forward with the stick, 0.001 / 0.004 / 0.012 m a frame | panels 33.6, room 33.7 at 0.004 (A 37.3, 34.5) | as A |
+| The object at 0.11 to 0.66 px a frame (below 0.25, one frame's motion estimate doesn't show it) | object 16.97 at 0.22 (A 21.14) | the object as A, whole +1.3 to +1.45 |
+| A video on a wall, 0.1 / 0.5 px a frame | panels 33.42 at 0.5 (A 36.78) | panels 38.12 / 36.90 (A 37.09 / 36.78) |
+| Poses a frame late, or no poses | | as A |
+
+- GPU time per eye (self-test performance section with a static scene and pose, so that every kept frame counts for every pixel; area 0.6; two runs each):
+
+| Input per eye | default | `depth=alpha` + `headModel=pose` | and `frames=8` | and `frames=16` |
+|---|---|---|---|---|
+| 1561×1735 → 2014×2238 | 0.29–0.30 | 0.45–0.66 | 0.79–0.81 | 0.83–0.86 |
+| 2756×2756 → 3555×3555 | 0.67–0.74 | 1.06–1.22 | 1.58–1.81 | 2.14–2.31 |
+
+  At 2756²: accumulate 0.23–0.29 (default), 0.69–0.77 with 8 frames, 1.14 with 16; the group round the global fit (with RINGCHK, RINGCELL and RING) 0.04, 0.31–0.51 with depth, 0.48–0.57 with 8 frames. So 8 frames add about 0.5 ms an eye to `depth=alpha` + `headModel=pose`, and those add 0.4 to 0.5 to the default (mostly the fit with depth, one group per eye). In the headset log the default path takes twice what this section measures (a larger area, FSR 3's search, VRChat on the same GPU): about 2 ms more per eye with 8 frames would be a fair guess, 4 ms of each game frame. Not measured.
+- Memory: the ring is N frames of the eye's input at 4 bytes a pixel: 243 MB per eye for 8 frames at 2756² (the stream's line in the log gives the total). `shaders.bin` grew by 0.8 MB.
+- Off (the default): A/B v1 v3 v7 v8 v9 u1 w1 x1 IDENTICAL to 12ad61a; self-test 224 and 226 passed, 0 failed (see Testing for the checks that fail now and then on a busy PC); `dxgi.dll` imports only KERNEL32 and msvcrt.
+
+The avatar shader (a draft, not in the repository: `build\deep-2026-12-02\unity\VrupscaleDepthAlpha.shader`, and in the owner's Unity project as `Assets/vrupscale-depth-test/VrupscaleDepthAlpha.shader`): it writes alpha = `_DepthScale` / distance along the view axis and nothing else (ColorMask A, queue 5000, the camera's depth texture), for the player's own VR eyes only (`USING_STEREO_MATRICES`, `_VRChatCameraMode`, `_VRChatMirrorMode`). In Unity 2022.3.22f1 (built-in pipeline) it compiles (single camera, `STEREO_INSTANCING_ON`, `UNITY_SINGLE_PASS_STEREO`), and with a single camera in the editor (its test toggle) it wrote 32 for a cube 2 m away, 13 for a wall at 5 m, 0 where nothing is, and left the colour alone. Unity's standard shader writes alpha 1 on opaque things, so without the shader `depth=alpha` reads everything as `depthScale` metres away.
+
+Not verified, in the order it matters (only SteamVR and the headset can show):
+- **The poses' timing.** If SteamVR's poses reach the DLL a frame late, the kept frames are dropped at every frame and `frames` does nothing; the log line says so within one session (it needs no avatar shader: `depthScale=1000` puts everything far away, where turning the head is all there is). Two ways on from there, neither built. (1) The compositor's own distortion shader has, for the very texture a draw samples, the pose and projection it was rendered with and its frame id (`SceneTextureIndexConstantBuffer_t`: `g_nSceneTextureIndex`, `g_SceneTextureData[3]` with `nFrameId` and per eye `matProj`, `matRendered0/1`, 2800 bytes; `build\deep-2026-12-02\steamvr-shaders`). Reading that buffer at the draw would give exact poses with no app, no polling and no timing question; it needs two more D3D11 hooks in the compositor (the buffer's Map/Unmap or UpdateSubresource, the vertex shader's constant buffers): the owner's OK first. (2) Taking the newest frame to the one before by the fit, and only from there by the poses.
+- **The shader in VRChat**: that the alpha reaches the eye texture (with MSAA, in worlds with post-processing, which may overwrite it), and what the depth texture costs in heavy worlds. A sign in the log: with the shader working and the player standing in a quiet world, 6 to 7 of 7 frames are kept; without depth they are dropped whenever the head moves.
+- **The cost in VR** (above: a guess), and the ring's memory next to VRChat's.
+- **What the scene didn't have**: see-through things (their depth is that of what is behind them), mirrors (a reflection moves like something twice as far away), lights and shaders that change (only the colour clamp answers them), a head-locked menu over the world. The guards look at motion: what moves differently from its depth is caught where it has texture the half-resolution luma can see.
+- **SteamVR's conventions** as `ControlPoseFrame` reads them: the eyes' poses in the head (sent on each new connection: an IPD change in between is not seen), canted displays, the standing space.
+- A source that isn't 8-bit (HDR): the ring holds 8 bits.
+
+Follow-ups noticed, not done:
+- With `frames` working, jitter would be worth up to 1 dB while the head is still (see "what limits the picture"); it has to be known to the DLL.
+- The ring only over the temporal area (half the memory at area 0.7), fewer taps where a frame's sample is far from the pixel.
+- Edges between depths stay the history's (the nearest input pixel's depth is not the output pixel's there): 26 dB against FSR 1's 26.3 and DLSS M's 28.2. A dilated depth as FSR 2 has, or the depth of each kept frame's own pixel, might bring them in.
+- The fit with depth runs as one group per eye and takes 0.3 to 0.5 ms at 2756².
 
 ## Open: the FSR 3 optical flow experiment (`dev` 0bfbb15)
 
@@ -291,7 +425,7 @@ Measured (RTX 3090, 2026-12-02). The pose scene at 640×640 → 832×832 (1.3), 
 - Default (affine): A/B v1 v3 v7 v8 v9 u1 w1 x1 IDENTICAL to before; self-test 224 and 226 passed; `dxgi.dll` imports only KERNEL32 and msvcrt. The app: `--test-poses` 8 of 8 against the stand-in (a pose per game frame, each one frame's turn on, stops when the DLL stops asking); its other self-tests pass.
 
 Not verified (only SteamVR and the headset can show):
-- **The poses' timing.** Whether `GetFrameTiming`'s newest entry already holds the pose of the frame the compositor is about to show, or only of the one before. The harness shows a frame's lag costs nothing measurable (the fit takes it up), but not what SteamVR does. Also whether the owner's SteamVR offers `IVRCompositor_029` (if not: no poses, the fit alone), and that `m_HmdPose` is the game's render pose (its header says "pose used by app to render this frame").
+- **The poses' timing.** Whether `GetFrameTiming`'s newest entry already holds the pose of the frame the compositor is about to show, or only of the one before. The harness shows a frame's lag costs nothing measurable (the fit takes it up), but not what SteamVR does. Also whether the owner's SteamVR offers `IVRCompositor_029` (if not: no poses, the fit alone), and that `m_HmdPose` is the game's render pose (its header says "pose used by app to render this frame"). For `frames` a late pose is not harmless (the kept frames are dropped every frame), and with `frames` set the DLL's log says which timing fits the picture: see "Open: frames".
 - **The cost** of the app's 2 ms polling (one call to SteamVR each), and canted displays (the eyes' rotations in the head are applied; untested).
 - **The headset**: whether turns lose their smear and frizz with `headModel=turn`, and what `pose` adds. Then whether `turn` becomes the default (after the flat-scene regression above is understood).
 - The harness's ini: Windows' `GetPrivateProfileString` takes a key's first line, so `depth.sh`'s extra settings can't override its `temporalArea=1`; `pose.sh` puts them first.
@@ -335,7 +469,7 @@ Problems found, not solved:
 - With FXAA before the upscale, the passes read FXAA's copy; whether it keeps alpha was not checked.
 
 Not tried or not verified:
-- Anything in VRChat: the shader (depth only into the VR eye cameras, not mirrors or VRChat's cameras, local only, a marker so the DLL knows the alpha holds depth this frame), what a depth texture costs VRChat in heavy worlds (usually a depth light: the scene drawn once more), and whether the alpha survives worlds with post-processing. VRChat's eye textures are R8G8B8A8_UNORM_SRGB (the headset log), so 8 bits of alpha; 1/distance spends them where parallax is.
+- Anything in VRChat: the shader (depth only into the VR eye cameras, not mirrors or VRChat's cameras, local only, a marker so the DLL knows the alpha holds depth this frame), what a depth texture costs VRChat in heavy worlds (usually a depth light: the scene drawn once more), and whether the alpha survives worlds with post-processing. VRChat's eye textures are R8G8B8A8_UNORM_SRGB (the headset log), so 8 bits of alpha; 1/distance spends them where parallax is. A draft of the shader exists since 2026-12-02 (see "Open: frames": it compiles in Unity and writes the right alpha for a single camera in the editor; nothing more was tried).
 - The dilated depth at edges (the nearest surface of the 3×3, as FSR 2 does) instead of the nearest input pixel's.
 - FSR 3's upscaler fed with this depth and these motion vectors. FSR 3 has no motion estimation for its upscaler (its optical flow is frame generation's, and already our coarse search), so this would replace ACCUM and OUT only. FSR 2's accumulation in place of ours (`fsr2-experiments` 9321728, 2026-10-16) lost 1.54 dB on the whole frame and 3.71 on the moving object, and 1.1 on the background even with the true motion; our confidence stood in for its depth clip, so depth would change only the revealed areas (1–4% of the pixels here). FSR is built for a camera jittered every frame and exact motion vectors; VRChat has neither, and an avatar shader can't jitter the world. The harness can settle it with the true motion and depth (FSR's best case) before anything else.
 
