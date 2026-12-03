@@ -297,6 +297,7 @@ struct PoseResult {
     size_t fN[3] = {};
     double binoSe = 0, binoSe0 = 0;   // the two eyes: squared difference of their errors, and the left eye's own squared error
     size_t binoN = 0;
+    uint32_t hash = 2166136261u;      // of every picture drawn (FNV-1a): equal runs, equal hashes
     double BinoPsnr() const { return binoN ? (binoSe > 0 ? 10.0 * log10(double(binoN) / binoSe) : 99.0) : 0.0; }
     double BinoOwn() const { return binoN ? (binoSe0 > 0 ? 10.0 * log10(double(binoN) / binoSe0) : 99.0) : 0.0; }
 };
@@ -765,6 +766,10 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
         Image outs[2];
         for (int e = 0; e < 2; ++e) {
             Image out = DrawEye(g, tgt, views[e], e);
+            {
+                const uint8_t *hb = (const uint8_t *)out.px.data();
+                for (size_t hi = 0, hn = out.px.size() * sizeof(out.px[0]); hi < hn; ++hi) res.hash = (res.hash ^ hb[hi]) * 16777619u;
+            }
             if (run.dump > 0 && i >= q.frames - run.dump) {
                 char path[MAX_PATH];
                 snprintf(path, sizeof(path), "%s\\pose_%c_e%d_%03d.raw", run.outDir, run.tag, e, i);
@@ -1091,6 +1096,8 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     printf("         two eyes     %6.2f    %6.2f    %6.2f   (room and panels both eyes see: the eyes' errors apart, higher = more alike;\n"
            "                      %6.2f    %6.2f    %6.2f    the left eye's own error there: unrelated errors would be 3 dB under it)\n",
            rf.BinoPsnr(), ra.BinoPsnr(), rb.BinoPsnr(), rf.BinoOwn(), ra.BinoOwn(), rb.BinoOwn());
+    // (for a change meant to leave the picture alone: two builds give the same hashes, or a pixel differs somewhere)
+    printf("         every picture drawn, hashed: FSR 1 %08x, A %08x, B %08x\n", rf.hash, ra.hash, rb.hash);
     // one line per run for scripts: region PSNRs, whole, steadiness, the two eyes apart and the left eye's own, cells' motion error
     const PoseResult *rs[3] = { &rf, &ra, &rb };
     for (int k = 0; k < 3; ++k) {

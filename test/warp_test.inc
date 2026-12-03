@@ -212,6 +212,7 @@ struct WarpResult {
     std::vector<uint32_t> hist[5];    // repeated showings: each pixel's error (mean over RGB, 8-bit levels) in quarter levels
     uint32_t warpedRight = 0, warpedWrong = 0, copied = 0, notPlanned = 0, unread = 0, repeats = 0;
     uint32_t tailRight = 0, tailChecks = 0, notFinite = 0;   // (the last 8 refreshes' checks; refreshes whose picture wasn't finite)
+    uint32_t hash = 2166136261u;      // of every measured refresh's two pictures as drawn (FNV-1a): equal runs, equal hashes
     Acc tail;                         // ... and the whole picture there, shown again
     uint32_t why[8] = {};             // the GPU's reasons for a copy
     double maxDeltaErr = 0, corrSum = 0, corrMax = 0;
@@ -415,6 +416,8 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
             }
             const Acc all0 = res.all[0];
             for (int e = 0; e < 2; ++e) {
+                const uint8_t *hb = (const uint8_t *)outs[e].px.data();
+                for (size_t hi = 0, hn = outs[e].px.size() * sizeof(outs[e].px[0]); hi < hn; ++hi) res.hash = (res.hash ^ hb[hi]) * 16777619u;
                 if (!AllFinite(outs[e])) res.notFinite++;
                 WarpMeasure(q, r, e, outs[e], res, prevD, prevGt);
             }
@@ -538,6 +541,8 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
                x.why[3], x.why[4], x.why[5], x.why[6], x.why[7], x.notPlanned, x.unread,
                (x.warpedRight + x.warpedWrong) ? x.corrSum / (x.warpedRight + x.warpedWrong) : 0.0, x.corrMax);
     }
+    // (for a change meant to leave the picture alone: two builds give the same hashes, or a pixel differs somewhere)
+    printf("         every picture measured, hashed: A %08x, B %08x\n", ra.hash, rb.hash);
     // one line per run for scripts: shown again (room, panels, edges, revealed, object, whole), first showings' whole,
     // steadiness, the worst 1% (room, panels, edges, revealed, object), warped right, wrong, copied, not planned
     for (int k = 0; k < 2; ++k) {
