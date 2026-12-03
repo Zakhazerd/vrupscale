@@ -133,7 +133,8 @@ struct Config {
                                      // SteamVR's poses, and those frames' own pixels there. No history is resampled frame
                                      // after frame, so nothing blurs with age. The history stays for everything else
                                      // (moving things, edges, what the frames don't show, movement the poses don't hold).
-    float depthScale = 0.25f;        // depthScale: what the alpha means in metres for frames: alpha = depthScale / distance
+    float depthScale = 0.25f;        // depthScale: what the alpha means in metres for frames and depthWarp: alpha =
+                                     // depthScale / distance
     float framesFit = 0.25f;         // framesFit: frames are used only while the poses explain where the picture is: the
                                      // most (input px) the oldest kept frame's picture may lie from where the poses put
                                      // it. Over the whole picture: beyond it all kept frames are dropped (turning or
@@ -142,6 +143,13 @@ struct Config {
     int poseSource = 0;              // poseSource: where headModel=pose and frames get each game frame's pose from: 0 auto (the
                                      // compositor's own record where it reads right, else the app's), 1 compositor (only it),
                                      // 2 app (the app's records of SteamVR's frame timing, as before; the reader off)
+    bool depthWarp = false;          // depthWarp (an experiment): with depth=alpha, headModel=pose and the compositor's own
+                                     // poses, at every refresh the frame on show is moved by the eye's movement since the
+                                     // game rendered it, each pixel by its depth, so that SteamVR's turn-only warp after it
+                                     // shows near things where they are. What the frame doesn't show (just uncovered) gets
+                                     // the background beside it; what moves on its own keeps its own movement's judder.
+    float warpMin = 0.25f;           // warpMin: output px; a refresh whose correction is less everywhere is left alone
+    float warpMax = 24.0f;           // warpMax: output px; a refresh that would need more anywhere is left alone too
 
     // [eyes] eye tracking (Bigscreen Beyond 2e)
     bool gazeFollow = false;         // the temporal area follows the gaze

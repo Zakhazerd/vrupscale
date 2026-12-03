@@ -14,9 +14,12 @@
 //       matRendered1 +192, matInvRendered0 +256, matInvRendered1 +320, matTexDetails +384
 //   cb3 CompositorFrameInfoConstantBuffer_t: g_matCurrent0 0, g_nSceneTextureIndexFallback 384, g_nTargetVsyncId 388,
 //       g_flReprojectNDCZ 392
+//   cb1 FrameData_t: g_matInvFoveProj 0 (the display's inverse projection; read for [temporal] depthWarp: the depth of the
+//       plane SteamVR's warp puts every point at)
 // The shader takes entry g_nSceneTextureIndex, or the fallback when that entry's nPredictedVsyncId isn't g_nTargetVsyncId.
-// It maps the display's eye space through g_matCurrent0 (to the tracking space), the entry's matInvRendered0 (to the
-// rendered eye) and matProj, at z = 0.99999 when rotation-only, else at g_flReprojectNDCZ. A matrix's four registers are
+// It maps the display's NDC at z = 0.99999 when rotation-only, else at g_flReprojectNDCZ, through g_matInvFoveProj (to the
+// display's eye space), g_matCurrent0 (to the tracking space), the entry's matInvRendered0 (to the rendered eye) and
+// matProj. A matrix's four registers are
 // its rows in v' = v M (x reg0 + y reg1 + z reg2 + w reg3): an eye-to-world matrix holds the eye's axes in reg0..2 and its
 // position in reg3. Everything is checked before it is used (see Decode); what fails falls back to the app's poses.
 #include "internal.h"
@@ -292,7 +295,7 @@ enum Reason { kNoBuffers = 0, kNotWritten, kCopied, kIndex, kEye, kRendered, kIn
 
 // What the draw's shader reads, from the three shadows through the windows it bound (caller holds g_shLock). False (and
 // why) if anything is off.
-bool Decode(int s0, int s2, int s3, const UINT *first, const UINT *num, int side, CompPose &out, int &why)
+bool Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, int side, CompPose &out, int &why)
 {
     const uint8_t *c0 = Bytes(s0, first[0], num[0], kCb0Need), *c2 = Bytes(s2, first[2], num[2], kCb2Need),
                   *c3 = Bytes(s3, first[3], num[3], kCb3Need);
@@ -405,6 +408,21 @@ bool Decode(int s0, int s2, int s3, const UINT *first, const UINT *num, int side
     out.entry = (int)entry;
     out.rotationOnly = U32(c0, 296) != 0;
     out.reprojectZ = F32(c3, 392);
+    // the plane SteamVR's warp puts every point at: the display's NDC (0, 0, z) through g_matInvFoveProj, its depth along the
+    // display's axis (turning only: far, whatever cb1 holds)
+    out.planeKnown = out.rotationOnly;
+    out.planeW = 0.0f;
+    if (const uint8_t *c1 = Bytes(s1, first[1], num[1], 64)) {
+        float ip[16];
+        memcpy(ip, c1, 64);
+        const double z = out.rotationOnly ? 0.99999 : (double)out.reprojectZ;
+        const double pz = z * ip[10] + ip[14], pw = z * ip[11] + ip[15];
+        const double depth = fabs(pw) > 1e-12 ? -pz / pw : -1.0;
+        if (depth > 0.01 && depth < 1e7) {
+            out.planeKnown = true;
+            out.planeW = (float)(1.0 / depth);
+        }
+    }
     return true;
 }
 
@@ -565,13 +583,16 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
     int why = -1;
     AcquireSRWLockExclusive(&g_shLock);
     const int s0 = Watch(b[0], now.QuadPart), s2 = Watch(b[2], now.QuadPart), s3 = Watch(b[3], now.QuadPart);
+    // (cb1 only for depthWarp: the plane SteamVR's warp puts every point at)
+    const int s1 = g_cfg.depthWarp ? Watch(b[1], now.QuadPart) : -1;
     bool ok = false;
     if (s0 < 0 || s2 < 0 || s3 < 0) {
         why = kNoBuffers;
     } else {
-        ok = Decode(s0, s2, s3, first, num, side, out, why);
-        const int sIdx[3] = { s0, s2, s3 }, roles[3] = { 0, 2, 3 };
-        for (int k = 0; k < 3; ++k) {
+        ok = Decode(s0, s1, s2, s3, first, num, side, out, why);
+        const int sIdx[4] = { s0, s2, s3, s1 }, roles[4] = { 0, 2, 3, 1 };
+        for (int k = 0; k < 4; ++k) {
+            if (sIdx[k] < 0) continue;
             Shadow &s = g_sh[sIdx[k]];
             s.lastDrawDeferred = deferred;
             if (ok && !s.logged) {   // how SteamVR fills it: once per buffer, with the first good decode
@@ -579,7 +600,7 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
                 char slots[32] = "", windows[200] = "";
                 int ls = 0, lw = 0;
                 bool window = false;
-                for (int j = k; j < 3; ++j) {   // the slots of this draw that bind this buffer, and their windows
+                for (int j = k; j < 4; ++j) {   // the slots of this draw that bind this buffer, and their windows
                     if (sIdx[j] != sIdx[k]) continue;
                     const int r = roles[j];
                     ls += snprintf(slots + ls, sizeof(slots) - ls, "%scb%d", ls ? "+" : "", r);
@@ -617,6 +638,11 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
              out.proj[3], out.rotationOnly ? "turning only (at NDC z 0.99999)" : "at one plane (g_flReprojectNDCZ)");
     if (!out.rotationOnly && InterlockedExchange(&g_saidReason[15], 1) == 0)
         LOGI("compositor poses: SteamVR reprojects at NDC z %.5f, not turning only", out.reprojectZ);
+    if (g_cfg.depthWarp && !InterlockedExchange(&g_saidReason[14], 1))
+        LOGI("compositor poses: for depthWarp, SteamVR's warp puts every point %s", !out.planeKnown ? "at a depth not known (no cb1)"
+             : (out.planeW > 1e-3f ? "at one depth: the warp moves points by their inverse depth beyond it" : "far (turning only)"));
+    if (g_cfg.depthWarp && out.planeKnown && out.planeW > 1e-3f && !InterlockedExchange(&g_saidReason[13], 1))
+        LOGI("compositor poses:   that depth: %.2f m along the display's axis", 1.0 / out.planeW);
     return true;
 }
 

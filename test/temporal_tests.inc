@@ -334,6 +334,8 @@ static void EnsureEyeTarget(Gfx &g, EyeTarget &t, int w, int h)
 // VRUPSCALE_TEST_CB_FALLBACK=1: the table's index points at a stale
 // entry (its predicted vsync isn't the target) and the fallback at the right one, as when SteamVR's choice falls back.
 // VRUPSCALE_TEST_CB_TRANSPOSE=1: every matrix written transposed (the other convention), which the reader must refuse.
+// cb1 (FrameData_t: the display's inverse projection) is there too; VRUPSCALE_TEST_CB_PLANE=d (m) says SteamVR's warp puts
+// every point d m away (not turning only: g_flReprojectNDCZ), as [temporal] depthWarp must then know.
 struct CompEye {
     bool valid = false;
     uint32_t frameId = 0;
@@ -349,11 +351,14 @@ static uint32_t g_compVsync = 100;
 static ID3D11Buffer *g_compBuf[4] = {};
 static ID3D11Buffer *g_compUp[4] = {};   // "copy": each buffer's upload buffer; "ring": [1] the one for all three
 static uint32_t g_compRing = 0;
+static ID3D11Buffer *g_compCb1 = nullptr;   // cb1 (every mode but 3, written directly; mode 3 has it in its one buffer)
+static double g_compPlane = 0.0;            // VRUPSCALE_TEST_CB_PLANE (m; 0: turning only)
 
 static void CompRelease()
 {
     for (auto &b : g_compBuf) SafeRelease(b);
     for (auto &b : g_compUp) SafeRelease(b);
+    SafeRelease(g_compCb1);
     g_compMode = 0;
 }
 
@@ -371,6 +376,11 @@ static bool CompInit(Gfx &g, int mode)
             D3D11_BUFFER_DESC u = { sizes[k], D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
             if (FAILED(g.dev->CreateBuffer(&u, nullptr, &g_compUp[k]))) return false;
         }
+    }
+    if (mode != 3) {
+        D3D11_BUFFER_DESC d = { 160, mode == 1 ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER,
+                                mode == 1 ? (UINT)D3D11_CPU_ACCESS_WRITE : 0u, 0, 0 };
+        if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compCb1))) return false;
     }
     if (mode == 3) {   // one buffer: cb0 at constant 0 (32 constants), cb2 at 32 (176), cb3 at 208 (32)
         D3D11_BUFFER_DESC d = { 4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
@@ -397,9 +407,9 @@ static void CompRigid(float *m, const double R[9], const double p[3], bool inver
 }
 
 // OpenVR's projection for raw tangents (GetProjectionRaw's), transposed into the same registers
-static void CompProj(float *m, const double pj[4])
+static void CompProj(float *m, const double pj[4], double n = 0.05, double f = 100.0)
 {
-    const double l = pj[0], r = pj[1], t = pj[2], b = pj[3], n = 0.05, f = 100.0;
+    const double l = pj[0], r = pj[1], t = pj[2], b = pj[3];
     memset(m, 0, 64);
     m[0] = (float)(2.0 / (r - l));
     m[5] = (float)(2.0 / (b - t));
@@ -410,7 +420,32 @@ static void CompProj(float *m, const double pj[4])
     m[14] = (float)(-f * n / (f - n));
 }
 
-// Before eye `eye`'s draw: the table gets its frame (its entry: frame id mod 3), and the three buffers are written and bound
+// The inverse of a 4x4 (Gauss-Jordan with pivoting); false if singular
+static bool CompInverse(const float *m, float *out)
+{
+    double a[4][8];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 8; ++j) a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+    for (int c = 0; c < 4; ++c) {
+        int p = c;
+        for (int i = c + 1; i < 4; ++i)
+            if (fabs(a[i][c]) > fabs(a[p][c])) p = i;
+        if (fabs(a[p][c]) < 1e-12) return false;
+        for (int j = 0; j < 8; ++j) std::swap(a[c][j], a[p][j]);
+        const double d = a[c][c];
+        for (int j = 0; j < 8; ++j) a[c][j] /= d;
+        for (int i = 0; i < 4; ++i)
+            if (i != c) {
+                const double f = a[i][c];
+                for (int j = 0; j < 8; ++j) a[i][j] -= f * a[c][j];
+            }
+    }
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) out[i * 4 + j] = (float)a[i][j + 4];
+    return true;
+}
+
+// Before eye `eye`'s draw: the table gets its frame (its entry: frame id mod 3), and the four buffers are written and bound
 static void CompBind(Gfx &g, int eye)
 {
     const CompEye &ce = g_compEye[eye];
@@ -443,15 +478,28 @@ static void CompBind(Gfx &g, int eye)
         memcpy(g_compTable + 16 + index * 928 + 8, &stale, 4);
     }
     memcpy(g_compTable, &index, 4);
-    uint8_t cb0[304] = {}, cb3[400] = {};
-    const uint32_t e32 = (uint32_t)eye, rotOnly = 1;
+    uint8_t cb0[304] = {}, cb3[400] = {}, cb1[160] = {};
+    const uint32_t e32 = (uint32_t)eye, rotOnly = g_compPlane > 0.0 ? 0u : 1u;
+    {   // cb1: the display's inverse projection (SteamVR's own near and far, not the game's), and g_vScaleBias
+        float dp[16], ip[16];
+        CompProj(dp, ce.proj, 0.1, 50.0);
+        if (!CompInverse(dp, ip)) memset(ip, 0, sizeof(ip));
+        memcpy(cb1, ip, 64);
+        const float sb[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+        memcpy(cb1 + 64, sb, 16);
+    }
     memcpy(cb0 + 288, &e32, 4);
     memcpy(cb0 + 296, &rotOnly, 4);
     CompRigid(m, ce.Rc, ce.pc, false);
     Put(cb3, m);
     memcpy(cb3 + 384, &fallback, 4);
     memcpy(cb3 + 388, &target, 4);
-    const float z = 0.9f;
+    float z = 0.9f;   // (not used while turning only)
+    if (g_compPlane > 0.0) {   // the display's NDC z of a point g_compPlane m away (its projection as in cb1)
+        float dp[16];
+        CompProj(dp, ce.proj, 0.1, 50.0);
+        z = (float)((dp[14] - g_compPlane * dp[10]) / g_compPlane);
+    }
     memcpy(cb3 + 392, &z, 4);
     ID3D11DeviceContext *rc = g.rc;
     auto Write = [&](ID3D11Buffer *b, const void *src, size_t n, size_t at) {
@@ -465,15 +513,18 @@ static void CompBind(Gfx &g, int eye)
         Write(g_compBuf[0], cb0, sizeof(cb0), 0);
         Write(g_compBuf[2], g_compTable, sizeof(g_compTable), 0);
         Write(g_compBuf[3], cb3, sizeof(cb3), 0);
+        Write(g_compCb1, cb1, sizeof(cb1), 0);
     } else if (g_compMode == 2) {
         rc->UpdateSubresource(g_compBuf[0], 0, nullptr, cb0, 0, 0);
         rc->UpdateSubresource(g_compBuf[2], 0, nullptr, g_compTable, 0, 0);
         rc->UpdateSubresource(g_compBuf[3], 0, nullptr, cb3, 0, 0);
+        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     } else if (g_compMode == 4) {   // the upload buffers, then a GPU copy of each into the buffer the draw binds
         Write(g_compUp[0], cb0, sizeof(cb0), 0);
         Write(g_compUp[2], g_compTable, sizeof(g_compTable), 0);
         Write(g_compUp[3], cb3, sizeof(cb3), 0);
         for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
+        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);   // (cb1 directly: only depthWarp reads it)
     } else if (g_compMode == 5) {   // all three into the next place of the one upload buffer, then copies from there
         const UINT o = (g_compRing++ % 3) * 4096, at[4] = { 0, 0, 512, 3328 }, len[4] = { 304, 0, 2800, 400 };
         std::vector<uint8_t> all(4096, 0);
@@ -485,22 +536,24 @@ static void CompBind(Gfx &g, int eye)
             const D3D11_BOX bx = { o + at[k], 0, 0, o + at[k] + len[k], 1, 1 };
             rc->CopySubresourceRegion(g_compBuf[k], 0, 0, 0, 0, g_compUp[1], 0, &bx);
         }
+        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     }
     if (g_compMode == 3) {
         std::vector<uint8_t> all(4096, 0);
         memcpy(all.data(), cb0, sizeof(cb0));
         memcpy(all.data() + 512, g_compTable, sizeof(g_compTable));
         memcpy(all.data() + 3328, cb3, sizeof(cb3));
+        memcpy(all.data() + 3840, cb1, sizeof(cb1));   // (cb1 at constant 240, 10 constants)
         Write(g_compBuf[1], all.data(), all.size(), 0);
         ID3D11DeviceContext1 *rc1 = nullptr;
         if (SUCCEEDED(rc->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&rc1)) && rc1) {
-            ID3D11Buffer *bs[4] = { g_compBuf[1], nullptr, g_compBuf[1], g_compBuf[1] };
-            const UINT first[4] = { 0, 0, 32, 208 }, num[4] = { 32, 0, 176, 32 };
+            ID3D11Buffer *bs[4] = { g_compBuf[1], g_compBuf[1], g_compBuf[1], g_compBuf[1] };
+            const UINT first[4] = { 0, 240, 32, 208 }, num[4] = { 32, 16, 176, 32 };
             rc1->VSSetConstantBuffers1(0, 4, bs, first, num);
             rc1->Release();
         }
     } else {
-        ID3D11Buffer *bs[4] = { g_compBuf[0], nullptr, g_compBuf[2], g_compBuf[3] };
+        ID3D11Buffer *bs[4] = { g_compBuf[0], g_compCb1, g_compBuf[2], g_compBuf[3] };
         rc->VSSetConstantBuffers(0, 4, bs);
     }
 }
@@ -2656,6 +2709,7 @@ static void RunAbDump(Gfx &g, const Sequence &mov, const char *iniBase, const ch
 #include "capture_test.inc"
 #include "depth_test.inc"
 #include "pose_test.inc"
+#include "warp_test.inc"
 
 static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, bool sharedOk, bool qualityOnly)
 {
@@ -2687,6 +2741,10 @@ static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, 
     }
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "pose") == 0) {   // the 3D scene with head poses (tools/ab/pose.sh)
         RunPoseTest(g, world, tIniBase, reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
+        return;
+    }
+    if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "warp") == 0) {   // the pose scene at every refresh (tools/ab/warp.sh)
+        RunWarpTest(g, world, tIniBase, reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
         return;
     }
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "switch") == 0) {   // one test alone (while working on it)
@@ -3132,6 +3190,15 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     World world = MakeWorld(2200, 2000);
     Rng rng(5);
     const int distinct = 4;
+    // VRUPSCALE_TEST_PERF_WARP=mm ([temporal] depthWarp, below): depth in the alpha as the avatar shader writes it
+    // (depthScale 0.25 / metres): a wall 4 m away and panels 0.8 m away over a third of the picture, so that the warp
+    // moves things and uncovers what is behind them. Otherwise alpha 1 (255: no depth for depth=alpha).
+    const double perfWarpMm = EnvStr("VRUPSCALE_TEST_PERF_WARP")[0] ? atof(EnvStr("VRUPSCALE_TEST_PERF_WARP")) : 0.0;
+    auto PerfAlpha = [&](int x, int y) {
+        if (perfWarpMm <= 0.0) return 1.0f;
+        const int cx = x * 6 / W, cy = y * 6 / H;   // (a 6 x 6 grid; a panel where (cx + cy) % 3 == 0)
+        return (cx + cy) % 3 == 0 ? 0.25f / 0.8f : 0.25f / 4.0f;
+    };
     const UINT misc = sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0;
     ID3D11Texture2D *src[distinct] = {};
     std::vector<Image> firstImgs;
@@ -3146,7 +3213,7 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
                 for (int x = 0; x < W; ++x) {
                     V3 c = SceneAt(world, f, e, x + 0.5f, y + 0.5f);
                     float *p = im.at(x, y);
-                    p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = 1;
+                    p[0] = c.r; p[1] = c.g; p[2] = c.b; p[3] = PerfAlpha(x, y);
                 }
             eyesImg.push_back(Quantize8(im));
         }
@@ -3241,12 +3308,22 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     VuPoseShare *perfPs = nullptr;
     const PoseFrame perfPose = { 0.0, -0.05, 0.0, { 0.0, 0.0, 0.0 }, 0.0, -0.9 };
     uint32_t perfPoseNo = 0;
+    // VRUPSCALE_TEST_PERF_WARP=mm (perfWarpMm, above): SteamVR's distortion shader's buffers at the eye draws ([temporal]
+    // poseSource), the eye shown this far to the right of where each frame was rendered, so that [temporal] depthWarp
+    // works at every frame
+    char perfEyes[256] = "";
+    if (perfWarpMm > 0.0) {
+        CHECK(CompInit(g, 1), "performance: the compositor's constant buffers made (the eye %.1f mm from the frame's)", perfWarpMm);
+        snprintf(perfEyes, sizeof(perfEyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n", kPoseProj[0][0],
+                 kPoseProj[0][1], kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3]);
+    }
+    uint32_t perfFrameId = 0;
     for (int m = 0; m < runs; ++m) {
         const bool perPass = m == kPerPass;
         snprintf(ini, sizeof(ini),
                  "[general]\nlogLevel=1\nstatsIntervalSec=0\nhotkeys=0\ngpuTiming=%d\n[match]\nrequireShared=%s\n"
-                 "[upscale]\n%supscaleFactor=%.4f\nsharpness=0.5\n%s[temporal]\ntemporalArea=%s\n%s", (perPass || m == kTemporalFovTimed) ? 1 : 0,
-                 reqShared, modeIni[m], (double)OH / (double)H, sharpIni[m], areaIni[m], extra.c_str());
+                 "[upscale]\n%supscaleFactor=%.4f\nsharpness=0.5\n%s[temporal]\ntemporalArea=%s\n%s%s", (perPass || m == kTemporalFovTimed) ? 1 : 0,
+                 reqShared, modeIni[m], (double)OH / (double)H, sharpIni[m], areaIni[m], extra.c_str(), perfEyes);
         WriteIni(ini);
         Pump(g);
         if (perPass) g_passTimes(nullptr, nullptr, 0, 1);   // discard anything older
@@ -3294,6 +3371,22 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
                     Sleep(0);
                 }
                 lastDraw[e] = t;
+                if (perfWarpMm > 0.0) {   // (a new frame each time: rendered at perfPose, shown perfWarpMm to the right)
+                    CompEye &ce = g_compEye[e];
+                    R3 hr;
+                    P3 p;
+                    hr = HeadRot(perfPose);
+                    p = P3Add(perfPose.head, RMul(hr, { e ? 0.032 : -0.032, 0.0, 0.0 }));
+                    ce.valid = true;
+                    ce.frameId = ++perfFrameId;
+                    memcpy(ce.R, hr.m, sizeof(ce.R));
+                    memcpy(ce.Rc, hr.m, sizeof(ce.Rc));
+                    const P3 pc = P3Add(p, RMul(hr, { perfWarpMm * 0.001, 0.0, 0.0 }));
+                    ce.p[0] = p.x; ce.p[1] = p.y; ce.p[2] = p.z;
+                    ce.pc[0] = pc.x; ce.pc[1] = pc.y; ce.pc[2] = pc.z;
+                    for (int j = 0; j < 4; ++j) ce.proj[j] = kPoseProj[e][j];
+                    g_compVsync += 2;
+                }
                 DrawEye(g, tgt, views[e], e, nullptr, false);
             }
             if (timeIt) { g.ctx->End(ts[size_t(mi) * 2 + 1]); g.ctx->End(djf[mi]); }
@@ -3382,6 +3475,7 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     ClearAll(g);
     SafeRelease(views[0]); SafeRelease(views[1]); SafeRelease(app);
     for (auto &t2 : src) SafeRelease(t2);
+    if (perfWarpMm > 0.0) { CompRelease(); g_compEye[0].valid = g_compEye[1].valid = false; }
     tgt.Release();
     Settle(g);
 }

@@ -127,7 +127,12 @@
     X(T_ACCUML3F_X2,   "temporal.hlsl", "TPASS=5;XFORM=2;SHARPHIST=1;DEPTH=1;HMODEL=1;FRAMES=1") \
     X(T_RINGCELL,      "temporal.hlsl", "TPASS=20")                           \
     X(T_REFINE_DF,     "temporal.hlsl", "TPASS=9;LOCAL=1;DEPTH=1;HMODEL=1;FRAMES=1") \
-    X(T_REFINE_G_DF,   "temporal.hlsl", "TPASS=9;LOCAL=0;DEPTH=1;HMODEL=1;FRAMES=1")
+    X(T_REFINE_G_DF,   "temporal.hlsl", "TPASS=9;LOCAL=0;DEPTH=1;HMODEL=1;FRAMES=1") \
+    /* [temporal] depthWarp: at a refresh, the frame moved by the eye's movement since the game rendered it */ \
+    X(T_WMAX,          "temporal.hlsl", "TPASS=21")                           \
+    X(T_WPLAN,         "temporal.hlsl", "TPASS=23")                           \
+    X(T_WARP,          "temporal.hlsl", "TPASS=24")                           \
+    X(T_WMASK,         "temporal.hlsl", "TPASS=25;HMODEL=1")
 
 #ifdef __cplusplus
 namespace vu {

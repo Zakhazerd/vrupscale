@@ -73,6 +73,10 @@
 #define TP_RING     18   // [temporal] frames: this frame into the ring of the last frames
 #define TP_RINGCHK  19   // ... and before it: is the oldest kept frame still where the poses say?
 #define TP_RINGCELL 20   // ... and the same asked of every 8 x 8 input pixels (for REFINE)
+#define TP_WMAX     21   // [temporal] depthWarp: the nearest depth in each 16 x 16 input pixels (new frames)
+#define TP_WPLAN    23   // ... at a refresh: the proxy's frame, the eye's movement since, warp or not
+#define TP_WARP     24   // ... the proxy moved by it into the texture the compositor samples this refresh
+#define TP_WMASK    25   // ... and at new frames: which of REFINE's cells move with the world
 
 #ifndef TPASS
 #define TPASS TP_LUMA
@@ -158,6 +162,14 @@ cbuffer TParams : register(b0)
     float4 Proj1;      // picture's top edge is at raw bottom); slice 1's
     float4 EyePose0[3]; // FRAMES: slice 0's eye in the tracking space for this frame (rows: world from eye, the position in w)
     float4 EyePose1[3]; // ... slice 1's
+    // [temporal] depthWarp (WPLAN, WARP; zero otherwise)
+    float4 WarpInfo;    // x warpMin, y warpMax (output px), z 0, w depthScale (m)
+    uint4  WarpFlags;   // x: 1 << z slice z's movement given (WarpDelta); y..w 0
+    float4 WarpDelta[2]; // per slice: xyz the eye's movement since the game rendered the frame on show (that frame's eye
+                        // space, m: SteamVR's own poses for the draw); w the inverse depth (1/m) SteamVR's own warp puts every
+                        // point at (0: far, turning only)
+    float4 WarpStep[2]; // (WMASK) per slice: xyz the eye's movement from the frame before to this one (in the frame before's
+                        // eye space) over the depth's scale, as PoseR*.w has it with frames; w 1 if known, else 0
 };
 
 // [temporal] frames: Cams, per slice CAM_STRIDE bytes: the newest slot (uint), how far the oldest kept frame's
@@ -2902,6 +2914,458 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
     }
 }
 
+// =============================================================================================
+#elif TPASS == TP_WMAX || TPASS == TP_WPLAN || TPASS == TP_WARP || TPASS == TP_WMASK
+
+// [temporal] depthWarp. SteamVR shows a game frame at every refresh until the next one comes (at 45 frames a second on a
+// 75 Hz headset: once or twice), turned from the pose the game rendered it with to the head's pose at that refresh. The
+// turn is all it corrects, so when the head moves (swaying, leaning past something) near things jump back at every refresh
+// that shows a frame again. Here, before the compositor's draw, the proxy is moved by the eye's movement since the game
+// rendered the frame, each pixel by its own depth (the alpha: depthScale / distance), into a texture of the stream's own
+// that the draw samples instead (the turn stays SteamVR's). The poses are SteamVR's own for the draw (WarpDelta: the CPU
+// reads them from the distortion shader's constants, [temporal] poseSource): the frame's render pose and the pose it is
+// turned to, exact at every refresh. When SteamVR's own warp puts every point at a plane (not turning only), it moves
+// points at the plane's depth already: the movement here is by the inverse depth beyond the plane's (WarpDelta.w).
+//
+// WPLAN (one group per slice): the proxy must show the stream's newest frame (the link's fingerprint is DECIDE's newest),
+// the movement must be given; then the most any pixel of the area moves by it; nothing is warped for less than WarpInfo.x
+// output px everywhere or more than WarpInfo.y anywhere. Whatever it decides, WARP then writes the warped picture (or copies
+// the proxy into it).
+//
+// WARP: for each output pixel, the point of the frame that the moved eye sees there, by fixed-point iteration (where the
+// point is, by the depth there) from two seeds: the nearest depth around, and the pixel's own. Of those that converge the
+// nearest wins (it hides the rest); the proxy there by Catmull-Rom. Where none converges, the moved eye sees what the frame
+// doesn't show (just uncovered, beside something nearer): the frame's background just beyond the nearer thing's edge is
+// stretched over the gap (WARP_FILL 1; 0 leaves the unwarped pixel, the nearer thing's own). Each of REFINE's cells is
+// moved, or left as SteamVR shows it, by which of the two its own motion says is nearer the truth (WMASK's cells, WARP_MASK
+// 3): a thing that moves along with the head (the user's hands, someone walking alongside) is left alone, since moving it
+// by the head's movement as if it stood still would put it where it isn't. An alpha of 255 is no depth (HasDepth): it
+// doesn't move, and a frame without depth (GLOBAL's Model + 56) isn't warped at all (WPLAN). The
+// movement fades out over a band inside the area's edge; outside the area the proxy is copied. (Measured in the warp
+// scene, leaning at 25 cm/s, the whole picture at refreshes that show a frame again: no mask, WARP_MASK 0, 32.07 dB, but a
+// thing that moved along with the head 7.97 against 15.49 unwarped, and the stick turning against the lean 19.20 against
+// 20.96; WMASK's rule with WARP_KEEP 31.93, 14.24 and 20.96; REFINE's own choice as the mask, WARP_MASK 1, left the room's
+// finest textures unwarped, 5 dB worse there; the gap filled with the unwarped pixel, 1.5 dB worse over the whole picture
+// and 9 dB on what is uncovered; Lanczos-3, WARP_SAMPLE 2, 0.2 dB better than Catmull-Rom at seven times the loads.)
+#define WARP_STRIDE 128u
+// Warp, per slice at b = 128 z (bytes): b + 0 WPLAN's decision (0 warp, else why not) and the movement used (3 floats);
+//   b + 16 the count of each decision (8); b + 48 the largest correction warped (output px, float bits), b + 52 their sum
+//   (1/16 px); b + 56 the area's largest alpha and WPLAN's correction at this refresh (float bits)
+
+// input px (pixel centres at +0.5) <-> tangents (x right, y up) in the eye's camera, as PoseMotion has them
+float2 WTan(float2 s, float4 pj)
+{
+    const float2 t = s / float2(Size01.xy);
+    return float2(pj.x + t.x * (pj.y - pj.x), pj.w - t.y * (pj.w - pj.z));
+}
+float2 WPix(float2 t, float4 pj) { return float2((t.x - pj.x) / (pj.y - pj.x), (pj.w - t.y) / (pj.w - pj.z)) * float2(Size01.xy); }
+
+#if TPASS == TP_WMAX
+// The largest alpha (the nearest depth) in each 16 x 16 input pixels of the work area (an L4 pixel): LUMA's groups, new
+// frames only.
+Texture2DArray<float4>   Src : register(t0);
+RWTexture2DArray<float>  WMax : register(u0);
+groupshared float gsA[64];
+
+[numthreads(8, 8, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    const uint z = gid.z;
+    const uint2 blk = WorkLo(1) / 8u + gid.xy;
+    const uint2 p0 = blk * 16u + gt.xy * 2u;
+    float a = 0.0;
+    [unroll] for (uint j = 0; j < 4; ++j) {
+        const uint2 p = min(p0 + uint2(j & 1u, j >> 1), Size01.xy - 1u);
+        const float aj = Src.Load(int4(min(p + SrcRect.xy, SrcRect.zw - 1u), z + Misc.x, 0)).a;
+        a = max(a, HasDepth(aj) ? aj : 0.0);   // (255: no depth there)
+    }
+    gsA[gi] = a;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint s = 32; s > 0; s >>= 1) {
+        if (gi < s) gsA[gi] = max(gsA[gi], gsA[gi + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0 && all(blk < Size4Out.xy)) WMax[uint3(blk, z)] = gsA[0];
+}
+
+#elif TPASS == TP_WMASK
+// Per REFINE cell of a new frame (its args): 1 if the warp moves the cell, 0 if it is left as SteamVR shows it. Of the
+// cell's motion from the last frame to this one (f, REFINE's), SteamVR's warp takes care of the head's turn (r: the poses'
+// turn alone) and this warp of the parallax of the eye's movement at the cell's depth (t: by the poses, WarpStep; where
+// they don't give it, the head model at the cell's depth less the model far away). The rest, o = f - r - t, is the cell's
+// own: a thing that moves by itself, turning or walking with the stick. At a refresh that shows the frame again, the
+// head and the cell having gone on as they went, the cell is off by o if it is warped and by t + o = f - r if not: so it
+// is warped where |o| <= |f - r|, with WARP_OWN hundredths of an input px to spare (f is noisy: a cell whose texture is
+// finer than its pixels gets a local motion that is the world's give or take the aliasing). A thing that moves along
+// with the head (the user's hands, someone walking alongside) has f - r about 0 and is left alone; one that moves its
+// own way across the head's movement, and the world while the stick turns the picture against the parallax, is warped
+// only where that is the nearer.
+#ifndef WARP_OWN
+#define WARP_OWN 50
+#endif
+#ifndef WARP_VOTE    // a cell is left alone only if at least this many of the 3 x 3 cells round it (itself among them)
+#define WARP_VOTE 1  // would be (1: its own say)
+#endif
+#ifndef WARP_KEEP    // 1: a cell is left alone only if it would be in this frame and was in the last one too (aliasing makes a
+#define WARP_KEEP 1  // fine texture's motion look off in one frame and not the next; a thing moving along with the head stays so)
+#endif               // (leaning: 31.93 dB with it, 31.22 without; WARP_OWN 100 and WARP_VOTE 4 add under 0.1 and cost the stick 0.26)
+Texture2DArray<float4>   Flow2 : register(t0);
+ByteAddressBuffer        Model : register(t1);
+Texture2DArray<float4>   Src : register(t2);     // its alpha: inverse depth
+RWTexture2DArray<float>  WMask : register(u0);   // (R32_FLOAT: bit 0 warp it, bit 1 this frame alone would leave it alone)
+
+// Where the point seen at c (L0 px) with inverse depth w was last frame by the poses' turn and the eye's movement
+// (WarpStep), minus c: PoseMotion's, with the movement it has only with frames
+float2 WPoseMove(float2 c, float w, uint z)
+{
+    const float4 pj = z == 0 ? Proj0 : Proj1;
+    const float4 r0 = z == 0 ? PoseR0[0] : PoseR1[0];
+    const float4 r1 = z == 0 ? PoseR0[1] : PoseR1[1];
+    const float4 r2 = z == 0 ? PoseR0[2] : PoseR1[2];
+    const float2 sz = float2(Size01.xy);
+    const float2 t = (c + 0.5) / sz;
+    const float3 d = float3(pj.x + t.x * (pj.y - pj.x), pj.w - t.y * (pj.w - pj.z), -1.0);   // camera: -z ahead, y up
+    const float3 p = float3(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d)) + WarpStep[z].xyz * w;
+    const float2 tp = p.xy / max(-p.z, 1e-3);
+    return float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * sz - 0.5 - c;
+}
+
+// 1 if the cell at L2 px id of slice z is better warped (see above); fd: the frame has depth (Model + 56)
+float WWorld(int2 id, uint z, bool fd)
+{
+    const float4 f = Flow2.Load(int4(id, z, 0));
+    const float2 c0 = (float2(id) + 0.5) * 4.0 - 0.5;   // (REFINE's cell centre, L0 px, and its depth as REFINE takes it)
+    const int2 p = clamp(int2(floor(c0 + 0.5)), 0, int2(Size01.xy) - 1);
+    float wd = Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).a;
+    if (!HasDepth(wd) || !fd) wd = 0.0;
+    const float2 r = PoseMotion(c0, 0.0, z);
+    const float2 t = (PoseInfo.x != 0.0 && WarpStep[z].w != 0.0) ? WPoseMove(c0, wd, z) - r
+                                                                 : HeadModel(Model, c0, wd, z) - HeadModel(Model, c0, 0.0, z);
+    return length(f.xy - r - t) <= length(f.xy - r) + WARP_OWN * 0.01 ? 1.0 : 0.0;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    if (any(tid.xy >= RefCells.zw)) return;
+    const uint3 id = uint3(RefCells.xy + tid.xy, tid.z);
+    if (any(id.xy >= Size23.xy)) return;
+    const bool fd = asfloat(Model.Load(id.z * 64 + 56)) != 0.0;
+    float m = WWorld(int2(id.xy), id.z, fd);
+#if WARP_VOTE > 1
+    if (m == 0.0) {   // (left alone only where enough of the cells round it would be too: REFINE's cells of this frame)
+        uint n = 0;
+        [unroll] for (int j = 0; j < 9; ++j) {
+            const int2 q = int2(id.xy) + int2(j % 3 - 1, j / 3 - 1);
+            if (all(q >= int2(RefCells.xy)) && all(q < int2(RefCells.xy + RefCells.zw)) && all(q < int2(Size23.xy)))
+                n += WWorld(q, id.z, fd) == 0.0 ? 1u : 0u;
+        }
+        m = n >= WARP_VOTE ? 0.0 : 1.0;
+    }
+#endif
+#if WARP_KEEP
+    const uint leave = m == 0.0 ? 1u : 0u, was = uint(WMask[id]);
+    WMask[id] = float(((leave & (was >> 1)) != 0u ? 0u : 1u) | (leave << 1));
+#else
+    WMask[id] = m;
+#endif
+}
+
+#elif TPASS == TP_WPLAN
+// One group per slice, at a refresh the CPU warps (its own args): see the top of this section.
+Texture2DArray<float>  WMax : register(t0);
+ByteAddressBuffer      Ctrl : register(t1);
+ByteAddressBuffer      Model : register(t2);   // (+ 56: whether the newest frame has depth at all)
+RWByteAddressBuffer    Link : register(u0);    // (read only: the fingerprint this texture's proxy shows)
+RWByteAddressBuffer    Warp : register(u1);
+RWByteAddressBuffer    State : register(u2);   // (read only: DECIDE's newest fingerprint)
+groupshared float gsP[256];
+
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    const uint z = gid.z, b = z * WARP_STRIDE;
+    const float4 pj = z == 0 ? Proj0 : Proj1;
+    // the area (the newest frame's region, Ctrl 12) and the reach of the largest correction, in L4 pixels: the nearest
+    // depth there
+    const float2 org = float2(UnpackOrg(Ctrl.Load(12)));
+    const float reach = WarpInfo.y * ScaleInfo.z;
+    const int2 lo = max(int2(floor((org * ScaleInfo.zw - reach) / 16.0)), 0);
+    const int2 hi = min(int2(ceil(((org + float2(Region.zw)) * ScaleInfo.zw + reach) / 16.0)), int2(Size4Out.xy));
+    const int2 n = max(hi - lo, 0);
+    float a = 0.0;
+    for (uint i = gi; i < uint(n.x * n.y); i += 256u) a = max(a, WMax.Load(int4(lo + int2(i % uint(n.x), i / uint(n.x)), z, 0)));
+    gsP[gi] = a;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint s = 128; s > 0; s >>= 1) {
+        if (gi < s) gsP[gi] = max(gsP[gi], gsP[gi + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0) return;
+    const float amax = gsP[0];
+    uint why = 0u;   // 0 warp; 1 the proxy shows another frame than the newest; 2 that frame has no depth (alpha 255 almost
+                     // everywhere: GLOBAL's Model + 56); 3 (unused); 4 no movement given; 5 the eye moved more than 25 cm;
+                     // 6 less than warpMin; 7 more than warpMax
+    float3 delta = 0.0;
+    float corr = 0.0;
+    const uint3 lk = Link.Load3(0);
+    const uint2 newest = State.Load2(16u + ((State.Load(12) + 3u) % 4u) * 8u);   // (DECIDE's ring of 4)
+    if (State.Load(8) == 0u || lk.z == 0u || lk.x != newest.x || lk.y != newest.y) {
+        why = 1u;
+    } else if (asfloat(Model.Load(z * 64u + 56u)) == 0.0) {
+        why = 2u;
+    } else if (!(WarpFlags.x & (1u << z))) {
+        why = 4u;
+    } else {
+        delta = WarpDelta[z].xyz;
+        const float wp = WarpDelta[z].w;
+        if (length(delta) > 0.25) {
+            why = 5u;
+        } else {   // the most a point moves in the area: |Delta.xy + t Delta.z| (w - wp) / (1 + Delta.z w), w the nearest's
+            const float w = amax / max(WarpInfo.w, 1e-6), wb = max(w - wp, wp);
+            const float2 ta = WTan(org * ScaleInfo.zw, pj), tb = WTan((org + float2(Region.zw)) * ScaleInfo.zw, pj);
+            const float tm = max(max(abs(ta.x), abs(tb.x)), max(abs(ta.y), abs(tb.y)));
+            const float2 ppt = float2(Size4Out.zw) / float2(pj.y - pj.x, pj.w - pj.z);
+            corr = wb * (length(delta.xy) + tm * abs(delta.z)) / max(1.0 - abs(delta.z) * w, 0.1) * max(ppt.x, ppt.y);
+            why = corr < WarpInfo.x ? 6u : (corr > WarpInfo.y ? 7u : 0u);
+        }
+    }
+    Warp.Store4(b, uint4(why, asuint(delta)));
+    Warp.Store(b + 16u + why * 4u, Warp.Load(b + 16u + why * 4u) + 1u);
+    if (why == 0u) {
+        Warp.Store(b + 48u, asuint(max(asfloat(Warp.Load(b + 48u)), corr)));
+        Warp.Store(b + 52u, Warp.Load(b + 52u) + uint(corr * 16.0 + 0.5));
+    }
+    Warp.Store2(b + 56u, asuint(float2(amax, corr)));
+}
+
+#elif TPASS == TP_WARP
+// 16 x 16 proxy pixels a group over the whole proxy, the slices in z: see the top of this section.
+Texture2DArray<float4>   Proxy : register(t0);   // (read as the UAV writes it: the values stored)
+Texture2DArray<float4>   Src : register(t1);
+Texture2DArray<float4>   Flow2 : register(t2);
+Texture2DArray<float>    WMax : register(t3);
+ByteAddressBuffer        Ctrl : register(t4);
+ByteAddressBuffer        Warp : register(t5);
+Texture2DArray<float>    WMask : register(t6);
+RWTexture2DArray<float4> Out : register(u0);
+groupshared uint gsT;    // the tile's nearest depth within reach (the alpha, float bits)
+
+#ifndef WARP_ITERS
+#define WARP_ITERS 3
+#endif
+#ifndef WARP_TOL     // hundredths of an output px: a point is where the moved eye sees it if its place is this close
+#define WARP_TOL 50
+#endif
+#ifndef WARP_MASK    // which points move: 3 those in WMASK's cells (see WMASK); 0 all; 1 those in REFINE's
+#define WARP_MASK 3  // cells that follow the head (Flow2.w > 0.5), cell by cell; 2 the same, blended between the four nearest
+#endif               // cells' centres (0..2: tests)
+#ifndef WARP_FILL    // what a gap shows (see above): 1 the background beyond the nearer thing's edge, 0 the unwarped pixel
+#define WARP_FILL 1
+#endif
+#ifndef WARP_SAMPLE  // how the proxy is resampled at a moved point: 1 Catmull-Rom (5 bilinear taps), 2 Lanczos-3 (6 x 6, kept
+#define WARP_SAMPLE 1 // within the 2 x 2 round it), 0 the nearest pixel (tests)
+#endif
+
+static float4 gPj;
+static float3 gD;
+static float gWp;                     // the inverse depth SteamVR's own warp puts every point at (0: far)
+static float2 gOrg, gAreaHi, gBand;   // the area (content output px) and the fade's width on each side (0: none, the border)
+static uint gZ;
+
+// the alpha at input px s (nearest pixel), and how much of the head's movement moves it (0..1): the fade near the area's
+// edge, and whether its cell follows the head
+float2 WAt(float2 s)
+{
+    const int2 c = clamp(int2(floor(s)), 0, int2(Size01.xy) - 1);
+    const float a = Src.Load(int4(min(uint2(c) + SrcRect.xy, SrcRect.zw - 1u), gZ + Misc.x, 0)).a;
+    const float2 o = s * ScaleInfo.xy;   // content output px
+    const float2 dl = (o - gOrg) / max(gBand, 1e-3), dh = (gAreaHi - o) / max(gBand, 1e-3);
+    float f = saturate(min(min(gBand.x > 0.0 ? dl.x : 9.0, gBand.x > 0.0 ? dh.x : 9.0), min(gBand.y > 0.0 ? dl.y : 9.0, gBand.y > 0.0 ? dh.y : 9.0)));
+    if (any(o < gOrg) || any(o > gAreaHi) || !HasDepth(a)) f = 0.0;
+#if WARP_MASK == 3
+    if (f > 0.0) f *= float(uint(WMask.Load(int4(clamp(c / 4, 0, int2(Size23.xy) - 1), gZ, 0))) & 1u);   // (bit 0, WMASK)
+#elif WARP_MASK == 1
+    if (f > 0.0) f *= Flow2.Load(int4(clamp(c / 4, 0, int2(Size23.xy) - 1), gZ, 0)).w > 0.5 ? 1.0 : 0.0;
+#elif WARP_MASK == 2
+    if (f > 0.0) {   // (the cells' centres are at 4 i + 2 input px)
+        const float2 g = s / 4.0 - 0.5;
+        const int2 g0 = int2(floor(g));
+        const float2 gf = g - float2(g0);
+        float m[4];
+        [unroll] for (uint j = 0; j < 4; ++j)
+            m[j] = Flow2.Load(int4(clamp(g0 + int2(j & 1u, j >> 1), 0, int2(Size23.xy) - 1), gZ, 0)).w > 0.5 ? 1.0 : 0.0;
+        f *= lerp(lerp(m[0], m[1], gf.x), lerp(m[2], m[3], gf.x), gf.y);
+    }
+#endif
+    return float2(a, f);
+}
+
+// the inverse depth a point moves by: the plane's where it doesn't move here (f 0), its own where it does
+float WEff(float2 af, float wScale) { return gWp + af.y * (af.x * wScale - gWp); }
+
+// where the moved eye's warped picture has the point at tangents t of the frame, inverse depth w (after SteamVR's warp
+// at the plane gWp: the identity for w = gWp)
+float2 WFwdT(float2 t, float w)
+{
+    return (gD.xy * gWp * (1.0 + gD.z * w) + t - gD.xy * w) / max((1.0 + gD.z * w) * (1.0 - gD.z * gWp), 0.1);
+}
+// ... and back: the tangents of the frame whose point (inverse depth w) shows at tq
+float2 WInvT(float2 tq, float w) { return tq * (1.0 + gD.z * w) * (1.0 - gD.z * gWp) + gD.xy * (w - gWp * (1.0 + gD.z * w)); }
+
+float4 WSampleCR(float2 o, uint slice)   // Catmull-Rom with 5 bilinear taps at proxy px o (centres at +0.5)
+{
+    const float2 inv = 1.0 / float2(DstRect.zw);
+    const float2 t = o - 0.5, tc = floor(t), f = t - tc;
+    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    const float2 w12 = w1 + w2;
+    const float2 p0 = (tc - 0.5) * inv, p3 = (tc + 2.5) * inv, p12 = (tc + 0.5 + w2 / w12) * inv;
+    float4 c = Proxy.SampleLevel(LinearClamp, float3(p12, slice), 0) * (w12.x * w12.y);
+    float ws = w12.x * w12.y;
+    c += Proxy.SampleLevel(LinearClamp, float3(p12.x, p0.y, slice), 0) * (w12.x * w0.y); ws += w12.x * w0.y;
+    c += Proxy.SampleLevel(LinearClamp, float3(p0.x, p12.y, slice), 0) * (w0.x * w12.y); ws += w0.x * w12.y;
+    c += Proxy.SampleLevel(LinearClamp, float3(p3.x, p12.y, slice), 0) * (w3.x * w12.y); ws += w3.x * w12.y;
+    c += Proxy.SampleLevel(LinearClamp, float3(p12.x, p3.y, slice), 0) * (w12.x * w3.y); ws += w12.x * w3.y;
+    return max(c / ws, 0.0);
+}
+
+float WSincPi(float x)
+{
+    x *= 3.14159265;
+    return abs(x) < 1e-4 ? 1.0 : sin(x) / x;
+}
+
+float4 WSample(float2 o, uint slice)   // the proxy at proxy px o (centres at +0.5), by WARP_SAMPLE
+{
+#if WARP_SAMPLE == 0
+    return Proxy.Load(int4(clamp(int2(floor(o)), 0, int2(DstRect.zw) - 1), slice, 0));
+#elif WARP_SAMPLE == 2
+    const float2 t = o - 0.5;
+    const int2 tc = int2(floor(t));
+    const float2 f = t - float2(tc);
+    float wx[6], wy[6], sx = 0.0, sy = 0.0;
+    [unroll] for (int k = 0; k < 6; ++k) {
+        const float dx = f.x - float(k - 2), dy = f.y - float(k - 2);
+        wx[k] = WSincPi(dx) * WSincPi(dx / 3.0);
+        wy[k] = WSincPi(dy) * WSincPi(dy / 3.0);
+        sx += wx[k];
+        sy += wy[k];
+    }
+    const int2 mx = int2(DstRect.zw) - 1;
+    float4 c = 0.0, lo = 1e9, hi = -1e9;
+    [unroll] for (int j = 0; j < 6; ++j) {
+        float4 row = 0.0;
+        [unroll] for (int i = 0; i < 6; ++i) {
+            const float4 v = Proxy.Load(int4(clamp(tc + int2(i - 2, j - 2), 0, mx), slice, 0));
+            row += v * wx[i];
+            if (i >= 2 && i <= 3 && j >= 2 && j <= 3) { lo = min(lo, v); hi = max(hi, v); }
+        }
+        c += row * wy[j];
+    }
+    return clamp(c / (sx * sy), lo, hi);   // (no ringing beyond the 2 x 2 round it)
+#else
+    return WSampleCR(o, slice);
+#endif
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    gZ = gid.z;
+    const uint slice = gZ + Misc.x;
+    const uint2 q = gid.xy * 16u + gt.xy;   // proxy px
+    const uint4 plan = Warp.Load4(gZ * WARP_STRIDE);
+    gPj = gZ == 0 ? Proj0 : Proj1;
+    gD = asfloat(plan.yzw);
+    gWp = WarpDelta[gZ].w;
+    gOrg = float2(UnpackOrg(Ctrl.Load(12)));
+    gAreaHi = gOrg + float2(Region.zw);
+    // the fade's width: the blend band, and at least twice the largest correction; none along the picture's own border
+    const float band = max(float(Misc.w), 2.0 * WarpInfo.y);
+    gBand = float2(gOrg.x > 0.5 || gAreaHi.x < float(Size4Out.z) - 0.5 ? band : 0.0, gOrg.y > 0.5 || gAreaHi.y < float(Size4Out.w) - 0.5 ? band : 0.0);
+    const float2 tile0 = float2(gid.xy * 16u) - float2(DstRect.xy);   // the tile's corner, content output px
+    const bool area = plan.x == 0u && all(tile0 + 16.0 > gOrg) && all(tile0 < gAreaHi);
+    // the tile's nearest depth within reach of the largest correction (WMAX's 16 x 16 input px blocks)
+    if (gi == 0) gsT = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (area && gi < 25) {
+        const float reach = WarpInfo.y * ScaleInfo.z;
+        const int2 lo = int2(floor((tile0 * ScaleInfo.zw - reach) / 16.0)), hi = int2(floor(((tile0 + 16.0) * ScaleInfo.zw + reach) / 16.0));
+        const int2 c = lo + int2(gi % 5u, gi / 5u);
+        if (all(c <= hi) && all(c >= 0) && all(c < int2(Size4Out.xy))) {
+            uint was;
+            InterlockedMax(gsT, asuint(WMax.Load(int4(c, gZ, 0))), was);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(q >= DstRect.zw)) return;
+    const float4 here = Proxy.Load(int4(q, slice, 0));
+    float tileCorr = 0.0;
+    const float wScale = 1.0 / max(WarpInfo.w, 1e-6);
+    if (area) {   // the most this tile's points can move (as WPLAN's bound, over the tile's tangents)
+        const float w = asfloat(gsT) * wScale, wb = max(w - gWp, gWp);
+        const float2 ta = WTan(tile0 * ScaleInfo.zw, gPj), tb = WTan((tile0 + 16.0) * ScaleInfo.zw, gPj);
+        const float tm = max(max(abs(ta.x), abs(tb.x)), max(abs(ta.y), abs(tb.y)));
+        const float2 ppt = float2(Size4Out.zw) / float2(gPj.y - gPj.x, gPj.w - gPj.z);
+        tileCorr = wb * (length(gD.xy) + tm * abs(gD.z)) / max(1.0 - abs(gD.z) * w, 0.1) * max(ppt.x, ppt.y);
+    }
+    const float2 oc = float2(q) - float2(DstRect.xy) + 0.5;   // this pixel's centre, content output px
+    if (!area || tileCorr < WarpInfo.x || any(oc < 0.0) || any(oc > float2(Size4Out.zw))) {
+        Out[uint3(q, slice)] = here;   // (copied as it is: nothing here moves by as much as warpMin)
+        return;
+    }
+    // the point the moved eye sees here: from the nearest depth around, and from this pixel's own
+    const float2 sq = oc * ScaleInfo.zw;
+    const float2 tq = WTan(sq, gPj);
+    float bestA = -1.0;
+    float2 bestS = sq;
+    [unroll] for (uint seed = 0; seed < 2; ++seed) {
+        float w = seed == 0 ? asfloat(gsT) * wScale : WEff(WAt(sq), wScale);
+        float2 s = WPix(WInvT(tq, w), gPj);
+        [unroll] for (uint it = 0; it < WARP_ITERS; ++it) {
+            w = WEff(WAt(s), wScale);
+            s = WPix(WInvT(tq, w), gPj);
+        }
+        const float2 af = WAt(s);
+        const float we = WEff(af, wScale);
+        const float res = length((WPix(WFwdT(WTan(s, gPj), we), gPj) - sq) * ScaleInfo.xy);   // output px
+        const bool inside = all(s >= 0.0) && all(s <= float2(Size01.xy));
+        if (inside && res < WARP_TOL * 0.01 && af.x > bestA) { bestA = af.x; bestS = s; }
+    }
+    float4 c = here;   // (no point found: just uncovered; the unwarped pixel stays)
+    if (bestA >= 0.0) {
+        const float2 o = bestS * ScaleInfo.xy;   // its place in the proxy's content (output px)
+        if (length(o - oc) >= 0.1) c = WSample(o + float2(DstRect.xy), slice);
+    }
+#if WARP_FILL
+    else {
+        // A gap: what the moved eye sees here is hidden in the frame behind something nearer. The frame's background nearest
+        // to it lies beyond that thing's edge, the way a point's place in the frame goes as it nears (from far to the
+        // nearest depth around): step there from this pixel's own place until the depth is clearly farther, at most as far
+        // as the parallax reaches.
+        const float2 sFar = WPix(WInvT(tq, gWp), gPj), sNear = WPix(WInvT(tq, asfloat(gsT) * wScale), gPj);
+        const float2 span = sNear - sFar;
+        const float len = length(span);
+        if (len > 0.25) {
+            const float2 dir = span / len;
+            const float a0 = WAt(sq).x;
+            const uint n = min(uint(ceil(len)) + 2u, 40u);
+            for (uint i = 1; i <= n; ++i) {
+                const float2 si = sq + dir * float(i);
+                if (any(si < 0.0) || any(si >= float2(Size01.xy))) break;
+                const float ai = WAt(si).x;
+                if (ai < a0 * 0.85 - 0.004) {   // (clearly farther: the background)
+                    c = WSample((si + dir * 0.5) * ScaleInfo.xy + float2(DstRect.xy), slice);
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    Out[uint3(q, slice)] = c;
+}
+#endif
 // =============================================================================================
 #elif TPASS == TP_COPY
 

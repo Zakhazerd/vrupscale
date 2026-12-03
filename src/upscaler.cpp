@@ -244,6 +244,7 @@ TexState::~TexState()
     DeferRelease(fxUAV.Detach());
     DeferRelease(fxSRV.Detach());
     DeferRelease(fx.Detach());
+    DeferRelease(proxyRaw.Detach());
     DeferRelease(proxyUAV.Detach());
     DeferRelease(proxy.Detach());
     InterlockedDecrement(&g_stats.liveTexStates);
@@ -261,6 +262,9 @@ ViewEntry::~ViewEntry()
     DeferRelease(rec.link.Detach());
     DeferRelease(rec.fxUAV.Detach());
     DeferRelease(rec.fxSRV.Detach());
+    DeferRelease(rec.warpOut.Detach());
+    DeferRelease(rec.proxyRaw.Detach());
+    DeferRelease(warpSRV.Detach());
     DeferRelease(proxySRV.Detach());
     DeferRelease(srcRead.Detach());
     DeferRelease(static_cast<IUnknown *>(tex.Detach()));
@@ -448,6 +452,7 @@ struct QJob {
     UINT first, count;    // slices
     int side;             // the eye, if the viewport it is drawn into says (0 left, 1 right; -1 not known)
     CompPose cp;          // [temporal] poseSource: what the compositor's own shader reads at this draw (if read)
+    bool warp = false;    // [temporal] depthWarp: the refresh it is for is warped (StreamWarpPlan)
 };
 
 struct CtxState {
@@ -460,6 +465,7 @@ struct CtxState {
     Ref<ID3D11Device> dev;
     DevState *ds = nullptr;
     ViewEntry *bound[kSlots] = {};        // PS slots currently holding one of our proxies (owned refs)
+    bool warpBound[kSlots] = {};          // ... of those, slots we bound to the stream's warped picture ([temporal] depthWarp)
     ID3D11ShaderResourceView *unticked[kSlots] = {};   // PS slots holding a view left alone only because its size
     int untickedCount = 0;                             // was unticked (keys; the context holds them while bound)
     int boundCount = 0;
@@ -617,6 +623,7 @@ void ClearBound(CtxState *cs)
             cs->bound[s]->Release();
             cs->bound[s] = nullptr;
         }
+        cs->warpBound[s] = false;
     }
     cs->boundCount = 0;
     cs->hi = -1;
@@ -1035,6 +1042,7 @@ struct TJob {
     StreamLink *link;
     ViewEntry *ve;
     CompPose cp;          // QJob::cp
+    bool warp;            // QJob::warp
 };
 
 struct SJob {
@@ -1282,7 +1290,7 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
     for (int i = 0; i < ns; ++i) SpatialUpscale(ctx, ds, spatial[i], now);
     for (int i = 0; i < nt; ++i) {
         StreamRun r;
-        PrepareStream(ds, tj[i].link, tj[i].ve, now, r, tj[i].cp.valid ? &tj[i].cp : nullptr);
+        PrepareStream(ds, tj[i].link, tj[i].ve, now, r, tj[i].cp.valid ? &tj[i].cp : nullptr, tj[i].warp);
         const bool replay = replayOk && StreamListReady(ds, r);
         if (!replay) {
             saved.Take(ds);
@@ -1525,10 +1533,14 @@ void LogStats(ID3D11DeviceContext *ctx, double seconds)
         if (ds->checkRuns > 0)
             LOGI("stats:   temporal checks of a frame already processed: %d, %.3f ms each", ds->checkRuns,
                  ds->checkMs / ds->checkRuns);
+        if (ds->warpRuns > 0)
+            LOGI("stats:   depthWarp, GPU ms per warped refresh and eye: %.3f (%d timed)", ds->warpMs / ds->warpRuns, ds->warpRuns);
         for (auto &v : ds->passMs) v = 0;
         ds->passRuns = 0;
         ds->checkMs = 0;
         ds->checkRuns = 0;
+        ds->warpMs = 0;
+        ds->warpRuns = 0;
     }
 }
 
@@ -1721,6 +1733,7 @@ void OnPSSetShaderResources(ID3D11DeviceContext *ctx, UINT start, UINT num, ID3D
     const bool enabled = g_cfg.enabled && lock.held;
     for (UINT i = 0; i < num; ++i) {
         const UINT slot = start + i;
+        cs->warpBound[slot] = false;   // ([temporal] depthWarp: the compositor binds anew)
         if (ViewEntry *old = cs->bound[slot]) {
             cs->bound[slot] = nullptr;
             cs->boundCount--;
@@ -1791,6 +1804,8 @@ int CollectJobs(CtxState *cs, ID3D11DeviceContext *ctx, LONGLONG now, QJob *out,
                         StreamNoteCompPose(link, j.cp, now);   // (and the frame before it in this eye)
                     }
                 }
+                // ([temporal] depthWarp: planned once per refresh, at its first draw in the headset)
+                if (g_cfg.depthWarp) j.warp = StreamWarpPlan(cs->ds, link, ts, now, j.cp.valid ? &j.cp : nullptr);
             }
         }
         const int pool = NotePool(sig, ts, link, now);
@@ -1833,12 +1848,13 @@ void SelectAndRun(CtxState *cs, ID3D11DeviceContext *ctx, const QJob *cand, int 
                         if (tj[k].link == link) {
                             dup = true;
                             if (!tj[k].cp.valid && cand[i].cp.valid) tj[k].cp = cand[i].cp;   // (the draw that was read)
+                            tj[k].warp = tj[k].warp || cand[i].warp;
                         }
                     if (!dup && cand[i].side < 0 && CompositorReaderWanted() && StreamCompWaits(link, now)) {
                         CompositorNoteWait();   // ([temporal] poseSource: the eye's own draw runs it, with the poses read there)
                         continue;
                     }
-                    if (!dup && StreamWantsRun(link, ts, now, window)) tj[nt++] = { link, ve, cand[i].cp };
+                    if (!dup && StreamWantsRun(link, ts, now, window)) tj[nt++] = { link, ve, cand[i].cp, cand[i].warp };
                     continue;
                 }
                 // this eye's textures are not all on one history: all of them spatial for now, so
@@ -1948,6 +1964,40 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
             for (int i = 0; i < n; ++i) CaptureAtDraw(ctx, cand[i].ve->tex.Get(), cand[i].side, now);
         }
     } captureAfter = { ctx, cand, nc, now.QuadPart };
+    // [temporal] depthWarp: when this function is done (the work issued or queued), a draw in the headset (the viewport one
+    // eye's half of the target) samples the stream's warped picture if its refresh is warped; any other draw the proxy
+    struct WarpBind {
+        CtxState *cs;
+        ID3D11DeviceContext *ctx;
+        int side;
+        LONGLONG now;
+        ~WarpBind()
+        {
+            for (int s = 0; s <= cs->hi; ++s) {
+                ViewEntry *ve = cs->bound[s];
+                if (!ve) continue;
+                ID3D11ShaderResourceView *v = nullptr;
+                if (side >= 0 && g_cfg.depthWarp && g_cfg.mode == Mode::Temporal) {
+                    TexState *ts = ve->tex.Get();
+                    StreamLink *link = FindLink(ts, ve->first, ve->count);
+                    // (only once its warp has run in this refresh, or is queued to run before this command list)
+                    bool ready = link && link->stream && StreamWarpReady(link, now);
+                    for (size_t k = 0; !ready && !cs->immediate && k < cs->pending.size(); ++k)
+                        ready = cs->pending[k].link == link && cs->pending[k].warp;
+                    if (ready && !PoolMixed(link, ts, now) && StreamWarpPlan(cs->ds, link, ts, now, nullptr))
+                        v = StreamWarpView(cs->ds, link, ve);
+                }
+                if (v) {   // (every time: a pass of ours may have unbound it since)
+                    g_origPSSetShaderResources(ctx, (UINT)s, 1, &v);
+                    cs->warpBound[s] = true;
+                } else if (cs->warpBound[s]) {
+                    ID3D11ShaderResourceView *p = ve->proxySRV.Get();
+                    g_origPSSetShaderResources(ctx, (UINT)s, 1, &p);
+                    cs->warpBound[s] = false;
+                }
+            }
+        }
+    } warpBind = { cs, ctx, cand[0].side, now.QuadPart };
     if (cs->immediate) {
         SelectAndRun(cs, ctx, cand, nc, now.QuadPart);
         return;
@@ -1983,6 +2033,7 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
                 p.count == cand[i].count) {
                 dup = true;
                 if (!p.cp.valid && cand[i].cp.valid) p.cp = cand[i].cp;   // ([temporal] poseSource: the draw that was read)
+                p.warp = p.warp || cand[i].warp;
             }
         if (dup || cs->pending.size() >= 16) continue;
         cand[i].ve->AddRef();
@@ -2036,6 +2087,7 @@ void OnBeforeExecuteCommandList(ID3D11DeviceContext *ctx, ID3D11CommandList *cl)
                 if (p.ve->tex.Get() == j.ve->tex.Get() && p.link == j.link && p.first == j.first && p.count == j.count) {
                     dup = true;
                     if (!p.cp.valid && j.cp.valid) p.cp = j.cp;
+                    p.warp = p.warp || j.warp;
                 }
             if (dup || cs->pending.size() >= 16) continue;
             j.ve->AddRef();
