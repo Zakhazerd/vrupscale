@@ -536,6 +536,24 @@ struct CompPose {
     // table's part is filled (eye, current, the plane), and what the shader picks its entry by:
     bool gpuTable = false;
     uint32_t target = 0, fallback = 0;   // g_nTargetVsyncId, g_nSceneTextureIndexFallback
+    // Late latching. SteamVR records its frame into a command list and may write cb3 (g_matCurrent0, the target vsync, the
+    // fallback) once more before it executes the list: the headset's pose latched late. What the draw will be executed
+    // with is then not what was read at its recording. So the draw notes where cb3's bytes are written on the CPU (the
+    // buffer itself, or the one it is copied from on the GPU; a key only), where in it, and that buffer's writes so far;
+    // and a run takes cb3 again when its command list is executed, if it was written since (CompositorLatch). For that, the
+    // CPU's table is kept whole: every entry's part for this eye as read and checked at the draw, and the index, so that
+    // the entry the shader shows can be taken again with the latched target and fallback.
+    struct Cand {
+        bool ok = false;              // matRendered0 rigid with its inverse, matProj an OpenVR projection that is the app's
+        uint32_t frameId = 0, predicted = 0;   // nFrameId, nPredictedVsyncId
+        float render[12] = {};
+        float proj[4] = {};
+    } cand[3];
+    uint32_t index = 0;               // g_nSceneTextureIndex (the CPU's table)
+    const void *cb3Src = nullptr;
+    uint32_t cb3Off = 0, cb3Seq = 0;
+    bool recorded = false;            // the draw was recorded on a deferred context: its command list is executed later
+    bool latched = false;             // CompositorLatch took cb3 as written after the recording
 };
 bool CompositorReaderWanted();    // the settings want it (headModel=pose, poseSource not app)
 // At an eye draw (side: its viewport's eye, -1 not known; ctx1: the same context's ID3D11DeviceContext1, may be null).
@@ -544,6 +562,12 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
 // The buffer SteamVR copies its table of frames from, and where in it the table starts (held: *src is AddRef'd); false if
 // there is none on this device
 bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off);
+// When the command list a draw was recorded into is executed (the runs' work, on the immediate context right before it): cb3
+// as it is then, if it was written on the immediate context since the draw was recorded (late latching; see CompPose).
+// Changes cp's current, target, fallback and reprojectZ, and with the CPU's table the entry taken (frame, render pose,
+// projection: the caller notes the frame again, StreamNoteCompPose). True if cp changed.
+bool CompositorLatch(CompPose &cp);
+bool CompositorLatchSeen();       // cb3 was latched late lately: what a draw reads of it at its recording isn't final
 bool CompositorGpuTableOk();      // POSE's last counts: the table read right lately (a warp can be planned on it)
 void CompositorNoteGpu(const uint32_t *stats);   // POSE's counts (cumulative, PStats in temporal.hlsl: 36 words)
 // temporal.cpp: an eye draw of link's stream whose table is read on the GPU (as StreamNoteCompPose; clears cp.gpuTable when

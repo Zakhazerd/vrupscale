@@ -239,7 +239,8 @@ public:
     LONGLONG planQpc = 0;
     bool planWarp = false;
     float planCorr = 0;            // the CPU's estimate of the correction (output px)
-    uint32_t planFrame = 0;        // the game frame the last plan was for (another one: a first showing)
+    uint32_t planFrame = 0;        // the game frame the last run of the texture shown was for (another one: a first showing)
+    LONGLONG movedQpc = 0;         // ... and when (the eye's movement since the frame is counted once per refresh)
     LONGLONG warpRunQpc = 0;       // the last run that issued the warp
     // the warp buffer, read back now and then (the log, the nearest depth)
     Ref<ID3D11Buffer> warpStaging;
@@ -1468,16 +1469,14 @@ bool StreamWarpPlan(DevState *ds, StreamLink *link, TexState *ts, LONGLONG now, 
     }
     TParams p = {};
     float corr = 0.0f, moved = -1.0f;
-    const int why = WarpInputs(s, link, cp, now, p, corr, &moved);
+    int why = WarpInputs(s, link, cp, now, p, corr, &moved);
+    // Where SteamVR latches cb3 late (CompositorLatch), the eye's movement read at the draw's recording is not the one the
+    // draw is executed with (it is the refresh before's, or an early estimate): it doesn't decide here. The refresh is
+    // planned warped, and WPLAN decides with the movement the run takes when the command list is executed (a copy if it
+    // is under warpMin after all).
+    if ((why == 5 || why == 6 || why == 7) && cp->recorded && CompositorLatchSeen()) why = 0;
     c.plans++;
     c.why[why]++;
-    if (moved >= 0.0f) {   // (first showings and the rest apart: the movement at a first showing is SteamVR's re-prediction)
-        const bool firstShow = cp->frameId != s->planFrame;
-        (firstShow ? c.movedFirst : c.movedAgain) += moved;
-        (firstShow ? c.nFirst : c.nAgain)++;
-        c.movedMax = std::max(c.movedMax, (double)moved);
-    }
-    s->planFrame = cp->frameId;
     s->planCorr = corr;
     s->planWarp = why == 0;
     if (s->planWarp) {
@@ -1709,8 +1708,25 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
             issue = warp;
             if (issue) p.compInfo[0] |= CI_WARPRUN;
         } else {
-            WarpInputs(s, link, cp, now, p, corr, nullptr, slots);
-            issue = warp && (p.warpFlags[0] & 1u);
+            float moved = -1.0f;
+            const int why = WarpInputs(s, link, cp, now, p, corr, &moved, slots);
+            // A refresh planned warped has its draws in the headset sample the warped picture, so the run of the texture
+            // shown always writes it: warped, or copied when it can't be warped after all (no movement given: WPLAN's
+            // reason 4). Only a run of another texture (8) writes nothing. Where the texture shown isn't known at this run
+            // (no poses: 2), the run of the stream's newest frame copies (WarpFlags.y 2, as POSE says it).
+            if (warp && why == 2) p.warpFlags[1] = 2u;
+            issue = warp && why != 8;
+            // the eye's movement since the frame was rendered, for the log: as this run has it (cb3 as it is when the
+            // command list is executed), once per refresh; first showings apart (there it is SteamVR's re-prediction)
+            if (moved >= 0.0f && why != 8 && (s->movedQpc == 0 || now - s->movedQpc >= (LONGLONG)(g_cfg.dedupeMs * (double)g_qpf.QuadPart / 1000.0))) {
+                Stream::WarpCpu &c = s->wc;
+                const bool firstShow = cp->frameId != s->planFrame;
+                (firstShow ? c.movedFirst : c.movedAgain) += moved;
+                (firstShow ? c.nFirst : c.nAgain)++;
+                c.movedMax = std::max(c.movedMax, (double)moved);
+                s->planFrame = cp->frameId;
+                s->movedQpc = now;
+            }
         }
         if (issue) {
             r.warpArgs[0] = 1; r.warpArgs[1] = 1; r.warpArgs[2] = n;

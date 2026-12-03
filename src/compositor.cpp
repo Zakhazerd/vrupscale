@@ -67,6 +67,8 @@ struct Shadow {
                                           // context, 8 on a deferred one
     uint32_t lateWrites;                  // writes on the immediate context after a draw reading it was recorded on a
                                           // deferred context (and before the next such draw): late latching
+    uint32_t wrImm;                       // its last 32 writes, the newest in bit 0: 1 = on the immediate context
+    bool lastCopy;                        // what filled it last was a GPU copy (CbNoteCopy), not a write of its own
     bool feeder;                          // watched because it is copied into a watched buffer, not bound at the draws
     bool lastDrawDeferred;                // the last draw that read it was recorded on a deferred context
     bool logged;
@@ -101,6 +103,11 @@ volatile LONG g_draws = 0, g_good = 0, g_newFrames = 0, g_fail = 0, g_runsComp =
 // since the reader was last switched on: draws read right, and draws that failed before any was (the failure is said once
 // it lasts: the first draws after a buffer is found have nothing of it yet)
 volatile LONG g_goodEver = 0, g_failEver = 0;
+// Late latching (CompositorLatch): runs whose cb3 was written again on the immediate context after their draw was recorded,
+// and taken as written then; runs where it was written again, but on deferred contexts too lately (whose write it was
+// can't be told: kept as recorded); runs where what was written then didn't read right (kept as recorded). g_latchSeen: it
+// happens (until 2000 runs in a row saw none of it); g_latchQuiet counts those.
+volatile LONG g_latched = 0, g_latchKept = 0, g_latchBad = 0, g_latchSeen = 0, g_latchQuiet = 0, g_saidLatch = 0;
 
 // The table of frames on the GPU (the headset, 2026-12-03: cb2 copied at every refresh from a buffer nothing is seen
 // writing; a read back of it showed every frame's pose there): the buffer it is copied from (held) and where in it the table
@@ -149,6 +156,8 @@ void ReleaseAll()
     InterlockedExchange(&g_failEver, 0);
     InterlockedExchange(&g_gpuEver, 0);
     InterlockedExchange(&g_gpuOk, 0);
+    InterlockedExchange(&g_latchSeen, 0);
+    InterlockedExchange(&g_latchQuiet, 0);
     RbStop();
 }
 
@@ -513,6 +522,116 @@ bool GpuTable(int s2, UINT first, UINT num)
     return true;
 }
 
+// Where the bytes a draw reads of shadow i (through the window it bound, from constant `first`; `need` of them) are written
+// on the CPU: the buffer itself, or, when what filled it last was a GPU copy from a buffer that is followed, that buffer and
+// where in it. With that buffer's writes so far, a run can tell later whether they were written again after the draw was
+// recorded (CompositorLatch). False: nowhere that is watched. Caller holds g_shLock.
+bool Source(int i, UINT first, UINT need, const void *&buf, uint32_t &off, uint32_t &seq)
+{
+    if (i < 0) return false;
+    const Shadow &d = g_sh[i];
+    const UINT at = first * 16;
+    if (d.lastCopy) {
+        if (d.fedBy < 0) return false;
+        const Shadow &f = g_sh[d.fedBy];
+        if (!f.buf || at < d.toLo || at + need > d.toLo + (d.fromHi - d.fromLo)) return false;
+        buf = f.buf;
+        off = d.fromLo + (at - d.toLo);
+        seq = f.seq;
+        return true;
+    }
+    buf = d.buf;
+    off = at;
+    seq = d.seq;
+    return true;
+}
+
+// Entry k of the table at c2, eye's part of it, checked as far as the entry goes by itself: matRendered0 rigid and
+// matInvRendered0 its inverse, matProj an OpenVR projection whose tangents are the app's. Its frame id and the vsync it was
+// predicted for are taken whatever the checks say (the shader goes by them). False with why (and, with `say`, a line in the
+// log, once per reason) if a check fails.
+bool DecodeEntry(const uint8_t *c2, uint32_t k, uint32_t eye, CompPose::Cand &c, int &why, bool say)
+{
+    const UINT eb = 16 + k * 928, ob = eb + 32 + eye * 448;
+    c.ok = false;
+    c.frameId = U32(c2, eb);
+    c.predicted = U32(c2, eb + 8);
+    float m[16], inv[16], pm[16];
+    memcpy(m, c2 + ob + 128, 64);
+    memcpy(inv, c2 + ob + 256, 64);
+    memcpy(pm, c2 + ob, 64);
+    double err = 0;
+    if (!Rigid(m, c.render, &err)) {
+        why = kRendered;
+        if (say)
+            SayOnce(kRendered, "matRendered0 is not a rigid transform as read (off by %.2g; reg3 %.3f %.3f %.3f %.3f): the matrix "
+                               "convention or the layout differ", err, m[12], m[13], m[14], m[15]);
+        return false;
+    }
+    {   // matRendered0 matInvRendered0 = I (v M M^-1 = v)
+        double e = 0;
+        for (int a = 0; a < 4; ++a)
+            for (int b = 0; b < 4; ++b) {
+                double d = 0;
+                for (int t = 0; t < 4; ++t) d += (double)m[a * 4 + t] * inv[t * 4 + b];
+                e = fmax(e, fabs(d - (a == b ? 1.0 : 0.0)));
+            }
+        if (!(e < 2e-3)) {
+            why = kInverse;
+            if (say) SayOnce(kInverse, "matRendered0 and matInvRendered0 are not each other's inverse (off by %.2g)", e);
+            return false;
+        }
+    }
+    // matProj: reg0.x 2/(r-l), reg1.y 2/(b-t), reg2 ((r+l)/(r-l), (b+t)/(b-t), ., -1) (OpenVR's projection, transposed)
+    if (!(fabs(pm[11] + 1.0f) < 1e-3f) || !(pm[0] > 0.0f) || !(fabs(pm[5]) > 1e-6f) || fabs(pm[1]) + fabs(pm[4]) > 1e-4f) {
+        why = kProj;
+        if (say)
+            SayOnce(kProj, "matProj is not an OpenVR projection as read (reg0 %.4f %.4f, reg1.y %.4f, reg2 %.4f %.4f %.4f %.4f)", pm[0],
+                    pm[1], pm[5], pm[8], pm[9], pm[10], pm[11]);
+        return false;
+    }
+    c.proj[0] = (pm[8] - 1.0f) / pm[0];
+    c.proj[1] = (pm[8] + 1.0f) / pm[0];
+    c.proj[2] = (pm[9] - 1.0f) / pm[5];
+    c.proj[3] = (pm[9] + 1.0f) / pm[5];
+    {   // the same as the app's (SteamVR's GetProjectionRaw, which the app sends): within 1% of the span
+        const float *pj = g_cfg.eyeProj + eye * 4;
+        if (pj[1] > pj[0]) {
+            const float sx = pj[1] - pj[0], sy = fabsf(pj[3] - pj[2]);
+            if (fabsf(c.proj[0] - pj[0]) > 0.01f * sx || fabsf(c.proj[1] - pj[1]) > 0.01f * sx || fabsf(c.proj[2] - pj[2]) > 0.01f * sy ||
+                fabsf(c.proj[3] - pj[3]) > 0.01f * sy) {
+                why = kProjApp;
+                if (say)
+                    SayOnce(kProjApp, "eye %u's matProj gives tangents %.4f %.4f %.4f %.4f, the app's projection %.4f %.4f %.4f %.4f", eye,
+                            c.proj[0], c.proj[1], c.proj[2], c.proj[3], pj[0], pj[1], pj[2], pj[3]);
+                return false;
+            }
+        }
+    }
+    c.ok = true;
+    return true;
+}
+
+// The entry the shader shows, of those read at the draw (out.cand): the index, or the fallback when the index's entry
+// wasn't predicted for the target vsync; into out (its frame, render pose and projection), with the eye it is turned to
+// (out.current) checked against it. False with why if that entry failed its checks, or the two eyes are over 25 cm apart.
+bool TakeEntry(CompPose &out, int &why, double *apart)
+{
+    if (out.index > 2 || out.fallback > 2) { why = kIndex; return false; }
+    const uint32_t entry = out.cand[out.index].predicted != out.target ? out.fallback : out.index;
+    const CompPose::Cand &c = out.cand[entry];
+    out.entry = (int)entry;
+    if (!c.ok) { why = kRendered; return false; }
+    memcpy(out.render, c.render, sizeof(out.render));
+    memcpy(out.proj, c.proj, sizeof(out.proj));
+    out.frameId = c.frameId;
+    // the eye it warps to is near the eye the frame was rendered from
+    const double dx = out.current[3] - out.render[3], dy = out.current[7] - out.render[7], dz = out.current[11] - out.render[11];
+    if (apart) *apart = sqrt(dx * dx + dy * dy + dz * dz);
+    if (dx * dx + dy * dy + dz * dz > 0.25 * 0.25) { why = kFarApart; return false; }
+    return true;
+}
+
 // What the draw's shader reads, from the three shadows through the windows it bound (caller holds g_shLock exclusively):
 // 1 read (out); 2 all of it but the table of frames, which a GPU copy fills from a buffer the CPU isn't seen writing, and
 // which is then read on the GPU (out.gpuTable; GpuTable); 0 not (why) if anything is off.
@@ -520,6 +639,8 @@ int Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, i
 {
     const uint8_t *c0 = Bytes(s0, first[0], num[0], kCb0Need), *c2 = Bytes(s2, first[2], num[2], kCb2Need),
                   *c3 = Bytes(s3, first[3], num[3], kCb3Need);
+    // (where cb3 is written, for a run to take it again when its command list is executed: late latching)
+    if (c3 && !Source(s3, first[3], kCb3Need, out.cb3Src, out.cb3Off, out.cb3Seq)) out.cb3Src = nullptr;
     if (c0 && c3 && !c2 && GpuTable(s2, first[2], num[2])) {   // (the table on the GPU: everything else here, as below)
         const uint32_t fallback = U32(c3, 384), target = U32(c3, 388), eye = U32(c0, 288);
         if (fallback > 2 || eye > 1) {
@@ -586,80 +707,42 @@ int Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, i
         SayOnce(kIndex, "entry %u (fallback %u) or eye %u out of range: not the layout expected", index, fallback, eye);
         return false;
     }
-    const uint32_t entry = U32(c2, 16 + index * 928 + 8) != target ? fallback : index;
-    const UINT eb = 16 + entry * 928, ob = eb + 32 + eye * 448;
     if (side >= 0 && (int)eye != side) {
         why = kEye;
         SayOnce(kEye, "the shader's eye (%u) is not the draw's (%d, by its viewport)", eye, side);
         return false;
     }
-    float m[16], inv[16], pm[16], cur[16];
-    memcpy(m, c2 + ob + 128, 64);
-    memcpy(inv, c2 + ob + 256, 64);
-    memcpy(pm, c2 + ob, 64);
+    // every entry's part for this eye (the one the shader shows is taken below, and again by CompositorLatch if cb3 is
+    // written once more before the draw's command list is executed)
+    out.index = index;
+    out.fallback = fallback;
+    out.target = target;
+    for (uint32_t k = 0; k < 3; ++k) {
+        int w = -1;
+        DecodeEntry(c2, k, eye, out.cand[k], w, false);
+    }
+    const uint32_t entry = out.cand[index].predicted != target ? fallback : index;
+    if (!out.cand[entry].ok) {   // (said, once per reason, for the entry shown only: one never filled fails quietly)
+        CompPose::Cand again;
+        DecodeEntry(c2, entry, eye, again, why, true);
+        return false;
+    }
+    float cur[16];
     memcpy(cur, c3, 64);
     double err = 0;
-    if (!Rigid(m, out.render, &err)) {
-        why = kRendered;
-        SayOnce(kRendered, "matRendered0 is not a rigid transform as read (off by %.2g; reg3 %.3f %.3f %.3f %.3f): the matrix "
-                           "convention or the layout differ", err, m[12], m[13], m[14], m[15]);
-        return false;
-    }
-    {   // matRendered0 matInvRendered0 = I (v M M^-1 = v)
-        double e = 0;
-        for (int a = 0; a < 4; ++a)
-            for (int b = 0; b < 4; ++b) {
-                double d = 0;
-                for (int k = 0; k < 4; ++k) d += (double)m[a * 4 + k] * inv[k * 4 + b];
-                e = fmax(e, fabs(d - (a == b ? 1.0 : 0.0)));
-            }
-        if (!(e < 2e-3)) {
-            why = kInverse;
-            SayOnce(kInverse, "matRendered0 and matInvRendered0 are not each other's inverse (off by %.2g)", e);
-            return false;
-        }
-    }
-    // matProj: reg0.x 2/(r-l), reg1.y 2/(b-t), reg2 ((r+l)/(r-l), (b+t)/(b-t), ., -1) (OpenVR's projection, transposed)
-    if (!(fabs(pm[11] + 1.0f) < 1e-3f) || !(pm[0] > 0.0f) || !(fabs(pm[5]) > 1e-6f) || fabs(pm[1]) + fabs(pm[4]) > 1e-4f) {
-        why = kProj;
-        SayOnce(kProj, "matProj is not an OpenVR projection as read (reg0 %.4f %.4f, reg1.y %.4f, reg2 %.4f %.4f %.4f %.4f)", pm[0],
-                pm[1], pm[5], pm[8], pm[9], pm[10], pm[11]);
-        return false;
-    }
-    out.proj[0] = (pm[8] - 1.0f) / pm[0];
-    out.proj[1] = (pm[8] + 1.0f) / pm[0];
-    out.proj[2] = (pm[9] - 1.0f) / pm[5];
-    out.proj[3] = (pm[9] + 1.0f) / pm[5];
-    {   // the same as the app's (SteamVR's GetProjectionRaw, which the app sends): within 1% of the span
-        const float *pj = g_cfg.eyeProj + eye * 4;
-        if (pj[1] > pj[0]) {
-            const float sx = pj[1] - pj[0], sy = fabsf(pj[3] - pj[2]);
-            if (fabsf(out.proj[0] - pj[0]) > 0.01f * sx || fabsf(out.proj[1] - pj[1]) > 0.01f * sx || fabsf(out.proj[2] - pj[2]) > 0.01f * sy ||
-                fabsf(out.proj[3] - pj[3]) > 0.01f * sy) {
-                why = kProjApp;
-                SayOnce(kProjApp, "eye %u's matProj gives tangents %.4f %.4f %.4f %.4f, the app's projection %.4f %.4f %.4f %.4f", eye,
-                        out.proj[0], out.proj[1], out.proj[2], out.proj[3], pj[0], pj[1], pj[2], pj[3]);
-                return false;
-            }
-        }
-    }
     if (!Rigid(cur, out.current, &err)) {
         why = kCurrent;
         SayOnce(kCurrent, "g_matCurrent0 is not a rigid transform as read (off by %.2g)", err);
         return false;
     }
-    {   // the eye it warps to is near the eye the frame was rendered from
-        const double dx = out.current[3] - out.render[3], dy = out.current[7] - out.render[7], dz = out.current[11] - out.render[11];
-        if (dx * dx + dy * dy + dz * dz > 0.25 * 0.25) {
-            why = kFarApart;
-            SayOnce(kFarApart, "g_matCurrent0's eye is %.2f m from matRendered0's: not the same space or eye", sqrt(dx * dx + dy * dy + dz * dz));
-            return false;
-        }
+    double apart = 0;
+    if (!TakeEntry(out, why, &apart)) {
+        if (why == kFarApart)
+            SayOnce(kFarApart, "g_matCurrent0's eye is %.2f m from matRendered0's: not the same space or eye", apart);
+        return false;
     }
     out.valid = true;
-    out.frameId = U32(c2, eb);
     out.eye = (int)eye;
-    out.entry = (int)entry;
     out.rotationOnly = U32(c0, 296) != 0;
     out.reprojectZ = F32(c3, 392);
     Plane(s1, first, num, out);
@@ -722,6 +805,8 @@ void OnCbUnmap(ID3D11DeviceContext *ctx, ID3D11Resource *r)
             s.methods |= g_pend[k].type == D3D11_MAP_WRITE_DISCARD ? 1u : 2u;
             const bool imm = ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
             s.ctxKinds |= imm ? 1u : 2u;
+            s.wrImm = (s.wrImm << 1) | (imm ? 1u : 0u);
+            s.lastCopy = false;
             if (imm && s.lastDrawDeferred) s.lateWrites++;
         }
         g_pend[k] = PendingMap();
@@ -751,6 +836,8 @@ void OnCbUpdate(ID3D11DeviceContext *ctx, ID3D11Resource *r, const D3D11_BOX *bo
         s.methods |= how == 0 ? 4u : 8u;
         const bool imm = ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
         s.ctxKinds |= imm ? 1u : 2u;
+        s.wrImm = (s.wrImm << 1) | (imm ? 1u : 0u);
+        s.lastCopy = false;
         if (imm && s.lastDrawDeferred) s.lateWrites++;
     }
     ReleaseSRWLockExclusive(&g_shLock);
@@ -790,6 +877,7 @@ void CbNoteCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, UINT dstX, ID3D11
         const UINT at = whole ? 0 : dstX, n = hi - lo;
         d.methods |= 16;
         d.copyKinds |= (whole ? 1u : 2u) | (imm ? 4u : 8u);
+        d.lastCopy = true;
         d.fedBy = j;
         d.fromLo = lo;
         d.fromHi = hi;
@@ -946,6 +1034,7 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
         why = kNoBuffers;
     } else {
         res = Decode(s0, s1, s2, s3, first, num, side, out, why);
+        out.recorded = deferred;
         if (res == 2 && g_tableSrc) {
             D3D11_BUFFER_DESC td;
             g_tableSrc->GetDesc(&td);
@@ -981,7 +1070,9 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
             }
             if (s.lateWrites && !InterlockedExchange(&g_saidLate[sIdx[k]], 1))
                 LOGI("compositor poses: VS cb%d is written on the immediate context after draws reading it were recorded on a deferred "
-                     "context (late latching): a recorded draw shows the later write, not the one read at its recording", roles[k]);
+                     "context (late latching): %s", roles[k],
+                     roles[k] == 3 ? "a run takes it as it is when its command list is executed"
+                                   : "a recorded draw shows the later write, not the one read at its recording");
         }
     }
     ReleaseSRWLockExclusive(&g_shLock);
@@ -1037,6 +1128,75 @@ bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off)
 }
 
 bool CompositorGpuTableOk() { return g_gpuOk != 0; }
+
+bool CompositorLatchSeen() { return g_latchSeen != 0; }
+
+bool CompositorLatch(CompPose &cp)
+{
+    if (!cp.recorded || !cp.cb3Src || (!cp.valid && !cp.gpuTable)) return false;
+    bool changed = false, kept = false, bad = false, viaCopy = false;
+    CompPose was;
+    AcquireSRWLockExclusive(&g_shLock);
+    const int i = FindSlot((ID3D11Resource *)cp.cb3Src);
+    if (i >= 0 && g_sh[i].seq != cp.cb3Seq) {   // written since the draw was recorded
+        const Shadow &s = g_sh[i];
+        viaCopy = s.feeder;
+        // (its last writes, up to 8 of them: all on the immediate context?)
+        const uint32_t nw = s.seq < 8 ? s.seq : 8, mask = (1u << nw) - 1u;
+        if (nw < 2 || (s.wrImm & mask) != mask) {
+            // (written on deferred contexts too lately: the write may be a later draw's of the same command list, or the next
+            // one's; what the draw read at its recording stays)
+            kept = true;
+        } else if (!Known(s, cp.cb3Off, kCb3Need)) {
+            bad = true;
+        } else {
+            const uint8_t *c3 = s.data + cp.cb3Off;
+            float cur[16];
+            memcpy(cur, c3, 64);
+            CompPose now = cp;
+            double err = 0;
+            int why = -1;
+            now.target = U32(c3, 388);
+            now.fallback = U32(c3, 384);
+            now.reprojectZ = F32(c3, 392);
+            if (!Rigid(cur, now.current, &err) || now.fallback > 2) {
+                bad = true;   // (what was written then isn't cb3 as known: kept as recorded)
+            } else {
+                // with the CPU's table: the entry the shader will show by the target and fallback as latched; if that one
+                // didn't read right at the draw, the frame on show has no pose here (the run goes without the compositor's)
+                if (cp.valid && !TakeEntry(now, why, nullptr)) {
+                    now.valid = false;
+                    bad = true;
+                }
+                // (the plane SteamVR's warp uses goes by reprojectZ; turning only, as everywhere seen so far, it stays)
+                now.cb3Seq = s.seq;
+                now.latched = true;
+                was = cp;
+                cp = now;
+                changed = true;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_shLock);
+    if (kept) InterlockedIncrement(&g_latchKept);
+    if (bad) InterlockedIncrement(&g_latchBad);
+    if (!changed) {
+        if (g_latchSeen && InterlockedIncrement(&g_latchQuiet) > 2000) InterlockedExchange(&g_latchSeen, 0);
+        return false;
+    }
+    InterlockedIncrement(&g_latched);
+    InterlockedExchange(&g_latchQuiet, 0);
+    InterlockedExchange(&g_latchSeen, 1);
+    if (!InterlockedExchange(&g_saidLatch, 1)) {
+        const double dx = cp.current[3] - was.current[3], dy = cp.current[7] - was.current[7], dz = cp.current[11] - was.current[11];
+        LOGI("compositor poses: cb3 (g_matCurrent0, the target vsync, the fallback) is written on the immediate context after the eye "
+             "draws are recorded%s: late latching. Each run takes it as it is when its command list is executed (the first: the eye "
+             "it turns to %.2f mm from where it was at the recording, target vsync %u -> %u, fallback %u -> %u%s)",
+             viaCopy ? ", into the buffer it is copied from on the GPU" : "", sqrt(dx * dx + dy * dy + dz * dz) * 1000.0, was.target,
+             cp.target, was.fallback, cp.fallback, cp.valid && cp.frameId != was.frameId ? "; another frame's entry than at the recording" : "");
+    }
+    return true;
+}
 
 void CompositorNoteGpu(const uint32_t *v)
 {
@@ -1100,19 +1260,23 @@ void CompositorLogStats(double seconds)
                fail = InterlockedExchange(&g_fail, 0), rc = InterlockedExchange(&g_runsComp, 0), ra = InterlockedExchange(&g_runsApp, 0),
                rn = InterlockedExchange(&g_runsNone, 0), sw = InterlockedExchange(&g_switches, 0), wt = InterlockedExchange(&g_waits, 0),
                cc = InterlockedExchange(&g_copyCarried, 0), cl = InterlockedExchange(&g_copyLost, 0),
-               gd = InterlockedExchange(&g_gpuDraws, 0);
+               gd = InterlockedExchange(&g_gpuDraws, 0), lt = InterlockedExchange(&g_latched, 0),
+               lk = InterlockedExchange(&g_latchKept, 0), lb = InterlockedExchange(&g_latchBad, 0);
     uint32_t a[kGpuWords];
     memcpy(a, g_gpuAcc, sizeof(a));
     memset(g_gpuAcc, 0, sizeof(g_gpuAcc));
     g_gpuAcc[22] = a[22];   // (the most so far stays)
     if (!g_wanted || (d == 0 && rc + ra + rn + a[0] == 0)) return;
-    char copies[120] = "";
+    char copies[120] = "", latch[200] = "";
     if (cc + cl) snprintf(copies, sizeof(copies), "; GPU copies into its buffers %ld, their bytes carried over from a CPU write %ld", (long)(cc + cl), (long)cc);
+    if (lt + lk + lb)   // (late latching, CompositorLatch)
+        snprintf(latch, sizeof(latch), "; cb3 written again before its command list ran: taken so at %ld runs, kept as recorded at %ld "
+                                       "(written on deferred contexts too), not read right at %ld", (long)lt, (long)lk, (long)lb);
     LOGI("stats:   compositor poses: %ld eye draws read (%.1f/s), %ld of them right, %ld with the table of frames left to the GPU, %ld "
          "not (the first reasons are in the log); %ld new game frames; runs posed from the compositor %ld, from the app %ld, without "
-         "poses %ld; source changes %ld; runs left to the eye's own draw %ld%s",
+         "poses %ld; source changes %ld; runs left to the eye's own draw %ld%s%s",
          (long)d, seconds > 0 ? d / seconds : 0.0, (long)good, (long)gd, (long)fail, (long)nf, (long)rc, (long)ra, (long)rn, (long)sw,
-         (long)wt, copies);
+         (long)wt, copies, latch);
     if (a[0])   // POSE's counts since the last line (CompositorNoteGpu)
         LOGI("stats:   compositor poses on the GPU: %u runs, %u of them of an older texture of the eye's (nothing needed of those); "
              "of the others: their own entry read right %u, not %u; %u new game frames; posed from the compositor %u, from the app "

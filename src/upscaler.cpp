@@ -1291,6 +1291,14 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
     ds->poseTableCopied = false;   // ([temporal] poseSource: SteamVR's table of frames copied for this batch on its first use)
     if (ns > 0) saved.Take(ds);
     for (int i = 0; i < ns; ++i) SpatialUpscale(ctx, ds, spatial[i], now);
+    // [temporal] poseSource: the draws were recorded into the command list about to run, and SteamVR may have written cb3
+    // again since (the headset's pose latched late): the runs take it as it is now. With the CPU's table the frame on
+    // show can then be another than at the recording: it is noted again (and the frame before it found anew).
+    for (int i = 0; i < nt && cs->immediate; ++i)
+        if (tj[i].cp.recorded && CompositorLatch(tj[i].cp) && tj[i].cp.valid) {
+            tj[i].cp.prevValid = false;
+            StreamNoteCompPose(tj[i].link, tj[i].cp, now);
+        }
     for (int i = 0; i < nt; ++i) {
         StreamRun r;
         PrepareStream(ds, tj[i].link, tj[i].ve, now, r, (tj[i].cp.valid || tj[i].cp.gpuTable) ? &tj[i].cp : nullptr, tj[i].warp,
