@@ -7,6 +7,13 @@
 // or VSGetConstantBuffers: getters, no hook), and what SteamVR writes into those few buffers is copied as it is written
 // (the Map / Unmap / UpdateSubresource / UpdateSubresource1 detours in hooks.cpp). Nothing of SteamVR's is written to.
 //
+// In the headset SteamVR copies the table of frames (cb2) at every refresh from a buffer that no hooked call writes
+// (2026-12-03; a read back of it from the GPU showed every frame's pose there, changing only between SteamVR's command
+// lists). Then the table is read on the GPU: before each run that needs it, that buffer is copied into one of ours and a
+// pass of ours (POSE in temporal.hlsl) makes the run's parameters from it (CompPose::gpuTable, CompositorGpuTable); the
+// CPU reads the rest (cb0, cb1, cb3) as before. SteamVR's pixel shader samples entry k's frame at t0..t2 (g_tScene[k]),
+// which says which texture a table entry describes.
+//
 // Layout (the cbuffers of distort_vs_reproject_fv.asm, byte offsets):
 //   cb0 DistortConstantBuffer_t: g_nEye 288, g_bSceneRotationOnlyReprojection 296
 //   cb2 SceneTextureIndexConstantBuffer_t, 2800 B: g_nSceneTextureIndex 0; g_SceneTextureData[3] at 16 + 928 k: nFrameId +0,
@@ -95,6 +102,19 @@ volatile LONG g_draws = 0, g_good = 0, g_newFrames = 0, g_fail = 0, g_runsComp =
 // it lasts: the first draws after a buffer is found have nothing of it yet)
 volatile LONG g_goodEver = 0, g_failEver = 0;
 
+// The table of frames on the GPU (the headset, 2026-12-03: cb2 copied at every refresh from a buffer nothing is seen
+// writing; a read back of it showed every frame's pose there): the buffer it is copied from (held) and where in it the table
+// starts, for POSE (temporal.hlsl) to read before each run that needs it. Under g_shLock.
+ID3D11Buffer *g_tableSrc = nullptr;
+UINT g_tableOff = 0;
+volatile LONG g_gpuDraws = 0, g_gpuEver = 0, g_saidGpu = 0;
+// POSE's counts (CompositorNoteGpu, on the render thread): the last read, what changed since the last stats line, and
+// whether the table was read right lately (a warp is planned only then)
+constexpr int kGpuWords = 36;
+uint32_t g_gpuPrev[kGpuWords] = {}, g_gpuAcc[kGpuWords] = {};
+bool g_gpuSaidRead = false, g_gpuSaidWhy[8] = {};
+volatile LONG g_gpuOk = 0;
+
 int FindSlot(ID3D11Resource *r)
 {
     for (int i = 0; i < kCbWatch; ++i)
@@ -122,9 +142,13 @@ void ReleaseAll()
     InterlockedExchange(&g_cbWatchOn, 0);
     for (int i = 0; i < kCbWatch; ++i) Drop(i);
     memset(g_pend, 0, sizeof(g_pend));
+    if (g_tableSrc) DeferRelease(g_tableSrc);
+    g_tableSrc = nullptr;
     ReleaseSRWLockExclusive(&g_shLock);
     InterlockedExchange(&g_goodEver, 0);
     InterlockedExchange(&g_failEver, 0);
+    InterlockedExchange(&g_gpuEver, 0);
+    InterlockedExchange(&g_gpuOk, 0);
     RbStop();
 }
 
@@ -448,18 +472,89 @@ void RbNote(const uint8_t *pre, const uint8_t *post, const uint8_t *cb2, double 
 
 enum Reason { kNoBuffers = 0, kNotWritten, kCopied, kIndex, kEye, kRendered, kInverse, kProj, kProjApp, kCurrent, kFarApart };
 
-// What the draw's shader reads, from the three shadows through the windows it bound (caller holds g_shLock). False (and
-// why) if anything is off.
-bool Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, int side, CompPose &out, int &why)
+// The plane SteamVR's warp puts every point at: the display's NDC (0, 0, z) through g_matInvFoveProj, its depth along the
+// display's axis (turning only: far, whatever cb1 holds). out.rotationOnly and out.reprojectZ are set. Caller holds g_shLock.
+void Plane(int s1, const UINT *first, const UINT *num, CompPose &out)
+{
+    out.planeKnown = out.rotationOnly;
+    out.planeW = 0.0f;
+    if (const uint8_t *c1 = Bytes(s1, first[1], num[1], 64)) {
+        float ip[16];
+        memcpy(ip, c1, 64);
+        const double z = out.rotationOnly ? 0.99999 : (double)out.reprojectZ;
+        const double pz = z * ip[10] + ip[14], pw = z * ip[11] + ip[15];
+        const double depth = fabs(pw) > 1e-12 ? -pz / pw : -1.0;
+        if (depth > 0.01 && depth < 1e7) {
+            out.planeKnown = true;
+            out.planeW = (float)(1.0 / depth);
+        }
+    }
+}
+
+// cb2 holds, where the draw reads its table, what a GPU copy took from another buffer that the CPU isn't seen writing (its
+// bytes aren't known here): then that buffer, and where the table starts in it, are where the GPU reads the table from
+// (g_tableSrc, g_tableOff; CompositorGpuTable). Caller holds g_shLock exclusively.
+bool GpuTable(int s2, UINT first, UINT num)
+{
+    if (s2 < 0) return false;
+    const Shadow &d = g_sh[s2];
+    if (!(d.methods & 16) || d.fedBy < 0 || (num && num * 16 < kCb2Need)) return false;
+    const Shadow &f = g_sh[d.fedBy];
+    const UINT at = first * 16;   // (the table's start in cb2: the window the draw bound)
+    if (!f.buf || at < d.toLo || at + kCb2Need > d.toLo + (d.fromHi - d.fromLo)) return false;   // (the copy covers it)
+    const UINT off = d.fromLo + (at - d.toLo);
+    if (off + kCb2Need > f.desc.ByteWidth) return false;
+    if (g_tableSrc != f.buf) {
+        if (g_tableSrc) DeferRelease(g_tableSrc);
+        g_tableSrc = f.buf;
+        g_tableSrc->AddRef();
+    }
+    g_tableOff = off;
+    return true;
+}
+
+// What the draw's shader reads, from the three shadows through the windows it bound (caller holds g_shLock exclusively):
+// 1 read (out); 2 all of it but the table of frames, which a GPU copy fills from a buffer the CPU isn't seen writing, and
+// which is then read on the GPU (out.gpuTable; GpuTable); 0 not (why) if anything is off.
+int Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, int side, CompPose &out, int &why)
 {
     const uint8_t *c0 = Bytes(s0, first[0], num[0], kCb0Need), *c2 = Bytes(s2, first[2], num[2], kCb2Need),
                   *c3 = Bytes(s3, first[3], num[3], kCb3Need);
+    if (c0 && c3 && !c2 && GpuTable(s2, first[2], num[2])) {   // (the table on the GPU: everything else here, as below)
+        const uint32_t fallback = U32(c3, 384), target = U32(c3, 388), eye = U32(c0, 288);
+        if (fallback > 2 || eye > 1) {
+            why = kIndex;
+            SayOnce(kIndex, "fallback entry %u or eye %u out of range: not the layout expected", fallback, eye);
+            return 0;
+        }
+        if (side >= 0 && (int)eye != side) {
+            why = kEye;
+            SayOnce(kEye, "the shader's eye (%u) is not the draw's (%d, by its viewport)", eye, side);
+            return 0;
+        }
+        float cur[16];
+        memcpy(cur, c3, 64);
+        double err = 0;
+        if (!Rigid(cur, out.current, &err)) {
+            why = kCurrent;
+            SayOnce(kCurrent, "g_matCurrent0 is not a rigid transform as read (off by %.2g)", err);
+            return 0;
+        }
+        out.eye = (int)eye;
+        out.rotationOnly = U32(c0, 296) != 0;
+        out.reprojectZ = F32(c3, 392);
+        Plane(s1, first, num, out);
+        out.gpuTable = true;
+        out.target = target;
+        out.fallback = fallback;
+        return 2;
+    }
     if (!c0 || !c2 || !c3) {
         const bool copied = (s0 >= 0 && (g_sh[s0].methods & 16)) || (s2 >= 0 && (g_sh[s2].methods & 16)) || (s3 >= 0 && (g_sh[s3].methods & 16));
         why = copied ? kCopied : kNotWritten;
         // said once it has lasted 150 draws without any read right (about a second; the first draws after a buffer is found
         // have nothing of it yet), with how each buffer not read is filled
-        if (g_goodEver == 0 && InterlockedIncrement(&g_failEver) == 150) {
+        if (g_goodEver == 0 && g_gpuEver == 0 && InterlockedIncrement(&g_failEver) == 150) {
             if (why == kNotWritten)
                 SayOnce(kNotWritten, "no write seen into the vertex shader's cb0 (%u B), cb2 (%u B) or cb3 (%u B) of an eye draw (or too small)",
                         s0 >= 0 ? g_sh[s0].desc.ByteWidth : 0, s2 >= 0 ? g_sh[s2].desc.ByteWidth : 0, s3 >= 0 ? g_sh[s3].desc.ByteWidth : 0);
@@ -567,22 +662,20 @@ bool Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, 
     out.entry = (int)entry;
     out.rotationOnly = U32(c0, 296) != 0;
     out.reprojectZ = F32(c3, 392);
-    // the plane SteamVR's warp puts every point at: the display's NDC (0, 0, z) through g_matInvFoveProj, its depth along the
-    // display's axis (turning only: far, whatever cb1 holds)
-    out.planeKnown = out.rotationOnly;
-    out.planeW = 0.0f;
-    if (const uint8_t *c1 = Bytes(s1, first[1], num[1], 64)) {
-        float ip[16];
-        memcpy(ip, c1, 64);
-        const double z = out.rotationOnly ? 0.99999 : (double)out.reprojectZ;
-        const double pz = z * ip[10] + ip[14], pw = z * ip[11] + ip[15];
-        const double depth = fabs(pw) > 1e-12 ? -pz / pw : -1.0;
-        if (depth > 0.01 && depth < 1e7) {
-            out.planeKnown = true;
-            out.planeW = (float)(1.0 / depth);
-        }
-    }
-    return true;
+    Plane(s1, first, num, out);
+    return 1;
+}
+
+// The lines the log says once about the plane SteamVR's warp uses (for depthWarp)
+void SayPlane(const CompPose &out)
+{
+    if (!out.rotationOnly && InterlockedExchange(&g_saidReason[15], 1) == 0)
+        LOGI("compositor poses: SteamVR reprojects at NDC z %.5f, not turning only", out.reprojectZ);
+    if (g_cfg.depthWarp && !InterlockedExchange(&g_saidReason[14], 1))
+        LOGI("compositor poses: for depthWarp, SteamVR's warp puts every point %s", !out.planeKnown ? "at a depth not known (no cb1)"
+             : (out.planeW > 1e-3f ? "at one depth: the warp moves points by their inverse depth beyond it" : "far (turning only)"));
+    if (g_cfg.depthWarp && out.planeKnown && out.planeW > 1e-3f && !InterlockedExchange(&g_saidReason[13], 1))
+        LOGI("compositor poses:   that depth: %.2f m along the display's axis", 1.0 / out.planeW);
 }
 
 } // namespace
@@ -847,17 +940,24 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
     const int s0 = Watch(b[0], now.QuadPart), s2 = Watch(b[2], now.QuadPart), s3 = Watch(b[3], now.QuadPart);
     // (cb1 only for depthWarp: the plane SteamVR's warp puts every point at)
     const int s1 = g_cfg.depthWarp ? Watch(b[1], now.QuadPart) : -1;
-    bool ok = false;
+    int res = 0;   // (Decode's: 1 read, 2 the table on the GPU)
+    UINT tableOff = 0, tableBytes = 0;
     if (s0 < 0 || s2 < 0 || s3 < 0) {
         why = kNoBuffers;
     } else {
-        ok = Decode(s0, s1, s2, s3, first, num, side, out, why);
+        res = Decode(s0, s1, s2, s3, first, num, side, out, why);
+        if (res == 2 && g_tableSrc) {
+            D3D11_BUFFER_DESC td;
+            g_tableSrc->GetDesc(&td);
+            tableOff = g_tableOff;
+            tableBytes = td.ByteWidth;
+        }
         const int sIdx[4] = { s0, s2, s3, s1 }, roles[4] = { 0, 2, 3, 1 };
         for (int k = 0; k < 4; ++k) {
             if (sIdx[k] < 0) continue;
             Shadow &s = g_sh[sIdx[k]];
             s.lastDrawDeferred = deferred;
-            if (ok && !s.logged) {   // how SteamVR fills it: once per buffer, with the first good decode
+            if (res && !s.logged) {   // how SteamVR fills it: once per buffer, with the first good decode
                 s.logged = true;
                 char slots[32] = "", windows[200] = "";
                 int ls = 0, lw = 0;
@@ -887,9 +987,20 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
     ReleaseSRWLockExclusive(&g_shLock);
     for (ID3D11Buffer *x : b)
         if (x) x->Release();
-    if (!ok) {
+    if (res == 0) {
         InterlockedIncrement(&g_fail);
         if (why == kNoBuffers) SayOnce(kNoBuffers, "an eye draw binds no vertex shader constant buffers 0, 2 and 3 (not SteamVR's distortion draw?)");
+        return false;
+    }
+    if (res == 2) {   // the table on the GPU: nothing for the CPU's own use (captures), the rest for the run (POSE)
+        InterlockedIncrement(&g_gpuDraws);
+        InterlockedIncrement(&g_gpuEver);
+        if (!InterlockedExchange(&g_saidGpu, 1))
+            LOGI("compositor poses: cb2, the table of frames, is copied from a buffer nothing is seen writing (the table at %u of its %u "
+                 "bytes): it is read on the GPU before each run that needs it, the rest here (eye %d; SteamVR warps %s). The GPU's "
+                 "counts follow",
+                 tableOff, tableBytes, out.eye, out.rotationOnly ? "turning only (at NDC z 0.99999)" : "at one plane (g_flReprojectNDCZ)");
+        SayPlane(out);
         return false;
     }
     InterlockedIncrement(&g_good);
@@ -898,14 +1009,68 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
         LOGI("compositor poses: reading them (frame %u, entry %d, eye %d at %.3f %.3f %.3f m; projection %.4f %.4f %.4f %.4f); SteamVR "
              "warps %s", out.frameId, out.entry, out.eye, out.render[3], out.render[7], out.render[11], out.proj[0], out.proj[1], out.proj[2],
              out.proj[3], out.rotationOnly ? "turning only (at NDC z 0.99999)" : "at one plane (g_flReprojectNDCZ)");
-    if (!out.rotationOnly && InterlockedExchange(&g_saidReason[15], 1) == 0)
-        LOGI("compositor poses: SteamVR reprojects at NDC z %.5f, not turning only", out.reprojectZ);
-    if (g_cfg.depthWarp && !InterlockedExchange(&g_saidReason[14], 1))
-        LOGI("compositor poses: for depthWarp, SteamVR's warp puts every point %s", !out.planeKnown ? "at a depth not known (no cb1)"
-             : (out.planeW > 1e-3f ? "at one depth: the warp moves points by their inverse depth beyond it" : "far (turning only)"));
-    if (g_cfg.depthWarp && out.planeKnown && out.planeW > 1e-3f && !InterlockedExchange(&g_saidReason[13], 1))
-        LOGI("compositor poses:   that depth: %.2f m along the display's axis", 1.0 / out.planeW);
+    SayPlane(out);
     return true;
+}
+
+bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off)
+{
+    *src = nullptr;
+    *off = 0;
+    AcquireSRWLockShared(&g_shLock);
+    ID3D11Buffer *t = g_tableSrc;
+    const UINT o = g_tableOff;
+    if (t) t->AddRef();
+    ReleaseSRWLockShared(&g_shLock);
+    if (!t) return false;
+    ID3D11Device *td = nullptr;
+    t->GetDevice(&td);
+    const bool same = td == dev;
+    if (td) td->Release();
+    if (!same) {
+        t->Release();
+        return false;
+    }
+    *src = t;
+    *off = o;
+    return true;
+}
+
+bool CompositorGpuTableOk() { return g_gpuOk != 0; }
+
+void CompositorNoteGpu(const uint32_t *v)
+{
+    // what changed since the last read (counts: words 0..21, from zero when the buffer was made; 22 is the most so far; 24..
+    // the last entry read right)
+    uint32_t d[22] = {};
+    for (int i = 0; i < 22; ++i) {
+        d[i] = v[i] - g_gpuPrev[i];
+        g_gpuAcc[i] += d[i];
+    }
+    // the entry the shader shows read right lately (words 23 and 35: right, not), and the table's index and fallback in range:
+    // a warp may be planned on the table (temporal.cpp's StreamWarpPlan), as which texture is shown is known on the GPU
+    const uint32_t shownOk = v[23] - g_gpuPrev[23], shownBad = v[35] - g_gpuPrev[35];
+    InterlockedExchange(&g_gpuOk, shownOk > 0 && shownBad == 0 && d[7] == 0 ? 1 : 0);
+    g_gpuAcc[23] += shownOk;
+    g_gpuAcc[35] += shownBad;
+    memcpy(g_gpuPrev, v, sizeof(g_gpuPrev));
+    g_gpuAcc[22] = v[22];
+    if (!g_gpuSaidRead && d[1] > 0) {
+        g_gpuSaidRead = true;
+        float pos[3], t[4];
+        memcpy(pos, &v[28], sizeof(pos));
+        memcpy(t, &v[31], sizeof(t));
+        LOGI("compositor poses: reading them on the GPU (frame %u, entry %u, the entry shown %u, g_nSceneTextureIndex %u; the eye at "
+             "%.3f %.3f %.3f m; projection %.4f %.4f %.4f %.4f)", v[24], v[25], v[26], v[27], pos[0], pos[1], pos[2], t[0], t[1], t[2], t[3]);
+    }
+    static const char *const kWhy[6] = { "the index or the fallback out of range", "matRendered0 not a rigid transform",
+                                         "matRendered0 and matInvRendered0 not each other's inverse", "matProj not an OpenVR projection",
+                                         "matProj's tangents not the app's projection", "g_matCurrent0's eye over 25 cm from matRendered0's" };
+    for (int k = 0; k < 6; ++k)
+        if (d[7 + k] && !g_gpuSaidWhy[k]) {
+            g_gpuSaidWhy[k] = true;
+            LOGI("compositor poses: on the GPU, %u entries not read: %s (the app's poses, or none, for those runs)", d[7 + k], kWhy[k]);
+        }
 }
 
 void CompositorNoteNewFrame() { InterlockedIncrement(&g_newFrames); }
@@ -934,14 +1099,28 @@ void CompositorLogStats(double seconds)
     const LONG d = InterlockedExchange(&g_draws, 0), good = InterlockedExchange(&g_good, 0), nf = InterlockedExchange(&g_newFrames, 0),
                fail = InterlockedExchange(&g_fail, 0), rc = InterlockedExchange(&g_runsComp, 0), ra = InterlockedExchange(&g_runsApp, 0),
                rn = InterlockedExchange(&g_runsNone, 0), sw = InterlockedExchange(&g_switches, 0), wt = InterlockedExchange(&g_waits, 0),
-               cc = InterlockedExchange(&g_copyCarried, 0), cl = InterlockedExchange(&g_copyLost, 0);
-    if (!g_wanted || (d == 0 && rc + ra + rn == 0)) return;
+               cc = InterlockedExchange(&g_copyCarried, 0), cl = InterlockedExchange(&g_copyLost, 0),
+               gd = InterlockedExchange(&g_gpuDraws, 0);
+    uint32_t a[kGpuWords];
+    memcpy(a, g_gpuAcc, sizeof(a));
+    memset(g_gpuAcc, 0, sizeof(g_gpuAcc));
+    g_gpuAcc[22] = a[22];   // (the most so far stays)
+    if (!g_wanted || (d == 0 && rc + ra + rn + a[0] == 0)) return;
     char copies[120] = "";
     if (cc + cl) snprintf(copies, sizeof(copies), "; GPU copies into its buffers %ld, their bytes carried over from a CPU write %ld", (long)(cc + cl), (long)cc);
-    LOGI("stats:   compositor poses: %ld eye draws read (%.1f/s), %ld of them right, %ld not (the first reasons are in the log); "
-         "%ld new game frames; runs posed from the compositor %ld, from the app %ld, without poses %ld; source changes %ld; runs left "
-         "to the eye's own draw %ld%s", (long)d, seconds > 0 ? d / seconds : 0.0, (long)good, (long)fail, (long)nf, (long)rc, (long)ra,
-         (long)rn, (long)sw, (long)wt, copies);
+    LOGI("stats:   compositor poses: %ld eye draws read (%.1f/s), %ld of them right, %ld with the table of frames left to the GPU, %ld "
+         "not (the first reasons are in the log); %ld new game frames; runs posed from the compositor %ld, from the app %ld, without "
+         "poses %ld; source changes %ld; runs left to the eye's own draw %ld%s",
+         (long)d, seconds > 0 ? d / seconds : 0.0, (long)good, (long)gd, (long)fail, (long)nf, (long)rc, (long)ra, (long)rn, (long)sw,
+         (long)wt, copies);
+    if (a[0])   // POSE's counts since the last line (CompositorNoteGpu)
+        LOGI("stats:   compositor poses on the GPU: %u runs, %u of them of an older texture of the eye's (nothing needed of those); "
+             "of the others: their own entry read right %u, not %u; %u new game frames; posed from the compositor %u, from the app "
+             "%u, without poses %u; source changes %u. The entry shown read right %u times, not %u. depthWarp: %u runs of the "
+             "texture shown, %u of another (no warp), %u with the one shown not known; the eye moved over 5 cm %u times; its "
+             "movement since the frame: %.1f mm at first showings, %.1f mm shown again, %.1f mm at most",
+             a[0], a[13], a[1], a[7] + a[8] + a[9] + a[10] + a[11] + a[12], a[6], a[2], a[3], a[4], a[5], a[23], a[35], a[14], a[15],
+             a[16], a[17], a[19] ? a[18] / 1000.0 / a[19] : 0.0, a[21] ? a[20] / 1000.0 / a[21] : 0.0, a[22] / 1000.0);
 }
 
 } // namespace vu

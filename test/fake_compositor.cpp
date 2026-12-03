@@ -48,6 +48,16 @@ float4 VS(uint id : SV_VertexID) : SV_Position {
 float4 PS(float4 pos : SV_Position) : SV_Target {
     return T.SampleLevel(S, float3(bounds.xy + (pos.xy - origin) / rtSize * bounds.zw, 0), 0);
 }
+// as SteamVR's distortion pixel shader: the last three frames at t0..t2, the one shown picked (sel.x, the table's entry)
+Texture2DArray<float4> T1 : register(t1);
+Texture2DArray<float4> T2 : register(t2);
+cbuffer Sel : register(b1) { uint4 sel; };
+float4 PS3(float4 pos : SV_Position) : SV_Target {
+    const float3 uv = float3(bounds.xy + (pos.xy - origin) / rtSize * bounds.zw, 0);
+    if (sel.x == 1u) return T1.SampleLevel(S, uv, 0);
+    if (sel.x == 2u) return T2.SampleLevel(S, uv, 0);
+    return T.SampleLevel(S, uv, 0);
+}
 // stand-in for the game's GPU work in the performance test (rtSize.x = iterations per pixel)
 float4 LOAD(float4 pos : SV_Position) : SV_Target {
     float x = frac(pos.x * 0.0137 + pos.y * 0.0071);
@@ -62,9 +72,11 @@ struct Gfx {
     ID3D11DeviceContext *ctx = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
+    ID3D11PixelShader *ps3 = nullptr;   // (three frames at t0..t2, the one shown by sel: DrawEye3)
     ID3D11PixelShader *load = nullptr;
     ID3D11SamplerState *point = nullptr;
     ID3D11Buffer *cb = nullptr;
+    ID3D11Buffer *sel = nullptr;
     // The "compositor" records its draws here: the immediate context, or a deferred context whose
     // command lists are executed on the immediate context (VRUPSCALE_TEST_DEFERRED=1, which is how
     // SteamVR's compositor renders).
@@ -106,14 +118,19 @@ static bool InitGfx(Gfx &g)
     HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
     auto compile = dc ? (pD3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
     if (!compile) { printf("no d3dcompiler\n"); return false; }
-    ID3DBlob *vsb = nullptr, *psb = nullptr, *ldb = nullptr;
+    ID3DBlob *vsb = nullptr, *psb = nullptr, *ldb = nullptr, *p3b = nullptr;
     if (!Compile(compile, "VS", "vs_5_0", &vsb) || !Compile(compile, "PS", "ps_5_0", &psb) ||
-        !Compile(compile, "LOAD", "ps_5_0", &ldb))
+        !Compile(compile, "LOAD", "ps_5_0", &ldb) || !Compile(compile, "PS3", "ps_5_0", &p3b))
         return false;
     g.dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g.vs);
     g.dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g.ps);
     g.dev->CreatePixelShader(ldb->GetBufferPointer(), ldb->GetBufferSize(), nullptr, &g.load);
-    vsb->Release(); psb->Release(); ldb->Release();
+    g.dev->CreatePixelShader(p3b->GetBufferPointer(), p3b->GetBufferSize(), nullptr, &g.ps3);
+    vsb->Release(); psb->Release(); ldb->Release(); p3b->Release();
+    {
+        D3D11_BUFFER_DESC sd = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        g.dev->CreateBuffer(&sd, nullptr, &g.sel);
+    }
     D3D11_SAMPLER_DESC sd = {};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;

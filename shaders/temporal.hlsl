@@ -77,6 +77,7 @@
 #define TP_WPLAN    23   // ... at a refresh: the proxy's frame, the eye's movement since, warp or not
 #define TP_WARP     24   // ... the proxy moved by it into the texture the compositor samples this refresh
 #define TP_WMASK    25   // ... and at new frames: which of REFINE's cells move with the world
+#define TP_POSE     26   // [temporal] poseSource: SteamVR's table of frames read on the GPU, into the run's parameters
 
 #ifndef TPASS
 #define TPASS TP_LUMA
@@ -170,6 +171,12 @@ cbuffer TParams : register(b0)
                         // point at (0: far, turning only)
     float4 WarpStep[2]; // (WMASK) per slice: xyz the eye's movement from the frame before to this one (in the frame before's
                         // eye space) over the depth's scale, as PoseR*.w has it with frames; w 1 if known, else 0
+    // [temporal] poseSource, read on the GPU (POSE, which reads them as raw bytes; zero otherwise): what the CPU read at the
+    // draw besides SteamVR's table of frames
+    float4 CompCur[3];  // g_matCurrent0: the eye SteamVR warps to (rows: world from eye, the position in w)
+    uint4  CompInfo;    // x flags (CI_* in POSE), y g_nTargetVsyncId, z g_nSceneTextureIndexFallback, w the pixel-shader slots
+                        // the run's texture is bound at (bits 0..2: SteamVR's g_tScene[k] holds the frame of entry k)
+    float4 CompPlane;   // x the inverse depth (1/m) SteamVR's warp puts every point at, y depthScale (m), z the eye (0, 1), w 0
 };
 
 // [temporal] frames: Cams, per slice CAM_STRIDE bytes: the newest slot (uint), how far the oldest kept frame's
@@ -2922,15 +2929,22 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 // turn is all it corrects, so when the head moves (swaying, leaning past something) near things jump back at every refresh
 // that shows a frame again. Here, before the compositor's draw, the proxy is moved by the eye's movement since the game
 // rendered the frame, each pixel by its own depth (the alpha: depthScale / distance), into a texture of the stream's own
-// that the draw samples instead (the turn stays SteamVR's). The poses are SteamVR's own for the draw (WarpDelta: the CPU
-// reads them from the distortion shader's constants, [temporal] poseSource): the frame's render pose and the pose it is
-// turned to, exact at every refresh. When SteamVR's own warp puts every point at a plane (not turning only), it moves
-// points at the plane's depth already: the movement here is by the inverse depth beyond the plane's (WarpDelta.w).
+// that the draw samples instead (the turn stays SteamVR's). The poses are SteamVR's own for the draw (WarpDelta: read from
+// the distortion shader's constants, [temporal] poseSource, by the CPU or, where its table of frames is copied from a buffer
+// the CPU never sees written, by POSE on the GPU): the frame's render pose and the pose it is turned to, exact at every
+// refresh. When SteamVR's own warp puts every point at a plane (not turning only), it moves points at the plane's depth
+// already: the movement here is by the inverse depth beyond the plane's (WarpDelta.w).
+//
+// SteamVR binds an eye's last three frames at once (its pixel shader's t0..t2, the one shown picked by the table's entry),
+// and its draws in the headset then sample the warped picture for all of them: so only the run of the texture shown makes
+// it (the CPU or POSE zero the others' WPLAN and WARP; 2026-12-03: before, every texture's run made it in turn, and an older
+// frame's copy could end up shown).
 //
 // WPLAN (one group per slice): the proxy must show the stream's newest frame (the link's fingerprint is DECIDE's newest),
 // the movement must be given; then the most any pixel of the area moves by it; nothing is warped for less than WarpInfo.x
 // output px everywhere or more than WarpInfo.y anywhere. Whatever it decides, WARP then writes the warped picture (or copies
-// the proxy into it).
+// the proxy into it), except when the texture shown isn't known (WarpFlags.y 2: POSE couldn't read the table) and this run's
+// isn't the newest: then nothing (3).
 //
 // WARP: for each output pixel, the point of the frame that the moved eye sees there, by fixed-point iteration (where the
 // point is, by the depth there) from two seeds: the nearest depth around, and the pixel's own. Of those that converge the
@@ -3104,14 +3118,18 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (gi != 0) return;
     const float amax = gsP[0];
     uint why = 0u;   // 0 warp; 1 the proxy shows another frame than the newest; 2 that frame has no depth (alpha 255 almost
-                     // everywhere: GLOBAL's Model + 56); 3 (unused); 4 no movement given; 5 the eye moved more than 25 cm;
-                     // 6 less than warpMin; 7 more than warpMax
+                     // everywhere: GLOBAL's Model + 56); 3 another frame than the newest while the texture SteamVR shows isn't
+                     // known (POSE: WarpFlags.y 2), so WARP writes nothing; 4 no movement given; 5 the eye moved more than
+                     // 25 cm; 6 less than warpMin; 7 more than warpMax
     float3 delta = 0.0;
     float corr = 0.0;
     const uint3 lk = Link.Load3(0);
     const uint2 newest = State.Load2(16u + ((State.Load(12) + 3u) % 4u) * 8u);   // (DECIDE's ring of 4)
     if (State.Load(8) == 0u || lk.z == 0u || lk.x != newest.x || lk.y != newest.y) {
-        why = 1u;
+        // (SteamVR binds an eye's last three frames at once and its draws in the headset sample the warped picture for all
+        // of them: with the one shown known (WarpFlags.y 0), only its run gets here, and copies it; else only the newest's
+        // run writes)
+        why = WarpFlags.y == 2u ? 3u : 1u;
     } else if (asfloat(Model.Load(z * 64u + 56u)) == 0.0) {
         why = 2u;
     } else if (!(WarpFlags.x & (1u << z))) {
@@ -3299,6 +3317,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
         }
     }
     GroupMemoryBarrierWithGroupSync();
+    if (plan.x == 3u) return;   // (WPLAN: not this run's texture to write)
     if (any(q >= DstRect.zw)) return;
     const float4 here = Proxy.Load(int4(q, slice, 0));
     float tileCorr = 0.0;
@@ -3366,6 +3385,292 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     Out[uint3(q, slice)] = c;
 }
 #endif
+// =============================================================================================
+#elif TPASS == TP_POSE
+
+// [temporal] poseSource, read on the GPU. SteamVR's distortion shader reads, at each eye draw, a table of the last three
+// frames it was handed (cb2, SceneTextureIndexConstantBuffer_t: per entry the frame's id, and per eye the projection and
+// the pose the game rendered it with; see compositor.cpp), and its pixel shader samples those frames' textures at t0..t2
+// (g_tScene[k]: entry k's frame). In the headset SteamVR copies that table at every refresh from a buffer the CPU is never
+// seen writing (2026-12-03), so the CPU can't read it, but the GPU can: before a run the CPU couldn't give the compositor's
+// poses, the buffer is copied into Table (ours, on the same context), and this pass, one thread, makes the run's parameters
+// (TOut, which the CPU copies into the constant buffer the run's passes read): the CPU's own (TIn, all of TParams as it made
+// them, with the app's poses or none) with the compositor's put in where the table gives them. The table is checked as
+// compositor.cpp's Decode checks it; what fails leaves the CPU's.
+//   The run's frame: the newest of the entries whose slots the run's texture is bound at (CompInfo.w; SteamVR binds each
+// texture once, the harness its one texture at t0 and at its frame's entry), or of all three when that isn't known. With the
+// frame before it in this eye (PState: the stream's record of the frames its runs had) it gives the turn and the movement
+// (PoseR0, and with [temporal] frames EyePose0), as StreamNoteCompPose and PrepareStream do on the CPU; where they came
+// from is kept too (a change of source: one run without poses, so [temporal] frames drops what it kept).
+//   [temporal] depthWarp: the entry the shader shows (g_nSceneTextureIndex, or the fallback when that entry's predicted vsync
+// isn't the target). The draws in the headset sample the stream's warped picture for all three slots, so only the run of the
+// texture shown makes it: with the eye's movement since that frame was rendered (WarpDelta); the others' WPLAN and WARP are
+// not run at all (WArgs zeroed). With a table that fails its checks, WarpFlags.y 2: WPLAN leaves it to the newest's run.
+#define CI_ON      1u    // (set for every run POSE is issued for)
+#define CI_FRAMES  2u    // [temporal] frames: the movement too (PoseR*.w), and the frame's eye pose (EyePose*)
+#define CI_WARP    4u    // [temporal] depthWarp: the movement for WMASK (WarpStep)
+#define CI_RESET   8u    // the stream's record starts anew
+#define CI_APPSRC  16u   // the CPU's own poses in TIn are the app's (where known: PoseInfo.x); else it has none
+#define CI_PLANE   32u   // the depth SteamVR's warp puts every point at is known (CompPlane.x)
+#define CI_WARPRUN 64u   // this refresh is planned warped: the run's WPLAN and WARP are issued (WArgs)
+// TParams' byte offsets (C++: static_asserts in internal.h)
+#define TPO_POSEINFO  336u
+#define TPO_POSER0    352u
+#define TPO_POSER1    400u
+#define TPO_PROJ0     448u
+#define TPO_EYEPOSE0  480u
+#define TPO_WARPFLAGS 592u
+#define TPO_WARPDELTA 608u
+#define TPO_WARPSTEP  640u
+#define TPO_COMPCUR   672u
+#define TPO_COMPINFO  720u
+#define TPO_COMPPLANE 736u
+#define TPO_BYTES     752u
+// PStats (cumulative counts, bytes): 0 runs; 4 their own entry read right; of the runs not counted at 52: 8 posed from the
+// compositor, 12 from the app, 16 without poses; 20 source changes; 24 new frames; why an entry wasn't read right: 28 index or
+// fallback out of range, 32
+// matRendered0 not rigid, 36 matInvRendered0 not its inverse, 40 matProj not an OpenVR projection, 44 its tangents not the
+// app's, 48 g_matCurrent0's eye over 25 cm from its eye; 52 not checked: an older frame than the newest this stream's runs had
+// (another texture of the eye's, not processed) or an entry never filled; depthWarp: 56 runs of the texture shown (they make
+// the warped picture), 60 runs of another texture (no WPLAN, no WARP), 64 the texture shown not known (its entry not read
+// right), 68 the eye moved over 5 cm since the frame shown (not warped), 72 the eye's movement since the frame at first
+// showings (um, summed), 76 their count, 80 shown again (um), 84 their count, 88 the most (um); 92 runs whose entry shown was
+// read right (rigid, its inverse, an OpenVR projection: the warp is planned on that, CompositorGpuTableOk), 140 those whose
+// wasn't; the last entry read right: 96 its frame id, 100 entry, 104 the entry shown, 108 g_nSceneTextureIndex, 112 the eye's
+// position (3 floats), 124 the projection's tangents (4 floats)
+// PState (per stream, 128 bytes): 0 the newest frame's id, 4 1 if there is one, 8 the frame before's id, 12 1 if there is
+// one, 16 the newest's eye pose (3 rows: world from eye, the position in w), 64 the one before's, 112 where the last run's
+// poses came from (int: -1 nothing yet, 0 none, 1 the app, 2 the compositor), 116 the frame the last run shown showed, 120 1
+// if there was one
+ByteAddressBuffer   TIn : register(t0);
+ByteAddressBuffer   Table : register(t1);
+RWByteAddressBuffer PState : register(u0);
+RWByteAddressBuffer TOut : register(u1);
+RWByteAddressBuffer PStats : register(u2);
+RWByteAddressBuffer WArgs : register(u3);   // ([temporal] depthWarp: the stream's WPLAN and WARP dispatch sizes)
+
+float4 PLoad(uint at) { return asfloat(Table.Load4(at)); }
+
+void PCount(uint at, uint n)
+{
+    uint was;
+    PStats.InterlockedAdd(at, n, was);
+}
+
+// The four registers at Table byte `at`, a rigid transform as SteamVR writes them (v' = v M: the axes in reg0..2, the
+// position in reg3), as rows of world from eye (the position in w); false if it isn't rigid (compositor.cpp's Rigid)
+bool PRigid(uint at, out float4 r[3])
+{
+    const float4 m0 = PLoad(at), m1 = PLoad(at + 16u), m2 = PLoad(at + 32u), m3 = PLoad(at + 48u);
+    r[0] = float4(m0.x, m1.x, m2.x, m3.x);
+    r[1] = float4(m0.y, m1.y, m2.y, m3.y);
+    r[2] = float4(m0.z, m1.z, m2.z, m3.z);
+    float e = abs(m0.w) + abs(m1.w) + abs(m2.w) + abs(m3.w - 1.0);
+    e = max(e, max(abs(dot(m0.xyz, m0.xyz) - 1.0), max(abs(dot(m1.xyz, m1.xyz) - 1.0), abs(dot(m2.xyz, m2.xyz) - 1.0))));
+    e = max(e, max(abs(dot(m0.xyz, m1.xyz)), max(abs(dot(m0.xyz, m2.xyz)), abs(dot(m1.xyz, m2.xyz)))));
+    const float det = dot(m0.xyz, cross(m1.xyz, m2.xyz));
+    return e < 2e-3 && det > 0.99 && det < 1.01;
+}
+
+// M (at) times its inverse as written (atInv) is the identity, within 2e-3
+bool PInverse(uint at, uint atInv)
+{
+    const float4 i0 = PLoad(atInv), i1 = PLoad(atInv + 16u), i2 = PLoad(atInv + 32u), i3 = PLoad(atInv + 48u);
+    float e = 0.0;
+    [unroll] for (uint a = 0; a < 4; ++a) {
+        const float4 m = PLoad(at + a * 16u);
+        const float4 d = m.x * i0 + m.y * i1 + m.z * i2 + m.w * i3 - float4(a == 0u, a == 1u, a == 2u, a == 3u);
+        e = max(e, max(max(abs(d.x), abs(d.y)), max(abs(d.z), abs(d.w))));
+    }
+    return e < 2e-3;
+}
+
+// matProj at Table byte `at`: 0 if it is an OpenVR projection whose tangents (t: left, right, raw top, raw bottom) are the
+// app's (pj) within 1% of the span; 1 not an OpenVR projection, 2 not the app's
+uint PProj(uint at, float4 pj, out float4 t)
+{
+    const float4 r0 = PLoad(at), r1 = PLoad(at + 16u), r2 = PLoad(at + 32u);
+    t = 0.0;
+    if (!(abs(r2.w + 1.0) < 1e-3) || !(r0.x > 0.0) || !(abs(r1.y) > 1e-6) || abs(r0.y) + abs(r1.x) > 1e-4) return 1u;
+    t = float4((r2.x - 1.0) / r0.x, (r2.x + 1.0) / r0.x, (r2.y - 1.0) / r1.y, (r2.y + 1.0) / r1.y);
+    if (pj.y > pj.x) {
+        const float sx = pj.y - pj.x, sy = abs(pj.w - pj.z);
+        if (abs(t.x - pj.x) > 0.01 * sx || abs(t.y - pj.y) > 0.01 * sx || abs(t.z - pj.z) > 0.01 * sy || abs(t.w - pj.w) > 0.01 * sy)
+            return 2u;
+    }
+    return 0u;
+}
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    // the CPU's parameters as they are, then what the table changes
+    for (uint i = 0; i < TPO_BYTES; i += 16u) TOut.Store4(i, TIn.Load4(i));
+    const uint4 ci = TIn.Load4(TPO_COMPINFO);
+    const float4 cpl = asfloat(TIn.Load4(TPO_COMPPLANE));
+    const float4 pj = asfloat(TIn.Load4(TPO_PROJ0));
+    const uint flags = ci.x, slots = ci.w & 7u, eye = cpl.z > 0.5 ? 1u : 0u;
+    float4 cur[3];
+    [unroll] for (uint k = 0; k < 3; ++k) cur[k] = asfloat(TIn.Load4(TPO_COMPCUR + k * 16u));
+    PCount(0u, 1u);
+
+    // the run's own entry: the newest frame among its slots' (all three when they aren't known)
+    const uint index = Table.Load(0u), fallback = ci.z, target = ci.y;
+    const uint mask = slots != 0u ? slots : 7u;
+    uint own = 0u, ownId = 0u;
+    bool found = false;
+    [unroll] for (uint e = 0; e < 3; ++e)
+        if (mask & (1u << e)) {
+            const uint id = Table.Load(16u + e * 928u);
+            if (!found || int(id - ownId) > 0) { own = e; ownId = id; }
+            found = true;
+        }
+    // the stream's record of its frames
+    uint4 h = PState.Load4(0u);
+    int last = asint(PState.Load(112u));
+    uint shownId = PState.Load(116u), shownKnown = PState.Load(120u);
+    if (flags & CI_RESET) { h = 0u; last = -1; shownId = 0u; shownKnown = 0u; }
+    // an older frame than the newest the stream's runs had (another texture of the eye's: it isn't processed), or an entry
+    // never filled (id 0): nothing of it is needed, so nothing of it is checked
+    const bool older = ownId == 0u || (h.y != 0u && int(ownId - h.x) < 0);
+    const bool layout = index <= 2u && fallback <= 2u;
+    uint why = 0u;   // (0 read right; else PStats 28 + 4 (why - 1))
+    float4 ren[3];
+    float4 tang = 0.0;
+    ren[0] = 0.0; ren[1] = 0.0; ren[2] = 0.0;
+    const uint ob = 16u + own * 928u + 32u + eye * 448u;
+    if (!layout) why = 1u;
+    else if (older) why = 0u;
+    else if (!PRigid(ob + 128u, ren)) why = 2u;
+    else if (!PInverse(ob + 128u, ob + 256u)) why = 3u;
+    else {
+        const uint pw = PProj(ob, pj, tang);
+        if (pw != 0u) why = 3u + pw;
+        else {
+            const float3 d = float3(cur[0].w - ren[0].w, cur[1].w - ren[1].w, cur[2].w - ren[2].w);
+            if (dot(d, d) > 0.25 * 0.25) why = 6u;
+        }
+    }
+    const bool ok = why == 0u && !older;
+    // the entry the shader shows, read right as an entry (the warp's plan goes by that: CompositorGpuTableOk)
+    const uint shown = layout ? (Table.Load(16u + index * 928u + 8u) != target ? fallback : index) : 0u;
+    const uint sb = 16u + shown * 928u + 32u + eye * 448u;
+    float4 rs[3];
+    float4 tshown;
+    const bool shownOk = layout && PRigid(sb + 128u, rs) && PInverse(sb + 128u, sb + 256u) && PProj(sb, pj, tshown) == 0u;
+
+    // the frame before this one
+    float4 f0[3], f1[3], prev[3];
+    [unroll] for (uint k2 = 0; k2 < 3; ++k2) {
+        f0[k2] = asfloat(PState.Load4(16u + k2 * 16u));
+        f1[k2] = asfloat(PState.Load4(64u + k2 * 16u));
+        prev[k2] = f0[k2];
+    }
+    bool prevOk = false, newer = false;
+    if (ok) {
+        if (h.y != 0u && ownId == h.x) {   // the same frame again: the one before it is the record's second
+            prevOk = h.w != 0u;
+            [unroll] for (uint k3 = 0; k3 < 3; ++k3) prev[k3] = f1[k3];
+        } else {
+            prevOk = h.y != 0u;
+            newer = true;
+        }
+    }
+    if (newer) {
+        h = uint4(ownId, 1u, h.x, h.y);
+        [unroll] for (uint k4 = 0; k4 < 3; ++k4) {
+            PState.Store4(64u + k4 * 16u, asuint(f0[k4]));
+            PState.Store4(16u + k4 * 16u, asuint(ren[k4]));
+        }
+    }
+
+    // where the run's poses come from, as PrepareStream decides on the CPU (a change of source: one run without)
+    const bool compOk = ok && prevOk;
+    const bool cpuKnown = asfloat(TIn.Load(TPO_POSEINFO)) != 0.0;
+    const int cpuSrc = (flags & CI_APPSRC) ? 1 : 0;
+    const int src = compOk ? 2 : cpuSrc;
+    // (the run of an older texture's processes nothing: it leaves the record of the source alone)
+    const bool switched = !older && last >= 0 && src != last && src != 0 && last != 0;
+    const bool known = (compOk || (cpuSrc == 1 && cpuKnown)) && !switched;
+    if (!older && (known || switched)) last = src;
+    const bool frames = (flags & CI_FRAMES) != 0u;
+    const float ds = max(cpl.y, 1e-6);
+    if (src == 2 && known) {
+        // the turn and the movement from the frame before to this one: rows of Ro^T Rc, and Ro^T (pc - po) (PoseRel)
+        const float3 d = float3(ren[0].w - prev[0].w, ren[1].w - prev[1].w, ren[2].w - prev[2].w);
+        float3 t;
+        [unroll] for (uint r = 0; r < 3; ++r) {
+            const float3 ocol = float3(prev[0][r], prev[1][r], prev[2][r]);   // (column r of Ro: row r of Ro^T)
+            const float3 row = float3(dot(ocol, float3(ren[0].x, ren[1].x, ren[2].x)), dot(ocol, float3(ren[0].y, ren[1].y, ren[2].y)),
+                                      dot(ocol, float3(ren[0].z, ren[1].z, ren[2].z)));
+            t[r] = dot(ocol, d);
+            TOut.Store4(TPO_POSER0 + r * 16u, asuint(float4(row, frames ? t[r] / ds : 0.0)));
+            if (frames) TOut.Store4(TPO_EYEPOSE0 + r * 16u, asuint(ren[r]));
+        }
+        TOut.Store(TPO_POSEINFO, asuint(1.0));
+        if (flags & CI_WARP) TOut.Store4(TPO_WARPSTEP, asuint(float4(t / ds, 1.0)));
+    } else if (!known) {
+        TOut.Store(TPO_POSEINFO, asuint(0.0));
+        if (frames)   // (no movement in the turn's rows then)
+            [unroll] for (uint r2 = 0; r2 < 3; ++r2) {
+                TOut.Store(TPO_POSER0 + r2 * 16u + 12u, 0u);
+                TOut.Store(TPO_POSER1 + r2 * 16u + 12u, 0u);
+            }
+    }
+
+    // [temporal] depthWarp: only the run of the texture shown makes the warped picture
+    if (flags & CI_WARPRUN) {
+        if (shownOk) {   // (which texture is shown is known)
+            if (slots != 0u && !(slots & (1u << shown))) {
+                WArgs.Store3(0u, uint3(0u, 0u, 0u));
+                WArgs.Store3(12u, uint3(0u, 0u, 0u));
+                PCount(60u, 1u);
+            } else {
+                PCount(56u, 1u);
+                if (flags & CI_PLANE) {
+                    // the eye's movement since the frame shown was rendered, in that frame's eye space: R^T (current - render)
+                    const float3 d = float3(cur[0].w - rs[0].w, cur[1].w - rs[1].w, cur[2].w - rs[2].w);
+                    const float3 dl = float3(dot(float3(rs[0].x, rs[1].x, rs[2].x), d), dot(float3(rs[0].y, rs[1].y, rs[2].y), d),
+                                             dot(float3(rs[0].z, rs[1].z, rs[2].z), d));
+                    const float len = length(dl);
+                    if (len <= 0.05) {
+                        TOut.Store4(TPO_WARPDELTA, asuint(float4(dl, cpl.x)));
+                        TOut.Store(TPO_WARPFLAGS, 1u);
+                    } else {
+                        PCount(68u, 1u);
+                    }
+                    const uint sid = Table.Load(16u + shown * 928u), um = uint(min(len, 4.0) * 1e6);
+                    const bool first = shownKnown == 0u || sid != shownId;
+                    PCount(first ? 72u : 80u, um);
+                    PCount(first ? 76u : 84u, 1u);
+                    uint was;
+                    PStats.InterlockedMax(88u, um, was);
+                    shownId = sid;
+                    shownKnown = 1u;
+                }
+            }
+        } else {
+            TOut.Store(TPO_WARPFLAGS + 4u, 2u);
+            PCount(64u, 1u);
+        }
+    }
+
+    PState.Store4(0u, h);
+    PState.Store3(112u, uint3(asuint(last), shownId, shownKnown));
+
+    if (ok) PCount(4u, 1u);
+    else if (why != 0u) PCount(24u + why * 4u, 1u);
+    if (older) PCount(52u, 1u);
+    PCount(shownOk ? 92u : 140u, 1u);
+    if (!older) PCount(src == 2 && known ? 8u : (src == 1 && known ? 12u : 16u), 1u);
+    if (switched) PCount(20u, 1u);
+    if (newer) PCount(24u, 1u);
+    if (ok) {   // the last entry read right, for the log
+        PStats.Store4(96u, uint4(ownId, own, shown, index));
+        PStats.Store3(112u, asuint(float3(ren[0].w, ren[1].w, ren[2].w)));
+        PStats.Store4(124u, asuint(tang));
+    }
+}
 // =============================================================================================
 #elif TPASS == TP_COPY
 

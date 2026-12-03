@@ -531,8 +531,10 @@ static void CompBind(Gfx &g, int eye)
     } else if (g_compMode == 6) {   // as "copy", but cb2's upload buffer is a default one written where the DLL doesn't see it
         Write(g_compUp[0], cb0, sizeof(cb0), 0);
         Write(g_compUp[3], cb3, sizeof(cb3), 0);
+        // (between command lists, as SteamVR's is: on the immediate context, ahead of the list that copies it into cb2)
+        ID3D11DeviceContext *hc = g.deferred ? g.ctx : rc;
         if (g_compHidden) g_compHidden(1);
-        rc->UpdateSubresource(g_compUp[2], 0, nullptr, g_compTable, 0, 0);
+        hc->UpdateSubresource(g_compUp[2], 0, nullptr, g_compTable, 0, 0);
         if (g_compHidden) g_compHidden(0);
         for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
         rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
@@ -588,13 +590,18 @@ static Image DrawEye(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *view, int e
     rc->PSSetSamplers(0, 1, &g.point);
     rc->PSSetConstantBuffers(0, 1, &g.cb);
     if (g_compMode && eye >= 0 && eye < 2 && g_compEye[eye].valid) CompBind(g, eye);   // ([temporal] poseSource)
+    // ([temporal] poseSource: SteamVR's pixel shader samples g_tScene[k] at t0..t2, k the table's entry it shows, and the
+    // DLL goes by the slots a texture is bound at; this shader samples t0, so the texture is bound at its frame's entry too)
+    const UINT entrySlot = (g_compMode && eye >= 0 && eye < 2 && g_compEye[eye].valid) ? g_compEye[eye].frameId % 3 : 0u;
     // Timestamps go on the immediate context: around the draw, or around the command list.
     if (gpuMs && !g.deferred) { g.ctx->Begin(t.dj); g.ctx->End(t.t0); }
     rc->PSSetShaderResources(0, 1, &view);
+    if (entrySlot) rc->PSSetShaderResources(entrySlot, 1, &view);
     rc->Draw(3, 0);
     if (gpuMs && !g.deferred) { g.ctx->End(t.t1); g.ctx->End(t.dj); }
     ID3D11ShaderResourceView *nullView = nullptr;
     rc->PSSetShaderResources(0, 1, &nullView);
+    if (entrySlot) rc->PSSetShaderResources(entrySlot, 1, &nullView);
     ID3D11RenderTargetView *nullRtv = nullptr;
     rc->OMSetRenderTargets(1, &nullRtv, nullptr);
     if (gpuMs && g.deferred) { g.ctx->Begin(t.dj); g.ctx->End(t.t0); }
@@ -627,6 +634,49 @@ static Image DrawEye(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *view, int e
     return im;
 }
 
+// As DrawEye, but as SteamVR's compositor binds an eye's frames: the last three at t0..t2 (views[k] at tk: the frame of the
+// table's entry k) and the one shown (`shown`) sampled (VRUPSCALE_TEST_TEXTURES=3 in the warp scene)
+static Image DrawEye3(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *const views[3], int eye, UINT shown)
+{
+    ID3D11DeviceContext *rc = g.rc;
+    float cbData[8] = { (float)t.w, (float)t.h, (float)(eye * t.w), 0.0f, 0.0f, 0.0f, 1.0f, 1.0f };
+    rc->UpdateSubresource(g.cb, 0, nullptr, cbData, 0, 0);
+    const uint32_t sel[4] = { shown, 0, 0, 0 };
+    rc->UpdateSubresource(g.sel, 0, nullptr, sel, 0, 0);
+    rc->OMSetRenderTargets(1, &t.rtv, nullptr);
+    D3D11_VIEWPORT vp = { (float)(eye * t.w), 0, (float)t.w, (float)t.h, 0, 1 };
+    rc->RSSetViewports(1, &vp);
+    rc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    rc->IASetInputLayout(nullptr);
+    rc->VSSetShader(g.vs, nullptr, 0);
+    rc->PSSetShader(g.ps3, nullptr, 0);
+    rc->PSSetSamplers(0, 1, &g.point);
+    ID3D11Buffer *cbs[2] = { g.cb, g.sel };
+    rc->PSSetConstantBuffers(0, 2, cbs);
+    if (g_compMode && eye >= 0 && eye < 2 && g_compEye[eye].valid) CompBind(g, eye);
+    rc->PSSetShaderResources(0, 3, views);
+    rc->Draw(3, 0);
+    ID3D11ShaderResourceView *nullViews[3] = {};
+    rc->PSSetShaderResources(0, 3, nullViews);
+    ID3D11RenderTargetView *nullRtv = nullptr;
+    rc->OMSetRenderTargets(1, &nullRtv, nullptr);
+    Submit(g);
+    Image im;
+    D3D11_BOX box = { (UINT)(eye * t.w), 0, 0, (UINT)(eye * t.w + t.w), (UINT)t.h, 1 };
+    g.ctx->CopySubresourceRegion(t.staging, 0, 0, 0, 0, t.rt, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE m;
+    im.w = t.w; im.h = t.h;
+    im.px.resize(size_t(t.w) * t.h * 4);
+    if (SUCCEEDED(g.ctx->Map(t.staging, 0, D3D11_MAP_READ, 0, &m))) {
+        for (int y = 0; y < t.h; ++y) {
+            const uint8_t *row = (const uint8_t *)m.pData + size_t(y) * m.RowPitch;
+            for (int x = 0; x < t.w * 4; ++x) im.px[size_t(y) * t.w * 4 + x] = row[x] / 255.0f;
+        }
+        g.ctx->Unmap(t.staging, 0);
+    }
+    return im;
+}
+
 // A window that shows the eyes, as SteamVR's VR View does when it lays both over one another: each
 // eye's texture is drawn over the window's whole target, so nothing about the draw tells which eye
 // it shows (from a SteamVR log: viewport 0,0 2560x1336 next to the headset's 5088x2544 target).
@@ -637,7 +687,7 @@ struct ViewWindow {
     void Release() { SafeRelease(rt); SafeRelease(rtv); w = h = 0; }
 };
 
-static void DrawWindow(Gfx &g, ViewWindow &t, ID3D11ShaderResourceView *view, int w = 640, int h = 360)
+static void DrawWindow(Gfx &g, ViewWindow &t, ID3D11ShaderResourceView *view, int w = 640, int h = 360, bool submit = true)
 {
     if (!t.rt || t.w != w || t.h != h) {
         t.Release();
@@ -666,7 +716,7 @@ static void DrawWindow(Gfx &g, ViewWindow &t, ID3D11ShaderResourceView *view, in
     rc->PSSetShaderResources(0, 1, &nullView);
     ID3D11RenderTargetView *nullRtv = nullptr;
     rc->OMSetRenderTargets(1, &nullRtv, nullptr);
-    Submit(g);
+    if (submit) Submit(g);   // (no: it goes into the command list of the draws that follow)
 }
 
 static void UploadSlices(Gfx &g, ID3D11Texture2D *t, const Image &s0, const Image &s1)

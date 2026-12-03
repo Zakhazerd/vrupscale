@@ -37,13 +37,17 @@
 // The poses (VRUPSCALE_TEST_POSES=1): each frame's head pose (without the stick's turning, as SteamVR
 // reports it) goes to the DLL as the app would send it; VRUPSCALE_TEST_POSE_LAG=1 sends it one frame late, and
 // VRUPSCALE_TEST_POSE_RACE=p a frame late with the chance p, each frame on its own (on time otherwise).
-// VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could.
+// VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could;
+// =2 records those draws into the command list of the first eye draw (a texture drawn twice in one list).
 // VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
 // mask), or frames 8 to 15 (the avatar shader toggled off and on).
 // SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset|copy|ring|hidden writes the distortion
 // shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
-// how each way writes them), VRUPSCALE_TEST_CB_FALLBACK=1 makes the table's index stale (the shader's fallback entry is the
-// right one), VRUPSCALE_TEST_CB_TRANSPOSE=1 writes the matrices transposed (the reader must refuse them).
+// how each way writes them; hidden: the table of frames copied from a buffer the DLL doesn't see written, between command
+// lists, as in the headset, which the DLL then reads on the GPU), VRUPSCALE_TEST_CB_FALLBACK=1 makes the table's index
+// stale (the shader's fallback entry is the right one), VRUPSCALE_TEST_CB_TRANSPOSE=1 writes the matrices transposed (the
+// reader must refuse them). With them the eye's texture is bound at t0 and at its frame's entry too (DrawEye: SteamVR's
+// pixel shader samples entry k's frame at tk, and the DLL goes by that).
 //
 // Jitter (VRUPSCALE_TEST_JITTER: px from one end to the other at the picture's centre, 1 = half a pixel
 // either way; a Halton sequence of VRUPSCALE_TEST_JITTER_N phases, 8), by VRUPSCALE_TEST_JITTER_MODE:
@@ -697,7 +701,8 @@ struct PoseRun {
     VuPoseShare *ps = nullptr;        // the head poses go to the DLL
     int lag = 0;
     float race = 0.0f;                // each frame's pose goes a frame late with this probability (VRUPSCALE_TEST_POSE_RACE)
-    bool window = false;              // SteamVR's VR View first: both eyes over a window before the eye draws (_POSE_WINDOW)
+    int window = 0;                   // SteamVR's VR View first: both eyes over a window before the eye draws (_POSE_WINDOW;
+                                      // 2: in the first eye draw's command list)
     bool jitFrames = false;           // cam jitter: the game's shifted frames, and the DLL is told each frame's shift
     ID3D11Texture2D *oracle = nullptr;   // the truth per output pixel goes into this texture before each frame
     const std::vector<std::vector<float>> *prevAll = nullptr;   // [eye][frame]: every pixel's place in the frame before
@@ -755,7 +760,7 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
         UploadSlices(g, app, in[0][i], in[1][i]);
         if (run.window) {   // (a draw that doesn't tell the eye: its run waits for the eye's own draw where poses are read)
             static ViewWindow win;
-            for (int e = 0; e < 2; ++e) DrawWindow(g, win, views[e]);
+            for (int e = 0; e < 2; ++e) DrawWindow(g, win, views[e], 640, 360, run.window != 2);
         }
         Image outs[2];
         for (int e = 0; e < 2; ++e) {
@@ -990,7 +995,9 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
                    : mode == 2 ? "UpdateSubresource"
                    : mode == 3 ? "one buffer, windows by VSSetConstantBuffers1"
                    : mode == 4 ? "GPU copies (CopyResource) from upload buffers written by Map(WRITE_DISCARD)"
-                               : "GPU copies (CopySubresourceRegion) from one upload buffer, at a place that moves on with every draw",
+                   : mode == 5 ? "GPU copies (CopySubresourceRegion) from one upload buffer, at a place that moves on with every draw"
+                               : "GPU copies (CopyResource) from upload buffers, cb2's written where the DLL doesn't see it, "
+                                 "between command lists (the table of frames read on the GPU)",
                    g_compFallback ? ", the index stale and the fallback right" : "",
                    g_compTranspose ? ", every matrix transposed (the reader must refuse them)" : "");
         }
@@ -1004,8 +1011,9 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     if (EnvStr("VRUPSCALE_TEST_EXPORT")[0]) PoseExport(q, EnvStr("VRUPSCALE_TEST_EXPORT"));
     PoseRun run;
     run.ps = ps; run.lag = lag; run.race = race; run.dump = dump; run.outDir = outDir;
-    run.window = EnvStr("VRUPSCALE_TEST_POSE_WINDOW")[0] == '1';
-    if (run.window) printf("         SteamVR's VR View first: both eyes over a window before each frame's eye draws\n");
+    run.window = atoi(EnvStr("VRUPSCALE_TEST_POSE_WINDOW"));
+    if (run.window) printf("         SteamVR's VR View first: both eyes over a window before each frame's eye draws%s\n",
+                           run.window == 2 ? ", in the first eye draw's command list" : "");
     snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=fsr\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\ntemporalArea=1\n",
              iniBase, reqShared, eyes, F, sharp);
     WriteIni(ini);

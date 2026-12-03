@@ -218,11 +218,16 @@ public:
     struct CompFrame { uint32_t id = 0; float pose[12] = {}; bool valid = false; } comp[2][2];
     int poseSrc = -1;
     LONGLONG compQpc = 0;          // when an eye draw of it was last read
+    // ... and the same where SteamVR's table of frames is read on the GPU (POSE: its PState, made on first use); it starts
+    // anew (poseGpuReset) when the stream does, and after runs posed on the CPU
+    Buf poseGpu;
+    bool poseGpuReset = true;
     // [temporal] depthWarp (made on first use, see the depthWarp section of temporal.hlsl): WPLAN's decisions and counts
     // (warp), the nearest depth per 16 x 16 input px of the newest frame (wmax), the warped picture that the compositor's
-    // draws in the headset sample instead of the proxy (warpTex: the proxy's size, format and slices; one per stream, as one
-    // texture of an eye is drawn at a time), and WPLAN's and WARP's dispatch sizes, which the CPU writes before each run
-    // (wargs: zero unless the run's refresh is warped)
+    // draws in the headset sample instead of the proxy (warpTex: the proxy's size, format and slices; one per stream: SteamVR
+    // binds an eye's last three frames at once and shows one, whose run alone makes it), and WPLAN's and WARP's dispatch
+    // sizes, which the CPU writes before each run (wargs: zero unless the run's refresh is warped; POSE zeroes them for a run
+    // whose texture isn't the one shown)
     Buf warp, wargs;
     Tex wmax, wmask;               // (wmask: per REFINE cell, 1 = the warp moves it, 0 = it moves along with the head; WMASK)
     Ref<ID3D11Texture2D> warpTex;
@@ -242,8 +247,8 @@ public:
     uint32_t warpRd[64] = {}, warpBase[64] = {};
     float nearAlpha = 1.0f;        // the largest alpha WPLAN last found in the area (1: not known, or not lately)
     LONGLONG nearQpc = 0;          // when it was read
-    struct WarpCpu {               // the CPU's plans since the last log line
-        uint32_t plans = 0, warped = 0, why[8] = {};
+    struct WarpCpu {               // the CPU's plans since the last log line (why: WarpInputs', 9 the table on the GPU not read
+        uint32_t plans = 0, warped = 0, why[10] = {}, gpu = 0;   // right lately); gpu: those left to POSE
         uint32_t nFirst = 0, nAgain = 0;   // the eye's movement since the frame was rendered: at first showings, shown again
         double movedFirst = 0, movedAgain = 0, movedMax = 0;
         float corrMax = 0;
@@ -280,6 +285,7 @@ protected:
         wargs.Drop();
         wmax.Drop();
         wmask.Drop();
+        poseGpu.Drop();
         DeferRelease(warpUAV.Detach());
         DeferRelease(warpTex.Detach());
         DeferRelease(warpStaging.Detach());
@@ -1205,6 +1211,81 @@ volatile LONG g_srcSaid = 0;
 // compositor's own poses read at the draw), and the plan for each refresh (warp or not), which says which view the
 // compositor's draws in the headset sample.
 
+// ---- [temporal] poseSource read on the GPU -------------------------------------------------------------------------------
+// See POSE in temporal.hlsl: before a run whose draw's table of frames the CPU couldn't read (CompPose::gpuTable), the buffer
+// SteamVR copies it from is copied into one of ours and POSE makes the run's parameters from it. The device's buffers (that
+// copy, the run's parameters in and out, the constant buffer the passes read when issued one by one, POSE's counts) and the
+// stream's record of its frames (PState), made on first use.
+constexpr uint32_t CI_ON = 1, CI_FRAMES = 2, CI_WARP = 4, CI_RESET = 8, CI_APPSRC = 16, CI_PLANE = 32, CI_WARPRUN = 64;
+constexpr UINT kTableBytes = 2800, kPoseStateBytes = 128, kPoseStatsBytes = 144;   // (PStats: 36 words)
+
+bool EnsurePoseGpu(DevState *ds, Stream *s)
+{
+    if (ds->poseFailed) return false;
+    ID3D11Device *dev = ds->dev.Get();
+    if (!ds->poseOk) {
+        Buf table, in, img, stats;
+        D3D11_BUFFER_DESC cd = {};
+        cd.ByteWidth = kTParamsBytes;
+        cd.Usage = D3D11_USAGE_DEFAULT;
+        cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        Ref<ID3D11Buffer> cb, st;
+        if (!(CreateRaw(dev, table, kTableBytes, true, false) && CreateRaw(dev, in, kTParamsBytes, true, false) &&
+              CreateRaw(dev, img, kTParamsBytes, false, false) && CreateRaw(dev, stats, kPoseStatsBytes, false, false) &&
+              SUCCEEDED(dev->CreateBuffer(&cd, nullptr, cb.Put())) && CreateStaging(dev, st, kPoseStatsBytes) && ds->cs[SH_T_POSE])) {
+            ds->poseFailed = true;
+            LOGE("temporal: no buffers (or no shader) for reading SteamVR's table of frames on the GPU; the app's poses stay in use");
+            return false;
+        }
+        ds->poseTable = table.buf;
+        ds->poseTableSRV = table.srv;
+        ds->poseIn = in.buf;
+        ds->poseInSRV = in.srv;
+        ds->poseImg = img.buf;
+        ds->poseImgUAV = img.uav;
+        ds->poseCb = cb;
+        ds->poseStats = stats.buf;
+        ds->poseStatsUAV = stats.uav;
+        ds->poseStatsStaging = st;
+        ds->poseOk = true;
+    }
+    if (!s->poseGpu.uav) {
+        if (!CreateRaw(dev, s->poseGpu, kPoseStateBytes, false, false)) {
+            s->poseGpu.Drop();
+            return false;
+        }
+        s->poseGpuReset = true;
+    }
+    return true;
+}
+
+// Before r's passes, on ctx: the table of frames copied from the buffer SteamVR fills it from (once per batch of work: it
+// is the same for all its runs, between the same two of SteamVR's command lists), and POSE run; r's parameters with the
+// compositor's poses put in go into dest, the constant buffer the passes then read. Null when that buffer isn't there (r's
+// own parameters go as they are then). The caller has saved the context's compute state.
+ID3D11Buffer *IssuePose(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, ID3D11Buffer *dest)
+{
+    Stream *s = r.link->stream;
+    if (!dest || !ds->poseOk || !s->poseGpu.uav) return nullptr;
+    if (!ds->poseTableCopied) {
+        Ref<ID3D11Buffer> src;
+        UINT off = 0;
+        if (!CompositorGpuTable(ds->dev.Get(), src.Put(), &off)) return nullptr;
+        const D3D11_BOX box = { off, 0, 0, off + kTableBytes, 1, 1 };
+        ctx->CopySubresourceRegion(ds->poseTable.Get(), 0, 0, 0, 0, src.Get(), 0, &box);
+        ds->poseTableCopied = true;
+    }
+    ctx->UpdateSubresource(ds->poseIn.Get(), 0, nullptr, &r.p, 0, 0);
+    SetCS(ctx, ds->cs[SH_T_POSE].Get());
+    BindCS(ctx, { ds->poseInSRV.Get(), ds->poseTableSRV.Get() },
+           { s->poseGpu.uav.Get(), ds->poseImgUAV.Get(), ds->poseStatsUAV.Get(), (r.shape & SHAPE_WARP) ? s->wargs.uav.Get() : nullptr });
+    ctx->Dispatch(1, 1, 1);
+    BindCS(ctx, {}, {});   // (the warp's args must not stay bound as a UAV; the parameters are copied next)
+    const D3D11_BOX all = { 0, 0, 0, kTParamsBytes, 1, 1 };
+    ctx->CopySubresourceRegion(dest, 0, 0, 0, 0, ds->poseImg.Get(), 0, &all);
+    return dest;
+}
+
 bool WarpWanted(const Stream *s)
 {
     return g_cfg.depthWarp && g_cfg.depthAlpha && g_cfg.headModel == 2 && g_cfg.poseSource != 2 && g_cfg.depthScale > 0.0f &&
@@ -1272,11 +1353,14 @@ bool EnsureWarp(DevState *ds, Stream *s, TexState *ts)
 
 // TParams' warp fields for a run of link's slice from the compositor's poses read at its draw (cp), and the CPU's estimate of
 // the correction at the nearest depth WPLAN last found (the nearest there can be when it hasn't looked for a second).
-// moved: the eye's movement since the frame was rendered (m; -1 not known). Returns 0 if a refresh drawn now should be
-// warped, else why not: 1 not one eye's slice of the stream's, 2 no poses read at the draw, 3 the draw shows another frame
-// than the stream's newest, 4 the depth SteamVR's warp puts points at not known, 5 the eye moved more than 5 cm since the
-// frame (not believed), 6 less than warpMin, 7 far more than warpMax.
-int WarpInputs(Stream *s, const StreamLink *link, const CompPose *cp, LONGLONG now, TParams &p, float &corr, float *moved)
+// moved: the eye's movement since the frame was rendered (m; -1 not known). slots: the run's pixel-shader slots (bits; 0 not
+// known). Returns 0 if a refresh drawn now should be warped, else why not: 1 not one eye's slice of the stream's, 2 no poses
+// read at the draw, 3 the draw shows another frame than the stream's newest, 4 the depth SteamVR's warp puts points at not
+// known, 5 the eye moved more than 5 cm since the frame (not believed), 6 less than warpMin, 7 far more than warpMax, 8 the
+// run's texture isn't the one shown (SteamVR binds an eye's last three frames at t0..t2, and its draws in the headset
+// sample the warped picture for all of them: only the run of the texture shown makes it).
+int WarpInputs(Stream *s, const StreamLink *link, const CompPose *cp, LONGLONG now, TParams &p, float &corr, float *moved,
+               uint32_t slots = 0)
 {
     corr = 0.0f;
     if (moved) *moved = -1.0f;
@@ -1287,6 +1371,7 @@ int WarpInputs(Stream *s, const StreamLink *link, const CompPose *cp, LONGLONG n
     p.warpFlags[0] = 0;
     if (link->count != 1 || s->side < 0 || s->side > 1) return 1;
     if (!cp || !cp->valid || cp->eye != s->side) return 2;
+    if (slots && cp->entry >= 0 && cp->entry < 3 && !(slots & (1u << cp->entry))) return 8;
     const Stream::CompFrame &h = s->comp[cp->eye][0];
     if (!h.valid || h.id != cp->frameId) return 3;
     if (!cp->planeKnown) return 4;
@@ -1343,20 +1428,47 @@ void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now)
     CompositorNoteNewFrame();
 }
 
+void StreamNoteGpuTable(StreamLink *link, CompPose &cp, LONGLONG now)
+{
+    Stream *s = link ? link->stream : nullptr;
+    if (!s || !cp.gpuTable || cp.eye < 0 || cp.eye > 1) return;
+    if (link->count == 1 && s->side >= 0 && s->side != cp.eye) {   // (the draw's other texture: not this stream's eye)
+        cp.gpuTable = false;
+        return;
+    }
+    s->compQpc = now;   // (a run at a draw that doesn't tell the eye waits for this eye's own: StreamCompWaits)
+}
+
 bool StreamWarpPlan(DevState *ds, StreamLink *link, TexState *ts, LONGLONG now, const CompPose *cp)
 {
     Stream *s = link ? link->stream : nullptr;
     if (!s || !g_cfg.depthWarp) return false;
     const LONGLONG window = (LONGLONG)(g_cfg.dedupeMs * (double)g_qpf.QuadPart / 1000.0);
     const bool planned = s->planQpc != 0 && now - s->planQpc < window;
-    if (planned || !cp || !cp->valid) return planned && s->planWarp;   // (this refresh's other draws; a draw not read: as planned)
+    // (this refresh's other draws; a draw not read: as planned)
+    if (planned || !cp || (!cp->valid && !cp->gpuTable)) return planned && s->planWarp;
     s->planQpc = now;
     s->planWarp = false;
     if (!EnsureWarp(ds, s, ts)) return false;
+    Stream::WarpCpu &c = s->wc;
+    if (!cp->valid) {   // the table of frames read on the GPU: POSE decides at the run of the texture shown (warp or copy)
+        const float *pj = g_cfg.eyeProj + (cp->eye == 1 ? 4 : 0);
+        int why = 0;
+        if (link->count != 1 || s->side < 0 || s->side > 1 || cp->eye != s->side || !(pj[1] > pj[0]) || pj[2] == pj[3]) why = 1;
+        else if (!cp->planeKnown) why = 4;
+        else if (!CompositorGpuTableOk()) why = 9;   // (not read right lately: no warped picture shown on it)
+        c.plans++;
+        c.why[why]++;
+        s->planWarp = why == 0;
+        if (s->planWarp) {
+            c.warped++;
+            c.gpu++;
+        }
+        return s->planWarp;
+    }
     TParams p = {};
     float corr = 0.0f, moved = -1.0f;
     const int why = WarpInputs(s, link, cp, now, p, corr, &moved);
-    Stream::WarpCpu &c = s->wc;
     c.plans++;
     c.why[why]++;
     if (moved >= 0.0f) {   // (first showings and the rest apart: the movement at a first showing is SteamVR's re-prediction)
@@ -1404,7 +1516,8 @@ bool StreamCompWaits(StreamLink *link, LONGLONG now)
     return s && link->written && s->side >= 0 && s->compQpc != 0 && now - s->compQpc < g_qpf.QuadPart / 4;
 }
 
-void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp, bool warp)
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp, bool warp,
+                   uint32_t slots)
 {
     Stream *s = link->stream;
     TexState *ts = ve->tex.Get();
@@ -1492,17 +1605,29 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         // [temporal] poseSource: the compositor's own record of this draw's frame and of the one before it in this eye
         // (CompositorPoseAtDraw: exact, whenever its game frame came), else the app's records (auto), else none (compositor)
         const bool compOk = cp && cp->valid && cp->prevValid && n == 1 && cp->eye == s->side && g_cfg.poseSource != 2;
+        // ... or that record read on the GPU before the passes (POSE), where SteamVR's table of frames can't be read here (as in
+        // the headset): then the app's poses (auto) or none here, which POSE replaces with the compositor's where the table gives them
+        const bool gpu = known && !compOk && cp && cp->gpuTable && n == 1 && cp->eye == s->side && g_cfg.poseSource != 2 &&
+                         EnsurePoseGpu(ds, s);
         const int src = !known ? 0 : (compOk ? 2 : (g_cfg.poseSource == 1 ? 0 : 1));
-        const bool switched = s->poseSrc >= 0 && src != s->poseSrc && src != 0 && s->poseSrc != 0;
-        if (switched) {   // (one run without poses between two sources: frames drops what it kept, nothing mixes)
-            known = false;
-            if (!InterlockedExchange(&g_srcSaid, 1))
-                LOGI("temporal: stream #%d's poses now come from %s (the first change of source; the stats line counts them)", s->id,
-                     src == 2 ? "the compositor" : "the app");
+        bool switched = false;
+        if (gpu) {
+            s->poseSrc = -1;   // (POSE keeps track of where its runs' poses came from, and of a change)
+        } else {
+            switched = s->poseSrc >= 0 && src != s->poseSrc && src != 0 && s->poseSrc != 0;
+            if (switched) {   // (one run without poses between two sources: frames drops what it kept, nothing mixes)
+                known = false;
+                if (!InterlockedExchange(&g_srcSaid, 1))
+                    LOGI("temporal: stream #%d's poses now come from %s (the first change of source; the stats line counts them)", s->id,
+                         src == 2 ? "the compositor" : "the app");
+            }
+            s->poseGpuReset = true;   // (the GPU's record of the frames starts anew when it is used again)
         }
         if (src == 0) known = false;
-        if (known || switched) s->poseSrc = src;
-        CompositorNoteRun(known ? src : 0, switched);
+        if (!gpu) {
+            if (known || switched) s->poseSrc = src;
+            CompositorNoteRun(known ? src : 0, switched);
+        }
         for (UINT z = 0; z < n && known; ++z) {
             const int eye = n == 2 ? (int)(link->first + z) : s->side;
             const float *pj = (eye == 0 || eye == 1) ? g_cfg.eyeProj + eye * 4 : nullptr;
@@ -1553,6 +1678,20 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
             if (!known)   // (no movement in the turn's rows then)
                 for (int i = 0; i < 3; ++i) p.poseR0[i * 4 + 3] = p.poseR1[i * 4 + 3] = 0.0f;
         }
+        if (gpu) {   // POSE's inputs: what was read at the draw besides the table
+            memcpy(p.proj0, g_cfg.eyeProj + s->side * 4, sizeof(p.proj0));
+            memcpy(p.compCur, cp->current, sizeof(p.compCur));
+            p.compInfo[0] = CI_ON | ((r.shape & SHAPE_FRAMES) ? CI_FRAMES : 0u) | (g_cfg.depthWarp && g_cfg.depthScale > 0.0f ? CI_WARP : 0u) |
+                            (s->poseGpuReset ? CI_RESET : 0u) | (src == 1 ? CI_APPSRC : 0u) | (cp->planeKnown ? CI_PLANE : 0u);
+            p.compInfo[1] = cp->target;
+            p.compInfo[2] = cp->fallback;
+            p.compInfo[3] = slots & 7u;
+            p.compPlane[0] = cp->planeW;
+            p.compPlane[1] = g_cfg.depthScale;
+            p.compPlane[2] = (float)cp->eye;
+            s->poseGpuReset = false;
+            r.gpuPose = true;
+        }
     }
     // [temporal] depthWarp: the nearest depth of each new frame (WMAX), and the movement for WPLAN; WPLAN and WARP run only if
     // the refresh this run is for was planned warped (its draws in the headset sample the warped picture)
@@ -1560,8 +1699,20 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
     if ((r.shape & SHAPE_DEPTH) && (r.shape & SHAPE_HMODEL) && EnsureWarp(ds, s, ts)) {
         r.shape |= SHAPE_WARP;
         float corr = 0.0f;
-        WarpInputs(s, link, cp, now, p, corr, nullptr);
-        if (warp && (p.warpFlags[0] & 1u)) {
+        bool issue = false;
+        if (r.gpuPose) {   // (POSE gives the movement to the run of the texture shown, and keeps the others from warping)
+            p.warpInfo[0] = g_cfg.warpMin;
+            p.warpInfo[1] = g_cfg.warpMax;
+            p.warpInfo[2] = 0.0f;
+            p.warpInfo[3] = g_cfg.depthScale;
+            p.warpFlags[0] = 0;
+            issue = warp;
+            if (issue) p.compInfo[0] |= CI_WARPRUN;
+        } else {
+            WarpInputs(s, link, cp, now, p, corr, nullptr, slots);
+            issue = warp && (p.warpFlags[0] & 1u);
+        }
+        if (issue) {
             r.warpArgs[0] = 1; r.warpArgs[1] = 1; r.warpArgs[2] = n;
             r.warpArgs[3] = (s->warpDesc.Width + 15) / 16; r.warpArgs[4] = (s->warpDesc.Height + 15) / 16; r.warpArgs[5] = n;
         }
@@ -1908,16 +2059,23 @@ void RunStream(ID3D11DeviceContext *ctx, DevState *ds, StreamRun &r, bool replay
     Stream *s = link->stream;
     TexState *ts = r.ve->tex.Get();
     if (r.shape & SHAPE_WARP) ctx->UpdateSubresource(s->wargs.buf.Get(), 0, nullptr, r.warpArgs, 0, 0);   // ([temporal] depthWarp)
+    // [temporal] poseSource read on the GPU: POSE makes the run's parameters (from SteamVR's table of frames) into the constant
+    // buffer its passes read
+    ID3D11Buffer *posed = r.gpuPose ? IssuePose(ctx, ds, r, replay ? ds->tcbRec.Get() : ds->poseCb.Get()) : nullptr;
     if (replay) {
-        ctx->UpdateSubresource(ds->tcbRec.Get(), 0, nullptr, &r.p, 0, 0);
+        if (!posed) ctx->UpdateSubresource(ds->tcbRec.Get(), 0, nullptr, &r.p, 0, 0);
         ctx->ExecuteCommandList(r.ve->rec.list.Get(), TRUE);   // (restores the context's state after)
         InterlockedIncrement(&g_stats.listsReplayed);
     } else {
-        D3D11_MAPPED_SUBRESOURCE m;
-        if (FAILED(ctx->Map(ds->tcb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
-        memcpy(m.pData, &r.p, sizeof(r.p));
-        ctx->Unmap(ds->tcb.Get(), 0);
-        SetCSConstants(ctx, ds->tcb.Get());
+        if (posed) {
+            SetCSConstants(ctx, posed);
+        } else {
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (FAILED(ctx->Map(ds->tcb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+            memcpy(m.pData, &r.p, sizeof(r.p));
+            ctx->Unmap(ds->tcb.Get(), 0);
+            SetCSConstants(ctx, ds->tcb.Get());
+        }
         // per-pass timestamps, inside the timed batch this run is part of (none: not timed). A sample
         // of runs, at most 20 a second: each timed run adds a timestamp per pass group and a readback
         // to SteamVR's frame, and the averages need no more.
@@ -2391,6 +2549,25 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
     ReleaseSRWLockShared(&g_streamLock);
 }
 
+void TemporalPollPoses(DevState *ds, ID3D11DeviceContext *ctx)
+{
+    if (!ds || !ds->poseOk || !ds->poseStatsStaging) return;
+    if (ds->poseStatsPending) {   // (POSE's counts, cumulative: CompositorNoteGpu takes what changed)
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ctx->Map(ds->poseStatsStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+            uint32_t v[kPoseStatsBytes / 4];
+            memcpy(v, m.pData, sizeof(v));
+            ctx->Unmap(ds->poseStatsStaging.Get(), 0);
+            ds->poseStatsPending = false;
+            CompositorNoteGpu(v);
+        }
+    }
+    if (!ds->poseStatsPending) {
+        ctx->CopyResource(ds->poseStatsStaging.Get(), ds->poseStats.Get());
+        ds->poseStatsPending = true;
+    }
+}
+
 void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double seconds)
 {
     TemporalPollCounters(ctx, dev);
@@ -2469,16 +2646,23 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
                     memcpy(&mx, &s->warpRd[b + 12], 4);
                     big = std::max(big, mx);
                 }
-                LOGI("stats:   depthWarp (stream #%d): %u refreshes; planned warped %u (the CPU's estimate up to %.1f px); not: %u "
-                     "less than warpMin, %u far more than warpMax, %u no poses read, %u another frame than the newest, %u the "
-                     "plane SteamVR's warp uses not known, %u moved more than 5 cm, %u other. The GPU warped %u (mean %.2f px; the "
-                     "largest so far %.1f) and copied %u (%u another frame in the proxy, %u a frame without depth, %u less than "
-                     "warpMin, %u more than warpMax, %u no movement, %u moved over 25 cm). The eye's movement since the frame: "
-                     "%.1f mm at first showings, %.1f mm shown again, %.1f mm at most; nearest alpha %.3f",
-                     s->id, c.plans, c.warped, c.corrMax, c.why[6], c.why[7], c.why[2], c.why[3], c.why[4], c.why[5], c.why[1],
-                     g[0], g[0] ? sum16 / 16.0 / g[0] : 0.0, big, g[1] + g[2] + g[3] + g[4] + g[5] + g[6] + g[7], g[1], g[2], g[6], g[7],
-                     g[4], g[5], c.nFirst ? c.movedFirst / c.nFirst * 1000.0 : 0.0, c.nAgain ? c.movedAgain / c.nAgain * 1000.0 : 0.0,
-                     c.movedMax * 1000.0, s->nearAlpha);
+                char moved[160];   // (for the plans left to the GPU, the movement is in the compositor poses' GPU line)
+                if (c.nFirst + c.nAgain)
+                    snprintf(moved, sizeof(moved), "%.1f mm at first showings, %.1f mm shown again, %.1f mm at most",
+                             c.nFirst ? c.movedFirst / c.nFirst * 1000.0 : 0.0, c.nAgain ? c.movedAgain / c.nAgain * 1000.0 : 0.0,
+                             c.movedMax * 1000.0);
+                else
+                    snprintf(moved, sizeof(moved), "%s", c.gpu ? "in the compositor poses' GPU line" : "not known");
+                LOGI("stats:   depthWarp (stream #%d): %u refreshes; planned warped %u (%u of them left to the GPU, which reads the "
+                     "table of frames; the CPU's estimate up to %.1f px); not: %u less than warpMin, %u far more than warpMax, %u no "
+                     "poses read, %u another frame than the newest, %u the plane SteamVR's warp uses not known, %u moved more than "
+                     "5 cm, %u the table on the GPU not read right lately, %u other. The GPU warped %u (mean %.2f px; the largest so "
+                     "far %.1f), copied %u (%u another frame in the proxy, %u a frame without depth, %u less than warpMin, %u more "
+                     "than warpMax, %u no movement, %u moved over 25 cm) and wrote nothing for %u (another texture, the one shown "
+                     "not known). The eye's movement since the frame: %s; nearest alpha %.3f",
+                     s->id, c.plans, c.warped, c.gpu, c.corrMax, c.why[6], c.why[7], c.why[2], c.why[3], c.why[4], c.why[5], c.why[9],
+                     c.why[1], g[0], g[0] ? sum16 / 16.0 / g[0] : 0.0, big, g[1] + g[2] + g[4] + g[5] + g[6] + g[7], g[1], g[2], g[6],
+                     g[7], g[4], g[5], g[3], moved, s->nearAlpha);
             }
             memcpy(s->warpBase, s->warpRd, sizeof(s->warpBase));
             s->haveWarpBase = true;

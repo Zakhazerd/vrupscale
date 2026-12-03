@@ -132,7 +132,9 @@
     X(T_WMAX,          "temporal.hlsl", "TPASS=21")                           \
     X(T_WPLAN,         "temporal.hlsl", "TPASS=23")                           \
     X(T_WARP,          "temporal.hlsl", "TPASS=24")                           \
-    X(T_WMASK,         "temporal.hlsl", "TPASS=25;HMODEL=1")
+    X(T_WMASK,         "temporal.hlsl", "TPASS=25;HMODEL=1")                  \
+    /* [temporal] poseSource: SteamVR's table of frames read on the GPU, into a run's parameters (POSE) */ \
+    X(T_POSE,          "temporal.hlsl", "TPASS=26")
 
 #ifdef __cplusplus
 namespace vu {

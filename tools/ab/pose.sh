@@ -9,8 +9,8 @@
 #   POSE_LAG=0 (1: one frame late), POSE_RACE=0 (each frame's pose a frame late with this chance),
 #   CB= (map, update, offset, copy, ring or hidden (cb2 copied from a buffer written past the DLL): SteamVR's distortion shader's constant buffers at the eye draws, for
 #   [temporal] poseSource; CB_FALLBACK=1 its table's index stale, CB_TRANSPOSE=1 its matrices transposed),
-#   WINDOW=1 (SteamVR's VR View first: both eyes over a window before the eye draws), NODEPTH=all|edge|toggle
-#   (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15);
+#   WINDOW=1 (SteamVR's VR View first: both eyes over a window before the eye draws; 2: in the first eye draw's
+#   command list), NODEPTH=all|edge|toggle (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15);
 #   W=640 H=640 FACTOR=1.3 FRAMES=24
 # More, read by the harness itself (test/pose_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR,
 # _SHARPNESS, _IPD, _JITTER (with _JITTER_N, _JITTER_MODE), _DUMP, _IDEAL (the reference), _EXPORT / _EVAL / _NORUN

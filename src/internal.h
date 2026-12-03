@@ -251,6 +251,14 @@ struct DevState {
     int checkRuns = 0;
     double warpMs = 0;               // [temporal] depthWarp: WPLAN and WARP of the timed runs that warped
     int warpRuns = 0;
+    // [temporal] poseSource read on the GPU (POSE in temporal.hlsl; made on first use): a copy of SteamVR's table of frames,
+    // a run's parameters as the CPU made them and as POSE makes them (raw), the constant buffer the passes then read when
+    // they are issued one by one (replayed: the command lists' own), and POSE's counts for the log (read back now and then)
+    Ref<ID3D11Buffer> poseTable, poseIn, poseImg, poseCb, poseStats, poseStatsStaging;
+    Ref<ID3D11ShaderResourceView> poseTableSRV, poseInSRV;
+    Ref<ID3D11UnorderedAccessView> poseImgUAV, poseStatsUAV;
+    bool poseOk = false, poseFailed = false, poseStatsPending = false;
+    bool poseTableCopied = false;  // ... in the batch of work being issued (RunJobs: one copy serves all its runs)
     bool ok = false;
     struct FmtOk { DXGI_FORMAT f; bool ok; };
     std::vector<FmtOk> uavFmts;
@@ -333,8 +341,19 @@ struct TParams {   // cbuffer TParams in temporal.hlsl
                              // m), and the inverse depth (1/m) SteamVR's own warp puts every point at (0: far)
     float warpStep[8];       // per slice: the eye's movement from the frame before to this one (in the frame before's eye space)
                              // over depthScale, as PoseR*.w has it with frames, and 1 if known (WMASK; 0: not known)
+    // [temporal] poseSource read on the GPU (POSE in temporal.hlsl, which reads these as raw bytes; zero otherwise): what the
+    // CPU read at the draw besides SteamVR's table of frames
+    float compCur[12];       // g_matCurrent0: world from the eye SteamVR warps to (rows of 4, the position in the fourth)
+    uint32_t compInfo[4];    // [0] flags (CI_* in temporal.cpp), [1] g_nTargetVsyncId, [2] g_nSceneTextureIndexFallback, [3] the
+                             // pixel-shader slots the run's texture is bound at (bits 0..2)
+    float compPlane[4];      // the inverse depth (1/m) SteamVR's warp puts every point at, depthScale (m), the eye, 0
 };
-static_assert(sizeof(TParams) == 672, "cbuffer layout must match temporal.hlsl");
+static_assert(sizeof(TParams) == 752, "cbuffer layout must match temporal.hlsl");
+// (POSE's byte offsets: TPO_* in temporal.hlsl)
+static_assert(offsetof(TParams, poseInfo) == 336 && offsetof(TParams, poseR0) == 352 && offsetof(TParams, poseR1) == 400 &&
+              offsetof(TParams, proj0) == 448 && offsetof(TParams, eyePose0) == 480 && offsetof(TParams, warpFlags) == 592 &&
+              offsetof(TParams, warpDelta) == 608 && offsetof(TParams, warpStep) == 640 && offsetof(TParams, compCur) == 672 &&
+              offsetof(TParams, compInfo) == 720 && offsetof(TParams, compPlane) == 736, "must match TPO_* in temporal.hlsl");
 
 class ContentProbe;
 // One temporal run: its parameters and what it binds, worked out on the CPU (PrepareStream), then
@@ -348,6 +367,7 @@ struct StreamRun {
     uint32_t shape = 0;        // which passes and shader variants it issues (SHAPE_* in temporal.cpp)
     TParams p;
     uint32_t warpArgs[6] = {}; // [temporal] depthWarp: WPLAN's and WARP's dispatch (zero: this refresh isn't warped)
+    bool gpuPose = false;      // [temporal] poseSource: SteamVR's table of frames is read on the GPU before the passes (POSE)
 };
 
 // Identifies where a draw renders to (render target description + viewport). Used only to
@@ -375,8 +395,9 @@ void StreamTouch(StreamLink *link, TexState *ts, LONGLONG now);
 struct CompPose;
 // cp: what the compositor's shader read at the draw this run is for ([temporal] poseSource; null: nothing); warp: the
 // refresh it is for is warped ([temporal] depthWarp, StreamWarpPlan): its draws in the headset sample the stream's warped
-// picture, which the run then makes
-void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp, bool warp);
+// picture, which the run then makes; slots: the pixel-shader slots its texture is bound at in the headset (bits; 0 not known)
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp, bool warp,
+                   uint32_t slots);
 // [temporal] depthWarp: whether the refresh drawn now shows link's texture warped in the headset, planned at its first
 // draw in the headset (where cp, the compositor's poses for it, was read) and kept for its other draws; and the view such
 // a draw then samples (nullptr: the proxy's). Caller holds g_workLock.
@@ -462,6 +483,7 @@ void StreamPause(StreamLink *link);       // link's eye is on the spatial path f
 void PollPassQueries(DevState *ds, ID3D11DeviceContext *ctx, bool wait);
 void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double seconds);
 void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev);   // every ~0.5 s from the render tick
+void TemporalPollPoses(DevState *ds, ID3D11DeviceContext *ctx);           // ... and POSE's counts (to CompositorNoteGpu)
 struct StreamDesc { uint32_t id, w, h, outW, outH, textures; uint64_t runs; };
 int TemporalDescribe(StreamDesc *out, int max);
 
@@ -509,10 +531,24 @@ struct CompPose {
     bool prevValid = false;       // the newest older frame this stream's draws of this eye showed
     uint32_t prevId = 0;
     float prev[12] = {};
+    // SteamVR's table of frames (cb2) copied from a buffer nothing is seen writing (the headset, 2026-12-03): not read here
+    // (valid stays false), but on the GPU before the run's passes (POSE, CompositorGpuTable). Then everything above but the
+    // table's part is filled (eye, current, the plane), and what the shader picks its entry by:
+    bool gpuTable = false;
+    uint32_t target = 0, fallback = 0;   // g_nTargetVsyncId, g_nSceneTextureIndexFallback
 };
 bool CompositorReaderWanted();    // the settings want it (headModel=pose, poseSource not app)
-// At an eye draw (side: its viewport's eye, -1 not known; ctx1: the same context's ID3D11DeviceContext1, may be null)
+// At an eye draw (side: its viewport's eye, -1 not known; ctx1: the same context's ID3D11DeviceContext1, may be null).
+// False when nothing was read here; out.gpuTable then says the table is to be read on the GPU.
 bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, int side, CompPose &out);
+// The buffer SteamVR copies its table of frames from, and where in it the table starts (held: *src is AddRef'd); false if
+// there is none on this device
+bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off);
+bool CompositorGpuTableOk();      // POSE's last counts: the table read right lately (a warp can be planned on it)
+void CompositorNoteGpu(const uint32_t *stats);   // POSE's counts (cumulative, PStats in temporal.hlsl: 36 words)
+// temporal.cpp: an eye draw of link's stream whose table is read on the GPU (as StreamNoteCompPose; clears cp.gpuTable when
+// it is the draw's other texture)
+void StreamNoteGpuTable(StreamLink *link, CompPose &cp, LONGLONG now);
 void CompositorNoteNewFrame();    // (for the stats line)
 void CompositorNoteRun(int src, bool switched);   // (a run's poses came from: 0 nowhere, 1 the app, 2 the compositor)
 void CompositorTick();            // render thread: the settings (watching on / off)

@@ -453,6 +453,7 @@ struct QJob {
     int side;             // the eye, if the viewport it is drawn into says (0 left, 1 right; -1 not known)
     CompPose cp;          // [temporal] poseSource: what the compositor's own shader reads at this draw (if read)
     bool warp = false;    // [temporal] depthWarp: the refresh it is for is warped (StreamWarpPlan)
+    uint32_t slots = 0;   // the pixel-shader slots the draw binds the texture at (bits; SteamVR's g_tScene[k]: entry k's frame)
 };
 
 struct CtxState {
@@ -1043,6 +1044,7 @@ struct TJob {
     ViewEntry *ve;
     CompPose cp;          // QJob::cp
     bool warp;            // QJob::warp
+    uint32_t slots;       // QJob::slots, of the draws in the headset (0: not known)
 };
 
 struct SJob {
@@ -1286,16 +1288,19 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
     // them pass by pass; anything issued call by call saves the context's compute state first.
     const bool replayOk = cs->immediate && g_cfg.commandLists && !g_listsOff && !(qs && passDue);
     SavedState saved(cs);
+    ds->poseTableCopied = false;   // ([temporal] poseSource: SteamVR's table of frames copied for this batch on its first use)
     if (ns > 0) saved.Take(ds);
     for (int i = 0; i < ns; ++i) SpatialUpscale(ctx, ds, spatial[i], now);
     for (int i = 0; i < nt; ++i) {
         StreamRun r;
-        PrepareStream(ds, tj[i].link, tj[i].ve, now, r, tj[i].cp.valid ? &tj[i].cp : nullptr, tj[i].warp);
+        PrepareStream(ds, tj[i].link, tj[i].ve, now, r, (tj[i].cp.valid || tj[i].cp.gpuTable) ? &tj[i].cp : nullptr, tj[i].warp,
+                      tj[i].slots);
         const bool replay = replayOk && StreamListReady(ds, r);
         if (!replay) {
             saved.Take(ds);
             if (tj[i].ve->rec.list && (!g_cfg.commandLists || g_listsOff)) tj[i].ve->rec = RecordedRun();   // (holds the history's resources)
         }
+        if (r.gpuPose) saved.Take(ds);   // ([temporal] poseSource: POSE runs on the context before the replay too)
         RunStream(ctx, ds, r, replay, now);
     }
     ds->activeBatch = -1;
@@ -1587,6 +1592,7 @@ void RenderTick(ID3D11DeviceContext *ctx)
         Ref<ID3D11Device> dev;
         ctx->GetDevice(dev.Put());
         TemporalPollCounters(ctx, dev.Get());
+        if (DevState *ds = GetDevState(dev.Get())) TemporalPollPoses(ds, ctx);   // ([temporal] poseSource: POSE's counts)
     }
     if (g_lastStats == 0) g_lastStats = now.QuadPart;
     if (g_cfg.statsIntervalSec > 0 && now.QuadPart - g_lastStats > f * g_cfg.statsIntervalSec) {
@@ -1791,6 +1797,7 @@ int CollectJobs(CtxState *cs, ID3D11DeviceContext *ctx, LONGLONG now, QJob *out,
         TexState *ts = ve->tex.Get();
         if (ts->failed) continue;
         QJob j = { ve, nullptr, 0, ts->src.ArraySize, side };
+        j.slots = s < 32 ? 1u << s : 0u;
         StreamLink *link = temporal ? ResolveStream(cs->ds, ctx, ve, now) : nullptr;
         if (link) {
             j.link = link;
@@ -1806,10 +1813,14 @@ int CollectJobs(CtxState *cs, ID3D11DeviceContext *ctx, LONGLONG now, QJob *out,
                     if (drawCp.valid) {
                         j.cp = drawCp;
                         StreamNoteCompPose(link, j.cp, now);   // (and the frame before it in this eye)
+                    } else if (drawCp.gpuTable) {   // (the table of frames read on the GPU, before the run's passes)
+                        j.cp = drawCp;
+                        StreamNoteGpuTable(link, j.cp, now);
                     }
                 }
                 // ([temporal] depthWarp: planned once per refresh, at its first draw in the headset)
-                if (g_cfg.depthWarp) j.warp = StreamWarpPlan(cs->ds, link, ts, now, j.cp.valid ? &j.cp : nullptr);
+                if (g_cfg.depthWarp)
+                    j.warp = StreamWarpPlan(cs->ds, link, ts, now, (j.cp.valid || j.cp.gpuTable) ? &j.cp : nullptr);
             }
         }
         const int pool = NotePool(sig, ts, link, now);
@@ -1820,7 +1831,10 @@ int CollectJobs(CtxState *cs, ID3D11DeviceContext *ctx, LONGLONG now, QJob *out,
         }
         bool dup = false;
         for (int k = 0; k < n; ++k)
-            if (out[k].ve->tex.Get() == ts && out[k].link == j.link && out[k].first == j.first && out[k].count == j.count) dup = true;
+            if (out[k].ve->tex.Get() == ts && out[k].link == j.link && out[k].first == j.first && out[k].count == j.count) {
+                dup = true;
+                out[k].slots |= j.slots;   // (one texture bound at more than one slot)
+            }
         if (!dup) out[n++] = j;
     }
     return n;
@@ -1851,14 +1865,17 @@ void SelectAndRun(CtxState *cs, ID3D11DeviceContext *ctx, const QJob *cand, int 
                     for (int k = 0; k < nt; ++k)
                         if (tj[k].link == link) {
                             dup = true;
-                            if (!tj[k].cp.valid && cand[i].cp.valid) tj[k].cp = cand[i].cp;   // (the draw that was read)
+                            // (the draw that was read; one read on the CPU before one whose table is read on the GPU)
+                            if (!tj[k].cp.valid && (cand[i].cp.valid || (cand[i].cp.gpuTable && !tj[k].cp.gpuTable))) tj[k].cp = cand[i].cp;
                             tj[k].warp = tj[k].warp || cand[i].warp;
+                            if (cand[i].side >= 0) tj[k].slots |= cand[i].slots;
                         }
                     if (!dup && cand[i].side < 0 && CompositorReaderWanted() && StreamCompWaits(link, now)) {
                         CompositorNoteWait();   // ([temporal] poseSource: the eye's own draw runs it, with the poses read there)
                         continue;
                     }
-                    if (!dup && StreamWantsRun(link, ts, now, window)) tj[nt++] = { link, ve, cand[i].cp, cand[i].warp };
+                    if (!dup && StreamWantsRun(link, ts, now, window))
+                        tj[nt++] = { link, ve, cand[i].cp, cand[i].warp, cand[i].side >= 0 ? cand[i].slots : 0u };
                     continue;
                 }
                 // this eye's textures are not all on one history: all of them spatial for now, so
@@ -2036,8 +2053,11 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
             if (p.ve->tex.Get() == cand[i].ve->tex.Get() && p.link == cand[i].link && p.first == cand[i].first &&
                 p.count == cand[i].count) {
                 dup = true;
-                if (!p.cp.valid && cand[i].cp.valid) p.cp = cand[i].cp;   // ([temporal] poseSource: the draw that was read)
+                // ([temporal] poseSource: the draw that was read; one read on the CPU before one whose table is read on the GPU)
+                if (!p.cp.valid && (cand[i].cp.valid || (cand[i].cp.gpuTable && !p.cp.gpuTable))) p.cp = cand[i].cp;
                 p.warp = p.warp || cand[i].warp;
+                if (cand[i].side >= 0) p.slots = (p.side >= 0 ? p.slots : 0u) | cand[i].slots;   // (the headset's draws')
+                if (p.side < 0) p.side = cand[i].side;
             }
         if (dup || cs->pending.size() >= 16) continue;
         cand[i].ve->AddRef();
@@ -2090,8 +2110,10 @@ void OnBeforeExecuteCommandList(ID3D11DeviceContext *ctx, ID3D11CommandList *cl)
             for (auto &p : cs->pending)
                 if (p.ve->tex.Get() == j.ve->tex.Get() && p.link == j.link && p.first == j.first && p.count == j.count) {
                     dup = true;
-                    if (!p.cp.valid && j.cp.valid) p.cp = j.cp;
+                    if (!p.cp.valid && (j.cp.valid || (j.cp.gpuTable && !p.cp.gpuTable))) p.cp = j.cp;
                     p.warp = p.warp || j.warp;
+                    if (j.side >= 0) p.slots = (p.side >= 0 ? p.slots : 0u) | j.slots;
+                    if (p.side < 0) p.side = j.side;
                 }
             if (dup || cs->pending.size() >= 16) continue;
             j.ve->AddRef();

@@ -336,8 +336,11 @@ static void WarpCheck(const WarpSeq &q, int r, PFN_DebugWarp dw, WarpResult &res
     }
 }
 
+// app3, views3 (VRUPSCALE_TEST_TEXTURES=3): each frame into the texture of its table entry (its id mod 3), all three bound at
+// t0..t2 at every eye draw and the one shown sampled, as SteamVR's compositor binds them
 static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D11Texture2D *app, ID3D11ShaderResourceView *views[2],
-                                  bool cb, PFN_DebugWarp dw)
+                                  bool cb, PFN_DebugWarp dw, ID3D11Texture2D *const *app3 = nullptr,
+                                  ID3D11ShaderResourceView *(*views3)[2] = nullptr)
 {
     WarpResult res;
     Image prevD;
@@ -345,7 +348,8 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
     static uint32_t frameBase = 0;
     for (int r = 0; r < q.R; ++r) {
         const int k = q.frameOf[r];
-        if (q.first[k] == r) UploadSlices(g, app, q.in[0][k], q.in[1][k]);
+        const uint32_t fid = frameBase + k + 1;   // (the table's frame id: its entry fid % 3)
+        if (q.first[k] == r) UploadSlices(g, app3 ? app3[fid % 3] : app, q.in[0][k], q.in[1][k]);
         if (cb) {   // SteamVR's record of the frame on show and the pose it turns it to
             g_compVsync += 2;
             for (int e = 0; e < 2; ++e) {
@@ -355,7 +359,7 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
                 WarpEyePose(q.disp[q.first[k]], e, rk, pk);
                 WarpEyePose(q.disp[r], e, rd, pd);
                 ce.valid = true;
-                ce.frameId = frameBase + k + 1;
+                ce.frameId = fid;
                 memcpy(ce.R, rk.m, sizeof(ce.R));
                 memcpy(ce.Rc, rd.m, sizeof(ce.Rc));
                 ce.p[0] = pk.x; ce.p[1] = pk.y; ce.p[2] = pk.z;
@@ -364,7 +368,14 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
             }
         }
         Image outs[2];
-        for (int e = 0; e < 2; ++e) outs[e] = DrawEye(g, tgt, views[e], e);
+        for (int e = 0; e < 2; ++e) {
+            if (app3) {
+                ID3D11ShaderResourceView *const v3[3] = { views3[0][e], views3[1][e], views3[2][e] };
+                outs[e] = DrawEye3(g, tgt, v3, e, fid % 3);
+            } else {
+                outs[e] = DrawEye(g, tgt, views[e], e);
+            }
+        }
         if (r >= q.warm) {
             if (q.first[k] != r) WarpCheck(q, r, dw, res);
             for (int e = 0; e < 2; ++e) WarpMeasure(q, r, e, outs[e], res, prevD, prevGt);
@@ -410,9 +421,21 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
     ID3D11Texture2D *app = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, blank, misc);
     ID3D11ShaderResourceView *views[2] = { MakeView(g, app, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0),
                                            MakeView(g, app, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1) };
+    // VRUPSCALE_TEST_TEXTURES=3: an eye's last three frames in three textures, bound at t0..t2, as SteamVR binds them
+    const bool three = EnvStr("VRUPSCALE_TEST_TEXTURES")[0] == '3';
+    ID3D11Texture2D *app3[3] = {};
+    ID3D11ShaderResourceView *views3[3][2] = {};
+    if (three) {
+        for (int t = 0; t < 3; ++t) {
+            app3[t] = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, blank, misc);
+            for (int e = 0; e < 2; ++e) views3[t][e] = MakeView(g, app3[t], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, e);
+        }
+        printf("         three textures per eye, bound at t0..t2 at every eye draw and the one shown sampled, as SteamVR binds them\n");
+    }
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, OW, OH);
-    const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 : 0))));
+    const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 :
+                     (cbm == "hidden" ? 6 : 0)))));
     if (mode) CHECK(CompInit(g, mode), "warp scene: the compositor's constant buffers (%s) made", cbm.c_str());
     else printf("         no compositor buffers: no poses for the DLL\n");
     if (g_compPlane > 0.0) printf("         SteamVR's warp puts every point %.2f m away (not turning only)\n", g_compPlane);
@@ -426,7 +449,7 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
              iniBase, reqShared, eyes, F, sharp, extra);
     WriteIni(ini);
     Pump(g);
-    const WarpResult ra = RunWarpSequence(g, tgt, q, app, views, mode != 0, dw);
+    const WarpResult ra = RunWarpSequence(g, tgt, q, app, views, mode != 0, dw, three ? app3 : nullptr, three ? views3 : nullptr);
     snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\n%s\ntemporalArea=1\n",
              iniBase, reqShared, eyes, F, sharp, extra2.c_str(), extra);
     WriteIni(ini);
@@ -439,7 +462,7 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
         CHECK(nov > 0, "warp scene: the DLL took the shader variants");
         printf("         B runs its own %s (%s)\n", names.c_str(), ov.c_str());
     }
-    const WarpResult rb = RunWarpSequence(g, tgt, q, app, views, mode != 0, dw);
+    const WarpResult rb = RunWarpSequence(g, tgt, q, app, views, mode != 0, dw, three ? app3 : nullptr, three ? views3 : nullptr);
     if (!ov.empty()) PoseOverrides(debugShader, ov, false);
     printf("         B adds: %s\n", extra2.c_str());
     const char *names[5] = { "room", "panels", "edges", "revealed", "object" };
@@ -481,6 +504,7 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
     snprintf(path, sizeof(path), "%s\\warp_b.ppm", outDir); SavePpm(rb.last, path);
     ClearAll(g);
     SafeRelease(views[0]); SafeRelease(views[1]); SafeRelease(app);
+    for (int t = 0; t < 3; ++t) { SafeRelease(views3[t][0]); SafeRelease(views3[t][1]); SafeRelease(app3[t]); }
     tgt.Release();
     CompRelease();
     g_compEye[0].valid = g_compEye[1].valid = false;
