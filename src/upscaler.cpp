@@ -1299,7 +1299,22 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
             tj[i].cp.prevValid = false;
             StreamNoteCompPose(tj[i].link, tj[i].cp, now);
         }
-    for (int i = 0; i < nt; ++i) {
+    // The run of the texture a refresh shows goes before the runs of the eye's other textures (SteamVR binds an eye's last
+    // three). One of those can hold a frame that SteamVR shows from the next refresh on; processing it makes it the stream's
+    // newest, and the frame on show must have its warped picture made before that (WPLAN warps the stream's newest frame
+    // only). Which texture is shown: the entry read (the CPU's table); with the table on the GPU, cb3's fallback, which is
+    // the entry shown whenever the table's index is not (a frame for a later refresh, or one shown again).
+    int order[16], no = 0;
+    const int nr = nt < 16 ? nt : 16;   // (the caller's array holds 16)
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < nr; ++i) {
+            const TJob &j = tj[i];
+            const uint32_t e = j.cp.valid ? (uint32_t)j.cp.entry : (j.cp.gpuTable ? j.cp.fallback : 3u);
+            const bool shown = j.slots != 0 && e < 3 && (j.slots & (1u << e)) != 0;
+            if (shown == (pass == 0)) order[no++] = i;
+        }
+    for (int oi = 0; oi < no; ++oi) {
+        const int i = order[oi];
         StreamRun r;
         PrepareStream(ds, tj[i].link, tj[i].ve, now, r, (tj[i].cp.valid || tj[i].cp.gpuTable) ? &tj[i].cp : nullptr, tj[i].warp,
                       tj[i].slots);
