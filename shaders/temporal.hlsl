@@ -2984,7 +2984,10 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 // it (the CPU or POSE zero the others' WPLAN and WARP; 2026-12-03: before, every texture's run made it in turn, and an older
 // frame's copy could end up shown).
 //
-// WPLAN (one group per slice): the proxy must show the stream's newest frame (the link's fingerprint is DECIDE's newest),
+// WPLAN (one group per slice): the proxy must show the stream's newest frame (the link's fingerprint is DECIDE's newest)
+// or the one before it (a game frame can be in its texture, and processed, before the refresh that first shows it, while
+// SteamVR still shows the frame before: that one is warped with the newest frame's nearest depths and cells, WMAX and
+// WMASK, which are nearly its own; its depth and its picture are its own texture's and proxy's),
 // the movement must be given; then the most any pixel of the area moves by it; nothing is warped for less than WarpInfo.x
 // output px everywhere or more than WarpInfo.y anywhere. Whatever it decides, WARP then writes the warped picture (or copies
 // the proxy into it), except when the texture shown isn't known (WarpFlags.y 2: POSE couldn't read the table) and this run's
@@ -3008,7 +3011,8 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 #define WARP_STRIDE 128u
 // Warp, per slice at b = 128 z (bytes): b + 0 WPLAN's decision (0 warp, else why not) and the movement used (3 floats);
 //   b + 16 the count of each decision (8); b + 48 the largest correction warped (output px, float bits), b + 52 their sum
-//   (1/16 px); b + 56 the area's largest alpha and WPLAN's correction at this refresh (float bits)
+//   (1/16 px); b + 56 the area's largest alpha and WPLAN's correction at this refresh (float bits); b + 64 refreshes warped
+//   whose proxy showed the frame before the stream's newest
 
 // input px (pixel centres at +0.5) <-> tangents (x right, y up) in the eye's camera, as PoseMotion has them
 float2 WTan(float2 s, float4 pj)
@@ -3168,8 +3172,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float3 delta = 0.0;
     float corr = 0.0;
     const uint3 lk = Link.Load3(0);
-    const uint2 newest = State.Load2(16u + ((State.Load(12) + 3u) % 4u) * 8u);   // (DECIDE's ring of 4)
-    if (State.Load(8) == 0u || lk.z == 0u || lk.x != newest.x || lk.y != newest.y) {
+    const uint head = State.Load(12), kept = State.Load(8);                      // (DECIDE's ring of 4)
+    const uint2 newest = State.Load2(16u + ((head + 3u) % 4u) * 8u), before = State.Load2(16u + ((head + 2u) % 4u) * 8u);
+    const bool isNewest = kept != 0u && lk.z != 0u && lk.x == newest.x && lk.y == newest.y;
+    // (the frame before the newest only where the texture shown is known: else the newest's run alone writes)
+    const bool isBefore = kept >= 2u && lk.z != 0u && lk.x == before.x && lk.y == before.y && WarpFlags.y != 2u;
+    if (!isNewest && !isBefore) {
         // (SteamVR binds an eye's last three frames at once and its draws in the headset sample the warped picture for all
         // of them: with the one shown known (WarpFlags.y 0), only its run gets here, and copies it; else only the newest's
         // run writes)
@@ -3197,6 +3205,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (why == 0u) {
         Warp.Store(b + 48u, asuint(max(asfloat(Warp.Load(b + 48u)), corr)));
         Warp.Store(b + 52u, Warp.Load(b + 52u) + uint(corr * 16.0 + 0.5));
+        if (!isNewest) Warp.Store(b + 64u, Warp.Load(b + 64u) + 1u);
     }
     Warp.Store2(b + 56u, asuint(float2(amax, corr)));
 }
