@@ -162,6 +162,9 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
         const wchar_t p0 = ps.empty() ? L'u' : towlower(ps[0]);
         c.poseSource = p0 == L'c' ? 1 : (p0 == L'a' && ps.size() > 1 && towlower(ps[1]) == L'p' ? 2 : 0);   // compositor, app, auto
     }
+    c.depthWarp = ReadBool(ini, L"temporal", L"depthWarp", d.depthWarp);
+    c.warpMin = ReadFloat(ini, L"temporal", L"warpMin", d.warpMin);
+    c.warpMax = ReadFloat(ini, L"temporal", L"warpMax", d.warpMax);
 
     c.gazeFollow = ReadBool(ini, L"eyes", L"followGaze", d.gazeFollow);
     c.gazeShow = ReadBool(ini, L"eyes", L"showGaze", d.gazeShow);
@@ -274,6 +277,9 @@ void SanitizeConfig(Config &c)
     c.probeWindowMs = c.probeWindowMs < 50 ? 50 : (c.probeWindowMs > 5000 ? 5000 : c.probeWindowMs);
     c.workMargin = c.workMargin < 64 ? 64 : (c.workMargin > 65536 ? 65536 : c.workMargin);
     if (c.maxAspect < c.minAspect) c.maxAspect = c.minAspect;
+    fin(c.warpMin, d.warpMin); fin(c.warpMax, d.warpMax);
+    c.warpMin = c.warpMin < 0.05f ? 0.05f : (c.warpMin > 8.0f ? 8.0f : c.warpMin);
+    c.warpMax = c.warpMax < c.warpMin ? c.warpMin : (c.warpMax > 64.0f ? 64.0f : c.warpMax);
 }
 
 void PrintConfig(const Config &c)
@@ -294,6 +300,10 @@ void PrintConfig(const Config &c)
              (c.depthAlpha && c.headModel == 2) ? "" : " (off: it needs depth=alpha and headModel=pose)");
     if (c.headModel == 2)
         LOGI("config: poseSource=%s", c.poseSource == 1 ? "compositor" : (c.poseSource == 2 ? "app" : "auto"));
+    if (c.depthWarp)
+        LOGI("config: depthWarp=1 depthScale=%.3f warpMin=%.2f warpMax=%.1f%s", c.depthScale, c.warpMin, c.warpMax,
+             (c.depthAlpha && c.headModel == 2 && c.poseSource != 2) ? "" : " (off: it needs depth=alpha, headModel=pose and "
+                                                                          "poseSource auto or compositor)");
     LOGI("config: match min=%dx%d aspect=[%.2f, %.2f] requireShared=%d followCopies=%d maxArraySize=%d onlySizes=%zu excludeSizes=%zu",
          c.minWidth, c.minHeight, c.minAspect, c.maxAspect, c.requireShared, c.followCopies, c.maxArraySize,
          c.onlySizes.size(), c.excludeSizes.size());

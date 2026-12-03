@@ -68,6 +68,13 @@ void PollPassQueries(DevState *ds, ID3D11DeviceContext *ctx, bool wait)
             ds->checkMs += double(t[kTPasses] - t[0]) * 1000.0 / double(q.freq);
             ds->checkRuns++;
         }
+        UINT64 tw[2] = {};
+        if (ok && q.warp && ctx->GetData(q.tw[0].Get(), &tw[0], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            ctx->GetData(q.tw[1].Get(), &tw[1], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && tw[1] >= tw[0]) {
+            ds->warpMs += double(tw[1] - tw[0]) * 1000.0 / double(q.freq);   // ([temporal] depthWarp)
+            ds->warpRuns++;
+        }
+        q.warp = false;
         q.busy = false;
     }
 }
@@ -91,6 +98,7 @@ PassQueries *AcquirePassQueries(DevState *ds, ID3D11DeviceContext *ctx)
             D3D11_QUERY_DESC qt = { D3D11_QUERY_TIMESTAMP, 0 };
             bool ok = true;
             for (auto &t : q.t) ok = ok && SUCCEEDED(ds->dev->CreateQuery(&qt, t.Put()));
+            for (auto &t : q.tw) ok = ok && SUCCEEDED(ds->dev->CreateQuery(&qt, t.Put()));
             ok = ok && CreateStaging(ds->dev.Get(), q.ctrl, 16);
             if (!ok) { q.ctrl.Reset(); return nullptr; }
         }
@@ -111,8 +119,11 @@ constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OU
                    SHAPE_FSRFLOW = 1024,                     // FSR 3's optical flow in place of SEARCH
                    SHAPE_DEPTH = 2048,                       // [temporal] depth=alpha: the depth variants, and the depth history
                    SHAPE_HMODEL = 4096,                      // the head model (headModel=turn / pose; depth=alpha has it too)
-                   SHAPE_FRAMES = 8192;                      // [temporal] frames: the frames kept and gathered (with depth and poses)
+                   SHAPE_FRAMES = 8192,                      // [temporal] frames: the frames kept and gathered (with depth and poses)
+                   SHAPE_WARP = 16384;                       // [temporal] depthWarp: WMAX, and WPLAN + WARP (their args the
+                                                             // CPU's: zero unless the run's refresh is warped)
 constexpr UINT kDStatsStride = 288;  // temporal.hlsl's DSTATS_STRIDE: per slice, 4 counts, 4 unused, 64 bins of the alpha
+constexpr UINT kWarpBytes = 256;      // temporal.hlsl's Warp buffer (see its depthWarp section): 128 bytes per slice
 constexpr UINT kCamsStride = 1104;   // temporal.hlsl's CAM_STRIDE: per slice, a header, 16 slots of 64 bytes and
 constexpr UINT kCamsStats = 1040;    // 64 bytes of counts for the log (CAM_STATS)
 constexpr UINT TF_TINT = 1, TF_FORCE = 2, TF_RESET = 4, TF_PROBE = 8, TF_PRIME = 16, TF_BILINEAR = 32, TF_MARGIN = 64,
@@ -207,6 +218,36 @@ public:
     struct CompFrame { uint32_t id = 0; float pose[12] = {}; bool valid = false; } comp[2][2];
     int poseSrc = -1;
     LONGLONG compQpc = 0;          // when an eye draw of it was last read
+    // [temporal] depthWarp (made on first use, see the depthWarp section of temporal.hlsl): WPLAN's decisions and counts
+    // (warp), the nearest depth per 16 x 16 input px of the newest frame (wmax), the warped picture that the compositor's
+    // draws in the headset sample instead of the proxy (warpTex: the proxy's size, format and slices; one per stream, as one
+    // texture of an eye is drawn at a time), and WPLAN's and WARP's dispatch sizes, which the CPU writes before each run
+    // (wargs: zero unless the run's refresh is warped)
+    Buf warp, wargs;
+    Tex wmax, wmask;               // (wmask: per REFINE cell, 1 = the warp moves it, 0 = it moves along with the head; WMASK)
+    Ref<ID3D11Texture2D> warpTex;
+    Ref<ID3D11UnorderedAccessView> warpUAV;
+    D3D11_TEXTURE2D_DESC warpDesc = {};
+    bool warpOk = false, warpFailed = false;
+    // the plan for the refresh being drawn (StreamWarpPlan): made at its first draw in the headset, kept for its other draws
+    // and its run
+    LONGLONG planQpc = 0;
+    bool planWarp = false;
+    float planCorr = 0;            // the CPU's estimate of the correction (output px)
+    uint32_t planFrame = 0;        // the game frame the last plan was for (another one: a first showing)
+    LONGLONG warpRunQpc = 0;       // the last run that issued the warp
+    // the warp buffer, read back now and then (the log, the nearest depth)
+    Ref<ID3D11Buffer> warpStaging;
+    bool warpPending = false, haveWarp = false, haveWarpBase = false;
+    uint32_t warpRd[64] = {}, warpBase[64] = {};
+    float nearAlpha = 1.0f;        // the largest alpha WPLAN last found in the area (1: not known, or not lately)
+    LONGLONG nearQpc = 0;          // when it was read
+    struct WarpCpu {               // the CPU's plans since the last log line
+        uint32_t plans = 0, warped = 0, why[8] = {};
+        uint32_t nFirst = 0, nAgain = 0;   // the eye's movement since the frame was rendered: at first showings, shown again
+        double movedFirst = 0, movedAgain = 0, movedMax = 0;
+        float corrMax = 0;
+    } wc;
     uint64_t lastTexSerial = 0, lastBindSerial = 0;
     LONGLONG lastRunQpc = 0, lastBindQpc = 0;
     volatile LONG textures = 0;
@@ -235,6 +276,13 @@ protected:
         ring.Drop();
         cams.Drop();
         slide.Drop();
+        warp.Drop();
+        wargs.Drop();
+        wmax.Drop();
+        wmask.Drop();
+        DeferRelease(warpUAV.Detach());
+        DeferRelease(warpTex.Detach());
+        DeferRelease(warpStaging.Detach());
         hist[1].Drop();
         fp.Drop();
         state.Drop();
@@ -1152,6 +1200,120 @@ void PoseRel(const float *o, const float *c, float rel[12])
 
 volatile LONG g_srcSaid = 0;
 
+// ---- [temporal] depthWarp ---------------------------------------------------------------------
+// See the depthWarp section of temporal.hlsl. The CPU's part: the resources, the movement for each run (TParams, from the
+// compositor's own poses read at the draw), and the plan for each refresh (warp or not), which says which view the
+// compositor's draws in the headset sample.
+
+bool WarpWanted(const Stream *s)
+{
+    return g_cfg.depthWarp && g_cfg.depthAlpha && g_cfg.headModel == 2 && g_cfg.poseSource != 2 && g_cfg.depthScale > 0.0f &&
+           s->dhist[0].tex && s->slices <= 2 && !s->warpFailed;
+}
+
+// The stream's warp resources, and the warped picture in the size and format of ts's proxy (a texture of another size
+// than the one it has: not warped). False: none.
+bool EnsureWarp(DevState *ds, Stream *s, TexState *ts)
+{
+    if (!WarpWanted(s) || !ts->proxy) return false;
+    ID3D11Device *dev = ds->dev.Get();
+    if (!s->warpOk) {
+        size_t b = 0;
+        if (!(CreateRaw(dev, s->warp, kWarpBytes, true, false) && CreateRaw(dev, s->wargs, 24, false, true) &&
+              CreateTex(dev, s->wmax, s->lw[4], s->lh[4], s->slices, DXGI_FORMAT_R16_FLOAT, 2, b, true) &&
+              CreateTex(dev, s->wmask, s->lw[2], s->lh[2], s->slices, DXGI_FORMAT_R32_FLOAT, 4, b, true) &&
+              CreateStaging(dev, s->warpStaging, kWarpBytes))) {
+            s->warp.Drop(); s->wargs.Drop(); s->wmax.Drop(); s->wmask.Drop();
+            s->warpFailed = true;
+            LOGE("temporal: stream #%d: no memory for depthWarp's buffers; it is off for this stream", s->id);
+            return false;
+        }
+        s->bytes += b + kWarpBytes;
+        s->warpOk = true;
+    }
+    D3D11_TEXTURE2D_DESC pd;
+    ts->proxy->GetDesc(&pd);
+    if (s->warpTex && (s->warpDesc.Width != pd.Width || s->warpDesc.Height != pd.Height || s->warpDesc.ArraySize != pd.ArraySize ||
+                       s->warpDesc.Format != pd.Format))
+        return false;   // (one of the eye's textures of another size: left alone)
+    if (!s->warpTex) {
+        HRESULT hr = dev->CreateTexture2D(&pd, nullptr, s->warpTex.Put());
+        if (SUCCEEDED(hr)) {
+            UINT32 ours = 1;
+            s->warpTex->SetPrivateData(kGuidOurs, sizeof(ours), &ours);
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+            ud.Format = ts->plan.uavFmt;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+            ud.Texture2DArray.ArraySize = pd.ArraySize;
+            hr = dev->CreateUnorderedAccessView(s->warpTex.Get(), &ud, s->warpUAV.Put());
+        }
+        if (FAILED(hr)) {
+            s->warpTex.Reset();
+            s->warpUAV.Reset();
+            s->warpFailed = true;
+            LOGE("temporal: stream #%d: no memory for depthWarp's %ux%u picture (0x%08lx); it is off for this stream", s->id,
+                 pd.Width, pd.Height, (unsigned long)hr);
+            return false;
+        }
+        s->warpDesc = pd;
+        s->bytes += (size_t)pd.Width * pd.Height * pd.ArraySize * 4;
+        LOGI("temporal: stream #%d: depthWarp's picture %ux%u x%u made", s->id, pd.Width, pd.Height, pd.ArraySize);
+    }
+    if (!ts->proxyRaw) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = ts->plan.uavFmt;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        sd.Texture2DArray.MipLevels = 1;
+        sd.Texture2DArray.ArraySize = pd.ArraySize;
+        if (FAILED(dev->CreateShaderResourceView(ts->proxy.Get(), &sd, ts->proxyRaw.Put()))) return false;
+    }
+    return true;
+}
+
+// TParams' warp fields for a run of link's slice from the compositor's poses read at its draw (cp), and the CPU's estimate of
+// the correction at the nearest depth WPLAN last found (the nearest there can be when it hasn't looked for a second).
+// moved: the eye's movement since the frame was rendered (m; -1 not known). Returns 0 if a refresh drawn now should be
+// warped, else why not: 1 not one eye's slice of the stream's, 2 no poses read at the draw, 3 the draw shows another frame
+// than the stream's newest, 4 the depth SteamVR's warp puts points at not known, 5 the eye moved more than 5 cm since the
+// frame (not believed), 6 less than warpMin, 7 far more than warpMax.
+int WarpInputs(Stream *s, const StreamLink *link, const CompPose *cp, LONGLONG now, TParams &p, float &corr, float *moved)
+{
+    corr = 0.0f;
+    if (moved) *moved = -1.0f;
+    p.warpInfo[0] = g_cfg.warpMin;
+    p.warpInfo[1] = g_cfg.warpMax;
+    p.warpInfo[2] = 0.0f;
+    p.warpInfo[3] = g_cfg.depthScale;
+    p.warpFlags[0] = 0;
+    if (link->count != 1 || s->side < 0 || s->side > 1) return 1;
+    if (!cp || !cp->valid || cp->eye != s->side) return 2;
+    const Stream::CompFrame &h = s->comp[cp->eye][0];
+    if (!h.valid || h.id != cp->frameId) return 3;
+    if (!cp->planeKnown) return 4;
+    const float *pj = g_cfg.eyeProj + cp->eye * 4;
+    if (!(pj[1] > pj[0]) || pj[2] == pj[3]) return 1;
+    const float *c = cp->render;
+    const double d[3] = { (double)cp->current[3] - c[3], (double)cp->current[7] - c[7], (double)cp->current[11] - c[11] };
+    double dl[3];
+    for (int k = 0; k < 3; ++k) dl[k] = c[k] * d[0] + c[4 + k] * d[1] + c[8 + k] * d[2];   // R^T d: the frame's eye space
+    const double len = sqrt(dl[0] * dl[0] + dl[1] * dl[1] + dl[2] * dl[2]);
+    if (moved) *moved = (float)len;
+    if (len > 0.05) return 5;
+    for (int k = 0; k < 3; ++k) p.warpDelta[k] = (float)dl[k];
+    p.warpDelta[3] = cp->planeW;
+    p.warpFlags[0] = 1u;
+    const bool nearKnown = s->nearQpc != 0 && now - s->nearQpc < g_qpf.QuadPart;
+    const double w = (double)(nearKnown ? s->nearAlpha : 1.0f) / g_cfg.depthScale, wb = std::max(w - cp->planeW, (double)cp->planeW);
+    const double tm = std::max(std::max(fabs(pj[0]), fabs(pj[1])), std::max(fabs(pj[2]), fabs(pj[3])));
+    const double ppt = std::max((double)s->outW / (pj[1] - pj[0]), (double)s->outH / fabs(pj[3] - pj[2]));
+    corr = (float)(wb * (hypot(dl[0], dl[1]) + tm * fabs(dl[2])) / std::max(1.0 - fabs(dl[2]) * w, 0.1) * ppt);
+    if (corr < g_cfg.warpMin) return 6;
+    // (only once WPLAN has found the nearest depth: until then the estimate takes depthScale metres for it, and a refresh
+    // planned is how WPLAN gets to look)
+    if (nearKnown && corr > 2.0f * g_cfg.warpMax) return 7;
+    return 0;
+}
+
 } // namespace
 
 void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now)
@@ -1181,13 +1343,68 @@ void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now)
     CompositorNoteNewFrame();
 }
 
+bool StreamWarpPlan(DevState *ds, StreamLink *link, TexState *ts, LONGLONG now, const CompPose *cp)
+{
+    Stream *s = link ? link->stream : nullptr;
+    if (!s || !g_cfg.depthWarp) return false;
+    const LONGLONG window = (LONGLONG)(g_cfg.dedupeMs * (double)g_qpf.QuadPart / 1000.0);
+    const bool planned = s->planQpc != 0 && now - s->planQpc < window;
+    if (planned || !cp || !cp->valid) return planned && s->planWarp;   // (this refresh's other draws; a draw not read: as planned)
+    s->planQpc = now;
+    s->planWarp = false;
+    if (!EnsureWarp(ds, s, ts)) return false;
+    TParams p = {};
+    float corr = 0.0f, moved = -1.0f;
+    const int why = WarpInputs(s, link, cp, now, p, corr, &moved);
+    Stream::WarpCpu &c = s->wc;
+    c.plans++;
+    c.why[why]++;
+    if (moved >= 0.0f) {   // (first showings and the rest apart: the movement at a first showing is SteamVR's re-prediction)
+        const bool firstShow = cp->frameId != s->planFrame;
+        (firstShow ? c.movedFirst : c.movedAgain) += moved;
+        (firstShow ? c.nFirst : c.nAgain)++;
+        c.movedMax = std::max(c.movedMax, (double)moved);
+    }
+    s->planFrame = cp->frameId;
+    s->planCorr = corr;
+    s->planWarp = why == 0;
+    if (s->planWarp) {
+        c.warped++;
+        c.corrMax = std::max(c.corrMax, corr);
+    }
+    return s->planWarp;
+}
+
+bool StreamWarpReady(const StreamLink *link, LONGLONG now)
+{
+    const Stream *s = link->stream;
+    const LONGLONG window = (LONGLONG)(g_cfg.dedupeMs * (double)g_qpf.QuadPart / 1000.0);
+    return s && s->warpRunQpc != 0 && now - s->warpRunQpc < window;
+}
+
+ID3D11ShaderResourceView *StreamWarpView(DevState *ds, StreamLink *link, ViewEntry *ve)
+{
+    Stream *s = link ? link->stream : nullptr;
+    if (!s || !s->planWarp || !s->warpTex || !ve->proxySRV) return nullptr;
+    if (ve->warpFor != s->warpTex.Get() || !ve->warpSRV) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC d;
+        ve->proxySRV->GetDesc(&d);
+        Ref<ID3D11ShaderResourceView> v;
+        if (FAILED(ds->dev->CreateShaderResourceView(s->warpTex.Get(), &d, v.Put()))) return nullptr;
+        DeferRelease(ve->warpSRV.Detach());
+        ve->warpSRV = v;
+        ve->warpFor = s->warpTex.Get();
+    }
+    return ve->warpSRV.Get();
+}
+
 bool StreamCompWaits(StreamLink *link, LONGLONG now)
 {
     const Stream *s = link ? link->stream : nullptr;
     return s && link->written && s->side >= 0 && s->compQpc != 0 && now - s->compQpc < g_qpf.QuadPart / 4;
 }
 
-void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp)
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp, bool warp)
 {
     Stream *s = link->stream;
     TexState *ts = ve->tex.Get();
@@ -1319,6 +1536,12 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
                 for (int i = 0; i < 3; ++i) { pr[i * 4] = rot[i * 3]; pr[i * 4 + 1] = rot[i * 3 + 1]; pr[i * 4 + 2] = rot[i * 3 + 2]; }
             }
             memcpy(z ? p.proj1 : p.proj0, pj, 4 * sizeof(float));
+            if (src == 2 && g_cfg.depthWarp && g_cfg.depthScale > 0.0f) {   // ([temporal] depthWarp's WMASK: the movement too)
+                float rel[12];
+                PoseRel(cp->prev, cp->render, rel);
+                for (int i = 0; i < 3; ++i) p.warpStep[z * 4 + i] = rel[i * 4 + 3] / g_cfg.depthScale;
+                p.warpStep[z * 4 + 3] = 1.0f;
+            }
         }
         p.poseInfo[0] = known ? 1.0f : 0.0f;
         if ((r.shape & SHAPE_DEPTH) && s->frames >= 2 && g_cfg.headModel == 2 && g_cfg.depthScale > 0.0f) {
@@ -1329,6 +1552,18 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
             p.poseInfo[3] = g_cfg.framesFit;
             if (!known)   // (no movement in the turn's rows then)
                 for (int i = 0; i < 3; ++i) p.poseR0[i * 4 + 3] = p.poseR1[i * 4 + 3] = 0.0f;
+        }
+    }
+    // [temporal] depthWarp: the nearest depth of each new frame (WMAX), and the movement for WPLAN; WPLAN and WARP run only if
+    // the refresh this run is for was planned warped (its draws in the headset sample the warped picture)
+    memset(r.warpArgs, 0, sizeof(r.warpArgs));
+    if ((r.shape & SHAPE_DEPTH) && (r.shape & SHAPE_HMODEL) && EnsureWarp(ds, s, ts)) {
+        r.shape |= SHAPE_WARP;
+        float corr = 0.0f;
+        WarpInputs(s, link, cp, now, p, corr, nullptr);
+        if (warp && (p.warpFlags[0] & 1u)) {
+            r.warpArgs[0] = 1; r.warpArgs[1] = 1; r.warpArgs[2] = n;
+            r.warpArgs[3] = (s->warpDesc.Width + 15) / 16; r.warpArgs[4] = (s->warpDesc.Height + 15) / 16; r.warpArgs[5] = n;
         }
     }
     const int fx = EnsureFxaa(ds, ts, g_cfg.fxaa);
@@ -1377,6 +1612,11 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
     }
     BindCS(ctx, { src }, { s->cur[1].uav.Get() });   // (the args buffer must not stay bound as a UAV)
     Indirect(SH_T_LUMA_X0 + x, A_LUMA);
+    const bool warp = (r.shape & SHAPE_WARP) != 0;
+    if (warp) {   // [temporal] depthWarp: the nearest depth per 16 x 16 input px of a new frame (the source's own alpha)
+        BindCS(ctx, { srcRead }, { s->wmax.uav.Get() });
+        Indirect(SH_T_WMAX, A_LUMA);
+    }
     Mark();
 
     // 3. pyramid (+ gradient packs); LUMA already wrote L1
@@ -1482,6 +1722,10 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
     else if (depth) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_D : SH_T_REFINE_G_D, A_REFINE);
     else if (hmodel) Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE_H : SH_T_REFINE_G_H, A_REFINE);
     else Indirect((r.shape & SHAPE_LOCAL) ? SH_T_REFINE : SH_T_REFINE_G, A_REFINE);
+    if (warp) {   // [temporal] depthWarp: which of REFINE's cells the warp moves (those not moving along with the head)
+        BindCS(ctx, { s->flow2.srv.Get(), s->model.srv.Get(), src }, { s->wmask.uav.Get() });
+        Indirect(SH_T_WMASK, A_REFINE);
+    }
     Mark();
 
     // 5. accumulate into whichever history is not current (the GPU knows which)
@@ -1542,6 +1786,23 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
     // 7. this frame's pyramid becomes next frame's reference
     if (!overlap) CopyPyramid();
     Mark();
+    // 8. [temporal] depthWarp, if this run's refresh is warped (the args the CPU wrote, RunStream): the proxy's frame and the
+    //    eye's movement since, then the proxy moved by it into the stream's warped picture (or copied there)
+    if (warp) {
+        const bool timed = pq && r.warpArgs[0] != 0;
+        if (timed) ctx->End(pq->tw[0].Get());
+        ID3D11Buffer *wa = s->wargs.buf.Get();
+        BindCS(ctx, { s->wmax.srv.Get(), s->ctrl.srv.Get(), s->model.srv.Get() }, { link->linkUAV, s->warp.uav.Get(), s->state.uav.Get() });
+        SetCS(ctx, ds->cs[SH_T_WPLAN].Get());
+        ctx->DispatchIndirect(wa, 0);
+        BindCS(ctx, { ts->proxyRaw.Get(), srcRead, s->flow2.srv.Get(), s->wmax.srv.Get(), s->ctrl.srv.Get(), s->warp.srv.Get(),
+                      s->wmask.srv.Get() },
+               { s->warpUAV.Get() });
+        SetCS(ctx, ds->cs[SH_T_WARP].Get());
+        ctx->DispatchIndirect(wa, 12);
+        if (timed) ctx->End(pq->tw[1].Get());
+        if (pq) pq->warp = timed;
+    }
     if (pq) {
         ctx->CopyResource(pq->ctrl.Get(), s->ctrl.buf.Get());   // this run's decision (new frame or not)
         pq->busy = mark == kTPasses + 1;
@@ -1596,10 +1857,12 @@ bool StreamListReady(DevState *ds, StreamRun &r)
     RecordedRun &rec = ve->rec;
     ID3D11UnorderedAccessView *mem = r.probe ? r.probe->memUAV.Get() : nullptr;
     ID3D11UnorderedAccessView *box = r.probe ? r.probe->boxUAV.Get() : nullptr;
+    ID3D11UnorderedAccessView *warpOut = (r.shape & SHAPE_WARP) ? s->warpUAV.Get() : nullptr;
+    ID3D11ShaderResourceView *proxyRaw = (r.shape & SHAPE_WARP) ? ts->proxyRaw.Get() : nullptr;
     if (rec.list && rec.streamId == s->id && rec.src.Get() == ve->srcRead.Get() && rec.proxy.Get() == ts->proxyUAV.Get() &&
         rec.probeMem.Get() == mem && rec.probeBox.Get() == box && rec.link.Get() == r.link->linkUAV && rec.tw == r.tw &&
         rec.th == r.th && rec.n == r.n && rec.shape == r.shape && rec.fxSRV.Get() == FxSRV(ts, r) && rec.fxUAV.Get() == FxUAV(ts, r) &&
-        rec.debugGen == g_debugGen)
+        rec.debugGen == g_debugGen && rec.warpOut.Get() == warpOut && rec.proxyRaw.Get() == proxyRaw)
         return true;
     rec = RecordedRun();
     if (!EnsureRecorder(ds)) return false;
@@ -1632,6 +1895,8 @@ bool StreamListReady(DevState *ds, StreamRun &r)
     rec.shape = r.shape;
     rec.fxSRV = Ref<ID3D11ShaderResourceView>(FxSRV(ts, r), true);
     rec.fxUAV = Ref<ID3D11UnorderedAccessView>(FxUAV(ts, r), true);
+    rec.warpOut = Ref<ID3D11UnorderedAccessView>(warpOut, true);
+    rec.proxyRaw = Ref<ID3D11ShaderResourceView>(proxyRaw, true);
     rec.debugGen = g_debugGen;
     InterlockedIncrement(&g_stats.listsRecorded);
     return true;
@@ -1642,6 +1907,7 @@ void RunStream(ID3D11DeviceContext *ctx, DevState *ds, StreamRun &r, bool replay
     StreamLink *link = r.link;
     Stream *s = link->stream;
     TexState *ts = r.ve->tex.Get();
+    if (r.shape & SHAPE_WARP) ctx->UpdateSubresource(s->wargs.buf.Get(), 0, nullptr, r.warpArgs, 0, 0);   // ([temporal] depthWarp)
     if (replay) {
         ctx->UpdateSubresource(ds->tcbRec.Get(), 0, nullptr, &r.p, 0, 0);
         ctx->ExecuteCommandList(r.ve->rec.list.Get(), TRUE);   // (restores the context's state after)
@@ -1680,6 +1946,7 @@ void RunStream(ID3D11DeviceContext *ctx, DevState *ds, StreamRun &r, bool replay
     link->outGen = g_outGen;
     s->lastTexSerial = ts->serial;
     s->lastRunQpc = now;
+    if (r.warpArgs[0]) s->warpRunQpc = now;
     s->runs++;
     s->runsInterval++;
     InterlockedIncrement(&g_stats.temporalRuns);
@@ -2011,6 +2278,33 @@ void PoolStatus(int *pools, int *mixed)
 
 // Reads each stream's GPU counters (new app frames, checks, forced repaints) without waiting: a
 // copy is requested now and picked up on a later call. Render thread, immediate context.
+namespace {
+
+// [temporal] depthWarp: what the CPU takes from the warp buffer read back (TemporalPollCounters): the nearest depth WPLAN
+// found in the area at its last run, if it ran since the last read (for the CPU's plans)
+void WarpReadBack(Stream *s, const uint32_t *v)
+{
+    bool ran = false;
+    float a = 0.0f;
+    for (UINT z = 0; z < s->slices && z < 2; ++z) {
+        const uint32_t b = z * 32;   // (WARP_STRIDE in words)
+        for (int k = 0; k < 8; ++k) ran = ran || !s->haveWarp || v[b + 4 + k] != s->warpRd[b + 4 + k];
+        float e;
+        memcpy(&e, &v[b + 14], 4);
+        a = std::max(a, e);
+    }
+    if (ran && s->haveWarp) {
+        s->nearAlpha = std::min(std::max(a, 0.02f), 1.0f);
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        s->nearQpc = q.QuadPart;
+    }
+    memcpy(s->warpRd, v, sizeof(s->warpRd));
+    s->haveWarp = true;
+}
+
+} // namespace
+
 void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
 {
     AcquireSRWLockShared(&g_streamLock);
@@ -2079,6 +2373,20 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
                 s->camPending = true;
             }
         }
+        if (s->warpOk && s->warpStaging) {   // [temporal] depthWarp: its buffer (the nearest depth, the counts)
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (s->warpPending && SUCCEEDED(ctx->Map(s->warpStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+                uint32_t v[64];
+                memcpy(v, m.pData, sizeof(v));
+                ctx->Unmap(s->warpStaging.Get(), 0);
+                s->warpPending = false;
+                WarpReadBack(s, v);
+            }
+            if (!s->warpPending) {
+                ctx->CopyResource(s->warpStaging.Get(), s->warp.buf.Get());
+                s->warpPending = true;
+            }
+        }
     }
     ReleaseSRWLockShared(&g_streamLock);
 }
@@ -2145,6 +2453,37 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
             memcpy(s->dstBase, s->dst, sizeof(s->dstBase));
             s->haveDstatsBase = true;
         }
+        if (s->warpOk && s->haveWarp) {
+            // [temporal] depthWarp, since the last line: the refreshes the CPU planned warped and why not the others; what the
+            // GPU then did with the planned ones (warped, or copied and why); the corrections; the eye's movement since the
+            // frames were rendered (at a frame's first showing that is SteamVR's re-prediction: about 0)
+            const Stream::WarpCpu &c = s->wc;
+            if (s->haveWarpBase && c.plans) {
+                uint32_t g[8] = {}, sum16 = 0;
+                float big = 0.0f;
+                for (UINT z = 0; z < s->slices && z < 2; ++z) {
+                    const uint32_t b = z * 32;   // (WARP_STRIDE in words)
+                    for (int k = 0; k < 8; ++k) g[k] += s->warpRd[b + 4 + k] - s->warpBase[b + 4 + k];
+                    sum16 += s->warpRd[b + 13] - s->warpBase[b + 13];
+                    float mx;
+                    memcpy(&mx, &s->warpRd[b + 12], 4);
+                    big = std::max(big, mx);
+                }
+                LOGI("stats:   depthWarp (stream #%d): %u refreshes; planned warped %u (the CPU's estimate up to %.1f px); not: %u "
+                     "less than warpMin, %u far more than warpMax, %u no poses read, %u another frame than the newest, %u the "
+                     "plane SteamVR's warp uses not known, %u moved more than 5 cm, %u other. The GPU warped %u (mean %.2f px; the "
+                     "largest so far %.1f) and copied %u (%u another frame in the proxy, %u a frame without depth, %u less than "
+                     "warpMin, %u more than warpMax, %u no movement, %u moved over 25 cm). The eye's movement since the frame: "
+                     "%.1f mm at first showings, %.1f mm shown again, %.1f mm at most; nearest alpha %.3f",
+                     s->id, c.plans, c.warped, c.corrMax, c.why[6], c.why[7], c.why[2], c.why[3], c.why[4], c.why[5], c.why[1],
+                     g[0], g[0] ? sum16 / 16.0 / g[0] : 0.0, big, g[1] + g[2] + g[3] + g[4] + g[5] + g[6] + g[7], g[1], g[2], g[6], g[7],
+                     g[4], g[5], c.nFirst ? c.movedFirst / c.nFirst * 1000.0 : 0.0, c.nAgain ? c.movedAgain / c.nAgain * 1000.0 : 0.0,
+                     c.movedMax * 1000.0, s->nearAlpha);
+            }
+            memcpy(s->warpBase, s->warpRd, sizeof(s->warpBase));
+            s->haveWarpBase = true;
+            s->wc = Stream::WarpCpu();
+        }
     }
     ReleaseSRWLockShared(&g_streamLock);
 }
@@ -2200,6 +2539,36 @@ extern "C" __declspec(dllexport) int VrUpscaleDebugFrames(int index, uint32_t *o
     if (FAILED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) return -1;
     memcpy(out, m.pData, 64);
     ctx->Unmap(st.Get(), 0);
+    return (int)v.size();
+}
+
+// Test hook: blocking read of a stream's [temporal] depthWarp state: out[0..31] its warp buffer's slice 0 (see temporal.hlsl's
+// depthWarp section: the decision and the movement used first, then the counts, the largest correction and their sum, the
+// area's largest alpha and the correction at the last run), out[32] the last plan (1 warped), out[33] the CPU's estimate of
+// the correction then (output px, float bits), out[34] the nearest alpha it goes by (float bits), out[35] the stream's eye
+// (side + 1). out must hold 64 words. Returns the number of streams (0: no such stream), or -1 when this one has no warp or
+// the read failed. Never called in normal operation.
+extern "C" __declspec(dllexport) int VrUpscaleDebugWarp(int index, uint32_t *out)
+{
+    auto &v = vu::Streams();
+    if (index < 0 || index >= (int)v.size()) return 0;
+    vu::Stream *s = v[index];
+    if (!s->warpOk || !s->warp.buf) return -1;
+    vu::Ref<ID3D11Device> dev;
+    s->warp.buf->GetDevice(dev.Put());
+    vu::Ref<ID3D11DeviceContext> ctx;
+    dev->GetImmediateContext(ctx.Put());
+    vu::Ref<ID3D11Buffer> st;
+    if (!vu::CreateStaging(dev.Get(), st, vu::kWarpBytes)) return -1;
+    ctx->CopyResource(st.Get(), s->warp.buf.Get());
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) return -1;
+    memcpy(out, m.pData, 32 * 4);
+    ctx->Unmap(st.Get(), 0);
+    out[32] = s->planWarp ? 1u : 0u;
+    memcpy(&out[33], &s->planCorr, 4);
+    memcpy(&out[34], &s->nearAlpha, 4);
+    out[35] = (uint32_t)(s->side + 1);
     return (int)v.size();
 }
 

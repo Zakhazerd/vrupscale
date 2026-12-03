@@ -160,6 +160,7 @@ public:
     Ref<ID3D11UnorderedAccessView> fxUAV;
     int fxMode = 0;           // what fx is for (kFxaaBefore / kFxaaAfter; 0: none)
     int fxFailed = 0;         // the mode whose texture could not be made (not tried again)
+    Ref<ID3D11ShaderResourceView> proxyRaw;   // [temporal] depthWarp: the proxy read as its UAV writes it (all slices)
 protected:
     ~TexState() override;
 };
@@ -174,6 +175,8 @@ struct RecordedRun {
     Ref<ID3D11ShaderResourceView> src;
     Ref<ID3D11UnorderedAccessView> proxy, probeMem, probeBox, link, fxUAV;
     Ref<ID3D11ShaderResourceView> fxSRV;
+    Ref<ID3D11UnorderedAccessView> warpOut;   // [temporal] depthWarp: the stream's warped picture
+    Ref<ID3D11ShaderResourceView> proxyRaw;
     UINT tw = 0, th = 0, n = 0;
     uint32_t shape = 0;
     LONG debugGen = 0;        // g_debugGen when it was recorded (the test hooks swap shaders and views)
@@ -188,6 +191,8 @@ public:
     Ref<TexState> tex;
     Ref<ID3D11ShaderResourceView> srcRead;   // all slices of the source, typed for reading
     Ref<ID3D11ShaderResourceView> proxySRV;  // same desc as the compositor's view, on the proxy
+    Ref<ID3D11ShaderResourceView> warpSRV;   // [temporal] depthWarp: the same desc on the stream's warped picture ...
+    ID3D11Texture2D *warpFor = nullptr;      // ... that one (key only)
     RecordedRun rec;                         // render thread only (g_workLock)
 protected:
     ~ViewEntry() override;
@@ -207,6 +212,8 @@ struct QuerySet {
 constexpr int kTPasses = 9;
 struct PassQueries {
     Ref<ID3D11Query> t[kTPasses + 1];
+    Ref<ID3D11Query> tw[2];   // [temporal] depthWarp: round WPLAN and WARP, when the run warped (warp)
+    bool warp = false;
     Ref<ID3D11Buffer> ctrl;   // staging
     bool busy = false;
     int batch = -1;           // the QuerySet (index in DevState::q) of the batch the run was in
@@ -242,6 +249,8 @@ struct DevState {
     int passRuns = 0;                // those updates
     double checkMs = 0;              // runs that found a frame already processed: their whole time
     int checkRuns = 0;
+    double warpMs = 0;               // [temporal] depthWarp: WPLAN and WARP of the timed runs that warped
+    int warpRuns = 0;
     bool ok = false;
     struct FmtOk { DXGI_FORMAT f; bool ok; };
     std::vector<FmtOk> uavFmts;
@@ -317,8 +326,15 @@ struct TParams {   // cbuffer TParams in temporal.hlsl
     float proj1[4];          // slice 1's
     float eyePose0[12];      // frames: slice 0's eye in the tracking space for the frame being processed (rows: world
     float eyePose1[12];      // from eye, the position in w); slice 1's
+    // [temporal] depthWarp (see temporal.hlsl)
+    float warpInfo[4];       // warpMin, warpMax (output px), 0, depthScale
+    uint32_t warpFlags[4];   // [0]: 1 << z slice z's movement given (warpDelta); [1..3] 0
+    float warpDelta[8];      // per slice: the eye's movement since the game rendered the frame on show (that frame's eye space,
+                             // m), and the inverse depth (1/m) SteamVR's own warp puts every point at (0: far)
+    float warpStep[8];       // per slice: the eye's movement from the frame before to this one (in the frame before's eye space)
+                             // over depthScale, as PoseR*.w has it with frames, and 1 if known (WMASK; 0: not known)
 };
-static_assert(sizeof(TParams) == 576, "cbuffer layout must match temporal.hlsl");
+static_assert(sizeof(TParams) == 672, "cbuffer layout must match temporal.hlsl");
 
 class ContentProbe;
 // One temporal run: its parameters and what it binds, worked out on the CPU (PrepareStream), then
@@ -331,6 +347,7 @@ struct StreamRun {
     UINT tw = 0, th = 0, n = 0;
     uint32_t shape = 0;        // which passes and shader variants it issues (SHAPE_* in temporal.cpp)
     TParams p;
+    uint32_t warpArgs[6] = {}; // [temporal] depthWarp: WPLAN's and WARP's dispatch (zero: this refresh isn't warped)
 };
 
 // Identifies where a draw renders to (render target description + viewport). Used only to
@@ -356,8 +373,16 @@ void ReleaseLink(StreamLink &l);
 bool StreamWantsRun(StreamLink *link, TexState *ts, LONGLONG now, LONGLONG dedupeTicks);
 void StreamTouch(StreamLink *link, TexState *ts, LONGLONG now);
 struct CompPose;
-// cp: what the compositor's shader read at the draw this run is for ([temporal] poseSource; null: nothing)
-void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp);
+// cp: what the compositor's shader read at the draw this run is for ([temporal] poseSource; null: nothing); warp: the
+// refresh it is for is warped ([temporal] depthWarp, StreamWarpPlan): its draws in the headset sample the stream's warped
+// picture, which the run then makes
+void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, StreamRun &r, const CompPose *cp, bool warp);
+// [temporal] depthWarp: whether the refresh drawn now shows link's texture warped in the headset, planned at its first
+// draw in the headset (where cp, the compositor's poses for it, was read) and kept for its other draws; and the view such
+// a draw then samples (nullptr: the proxy's). Caller holds g_workLock.
+bool StreamWarpPlan(DevState *ds, StreamLink *link, TexState *ts, LONGLONG now, const CompPose *cp);
+ID3D11ShaderResourceView *StreamWarpView(DevState *ds, StreamLink *link, ViewEntry *ve);
+bool StreamWarpReady(const StreamLink *link, LONGLONG now);   // its warp was issued within the refresh drawn now
 // True if r can be replayed from its view's command list: recorded now if it has none for r's
 // stream, views and shape. False when command lists are not available (then issue it call by call).
 bool StreamListReady(DevState *ds, StreamRun &r);
@@ -476,6 +501,8 @@ struct CompPose {
     int entry = -1;               // which of the shader's table entries (g_SceneTextureData)
     bool rotationOnly = true;     // g_bSceneRotationOnlyReprojection; else it reprojects at NDC z reprojectZ
     float reprojectZ = 0;
+    bool planeKnown = false;      // the inverse depth (1/m, along the display's axis) SteamVR's warp puts every point at:
+    float planeW = 0;             // ~0 turning only (far); from cb1's g_matInvFoveProj and the z it uses
     float render[12] = {};        // world from the rendered eye (rows of 4, the position in the fourth place): matRendered0
     float current[12] = {};       // world from the eye it warps to: g_matCurrent0
     float proj[4] = {};           // tangents l, r, raw top, raw bottom (from matProj), as SteamVR reports them
