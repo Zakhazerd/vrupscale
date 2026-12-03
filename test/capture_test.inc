@@ -307,6 +307,117 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
         Settle(g);
     }
 
+    // An eye's last three frames in three textures, all bound at every eye draw and one of them shown, as SteamVR binds
+    // them (a game frame is on show for two draws here): each picture must be of the texture the draw shows, and the eye's
+    // frames counted once each. With the table of frames read on the CPU ("map") the entry shown is known at the draw, and
+    // the picture carries its frame's pose; read on the GPU ("hidden", as in the headset) the draw goes by cb3's
+    // fallback: the frame on show, or at a frame's first showing the one before it.
+    for (int tb = 0; tb < 2; ++tb) {
+        Ini("fsr", 1, 15.0f);
+        ID3D11Texture2D *tex[3][2] = {};
+        ID3D11ShaderResourceView *v[3][2] = {};
+        for (int t = 0; t < 3; ++t)
+            for (int e = 0; e < 2; ++e) {
+                std::vector<Image> one = { mov.in[e][0] };
+                tex[t][e] = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, one, misc);
+                v[t][e] = MakeView(g, tex[t][e], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, -1);
+            }
+        const bool made = CompInit(g, tb == 0 ? 1 : 6);
+        g_compVr = true;   // (a frame's ids once; shown again, the shader takes the fallback)
+        int rounds = 0, right = 0, before = 0, wrong = 0, counted = 0, steps = 0, posed = 0, read = 0, oneEye = 0;
+        uint32_t last = 0, lastShown = 0;
+        int lastFrame = -1;
+        {
+            VuCapture c = {};
+            ReadCapture(sh, c);
+            last = c.round;
+        }
+        Image prevDrawn[2], curDrawn[2];
+        const DWORD t0 = GetTickCount();
+        for (int i = 0; made && GetTickCount() - t0 < 1400; ++i) {
+            const int fr = i / 2;
+            const uint32_t id = 900u + (uint32_t)fr;
+            if (i % 2 == 0) {   // the game's next frame, into the texture of its entry
+                for (int e = 0; e < 2; ++e) {
+                    const std::vector<uint8_t> b = Bytes(mov.in[e][fr % mov.frames]);
+                    g.ctx->UpdateSubresource(tex[id % 3][e], 0, nullptr, b.data(), mov.in[e][0].w * 4, 0);
+                    prevDrawn[e] = curDrawn[e];
+                }
+            }
+            g_compVsync += 2;
+            const double a = 0.3 + 0.002 * fr, ca = cos(a), sa = sin(a);
+            Image drawn[2];
+            for (int e = 0; e < 2; ++e) {
+                CompEye &ce = g_compEye[e];
+                const double Rm[9] = { ca, 0, sa, 0, 1, 0, -sa, 0, ca }, p[3] = { 0.4 + 0.064 * e + 0.001 * fr, 1.5, -0.25 };
+                ce.valid = true;
+                ce.frameId = id;
+                memcpy(ce.R, Rm, sizeof(Rm)); memcpy(ce.Rc, Rm, sizeof(Rm));
+                memcpy(ce.p, p, sizeof(p)); memcpy(ce.pc, p, sizeof(p));
+                ce.proj[0] = e ? -1.0 : -1.2; ce.proj[1] = e ? 1.2 : 1.0; ce.proj[2] = -1.1; ce.proj[3] = 1.05;
+                ID3D11ShaderResourceView *const v3[3] = { v[0][e], v[1][e], v[2][e] };
+                drawn[e] = DrawEye3(g, tgt, v3, e, id % 3);
+                curDrawn[e] = drawn[e];
+            }
+            VuCapture c = {};
+            if (!ReadCapture(sh, c) || c.round == last) {
+                Sleep(4);
+                continue;
+            }
+            last = c.round;
+            ++rounds;
+            sh->captureAck = c.round;
+            if (c.eyes != 3) {   // (the second eye's draw came too late for it, as on a busy PC: not judged)
+                ++oneEye;
+                Sleep(4);
+                continue;
+            }
+            if (rounds >= 2 && second && sharedOk) {
+                bool isNow = true, isBefore = prevDrawn[0].w > 0;
+                for (int e = 0; e < 2; ++e) {
+                    std::vector<uint8_t> px;
+                    if (!rd.Read(c.eye[e], px)) { sharedOk = false; break; }
+                    ++read;
+                    if (CaptureDiff(px, c.eye[e], drawn[e]) > 1) isNow = false;
+                    if (!(prevDrawn[e].w > 0 && CaptureDiff(px, c.eye[e], prevDrawn[e]) <= 1)) isBefore = false;
+                }
+                if (isNow) ++right; else if (isBefore) ++before; else ++wrong;
+                if (c.eye[0].poseValid == 1 && c.eye[0].poseFrame == id && c.eye[1].poseValid == 1 && c.eye[1].poseFrame == id) ++posed;
+                // (the eye's frames counted: as many more as the game made since the last capture, give or take the one
+                // the count trails by where the fallback tells)
+                if (lastFrame >= 0) {
+                    const int d = (int)(c.eye[0].shown - lastShown) - (fr - lastFrame);
+                    ++steps;
+                    if (d >= -1 && d <= 1) ++counted;
+                }
+            }
+            lastShown = c.eye[0].shown;
+            lastFrame = fr;
+            Sleep(4);
+        }
+        const int judged = right + before + wrong;
+        if (oneEye) printf("         (%d of %d captures had one eye only: not judged)\n", oneEye, rounds);
+        if (second && sharedOk) {
+            if (tb == 0)
+                CHECK(made && judged >= 8 && right == judged && posed == judged,
+                      "three textures bound per eye draw, the table read on the CPU: each picture is of the texture shown and carries "
+                      "its frame's pose (%d of %d the one shown, %d the frame before's, %d another's; %d with the pose)", right, judged,
+                      before, wrong, posed);
+            else   // (which of the two depends on when a capture falls due: at a frame's first showing the fallback is the frame before)
+                CHECK(made && judged >= 8 && right + before == judged,
+                      "three textures bound per eye draw, the table read on the GPU: each picture is of the texture shown or of the "
+                      "frame before's (%d of %d the one shown, %d the frame before's, %d another's)", right, judged, before, wrong);
+            CHECK(steps >= 6 && counted >= steps - 1, "three textures bound per eye draw, %s: the eye's game frames are counted once "
+                  "each (%d of %d captures in step)", tb == 0 ? "the CPU's table" : "the GPU's", counted, steps);
+        }
+        CompRelease();
+        g_compEye[0].valid = g_compEye[1].valid = false;
+        ClearAll(g);
+        for (int t = 0; t < 3; ++t)
+            for (int e = 0; e < 2; ++e) { SafeRelease(v[t][e]); SafeRelease(tex[t][e]); }
+        Settle(g);
+    }
+
     // the app stops taking them: one every two seconds; then off: the app is told, once
     {
         Ini("fsr", 1, 15.0f);

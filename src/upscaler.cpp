@@ -1999,15 +1999,37 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
     // (the draw's upscale work issued, or queued to run before this command list does)
     struct CaptureAfter {
         ID3D11DeviceContext *ctx;
+        ID3D11DeviceContext1 *ctx1;
         const QJob *cand;
         int n;
         LONGLONG now;
         ~CaptureAfter()
         {
             if (!g_cfg.translate) return;
-            for (int i = 0; i < n; ++i) CaptureAtDraw(ctx, cand[i].ve->tex.Get(), cand[i].side, now);
+            // SteamVR binds an eye's last three textures at every eye draw and its shader shows one of them. The picture
+            // is that one's, and the eye's game frames are counted by it (before: the first bound, a frame up to two
+            // frames old or one not shown yet, and three "new frames" a draw). Which one: the entry read at the draw (the
+            // CPU's table); where the table is read on the GPU, cb3's fallback (the frame on show, or at a frame's first
+            // showing the one before it). Not known: as before.
+            int eyes = 0, first = -1, shown = -1;
+            for (int i = 0; i < n; ++i)
+                if (cand[i].side >= 0) {
+                    if (first < 0) first = i;
+                    ++eyes;
+                }
+            if (eyes > 1) {
+                CompPose cp;
+                for (int i = 0; i < n && !cp.valid && !cp.gpuTable; ++i)
+                    if (cand[i].side >= 0) cp = cand[i].cp;
+                if (!cp.valid && !cp.gpuTable) CompositorPoseAtDraw(ctx, ctx1, cand[first].side, cp);   // (read for the captures alone)
+                const uint32_t e = cp.valid ? (uint32_t)cp.entry : (cp.gpuTable ? cp.fallback : 3u);
+                for (int i = 0; i < n && shown < 0 && e < 3; ++i)
+                    if (cand[i].side >= 0 && (cand[i].slots & (1u << e))) shown = i;
+            }
+            for (int i = 0; i < n; ++i)
+                if (shown < 0 || cand[i].side < 0 || i == shown) CaptureAtDraw(ctx, cand[i].ve->tex.Get(), cand[i].side, now);
         }
-    } captureAfter = { ctx, cand, nc, now.QuadPart };
+    } captureAfter = { ctx, cs->ctx1, cand, nc, now.QuadPart };
     // [temporal] depthWarp: when this function is done (the work issued or queued), a draw in the headset (the viewport one
     // eye's half of the target) samples the stream's warped picture if its refresh is warped; any other draw the proxy
     struct WarpBind {
