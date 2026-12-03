@@ -1458,7 +1458,7 @@ bool StreamWarpPlan(DevState *ds, StreamLink *link, TexState *ts, LONGLONG now, 
     if (planned || !cp || (!cp->valid && !cp->gpuTable)) return planned && s->planWarp;
     s->planQpc = now;
     s->planWarp = false;
-    if (!EnsureWarp(ds, s, ts)) return false;
+    if (link->count != 1 || s->side < 0 || s->side > 1 || !EnsureWarp(ds, s, ts)) return false;   // (one eye's stream only)
     Stream::WarpCpu &c = s->wc;
     if (!cp->valid) {   // the table of frames read on the GPU: POSE decides at the run of the texture shown (warp or copy)
         const float *pj = g_cfg.eyeProj + (cp->eye == 1 ? 4 : 0);
@@ -1709,7 +1709,9 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
     // [temporal] depthWarp: the nearest depth of each new frame (WMAX), and the movement for WPLAN; WPLAN and WARP run only if
     // the refresh this run is for was planned warped (its draws in the headset sample the warped picture)
     memset(r.warpArgs, 0, sizeof(r.warpArgs));
-    if ((r.shape & SHAPE_DEPTH) && (r.shape & SHAPE_HMODEL) && EnsureWarp(ds, s, ts)) {
+    // (Only a stream that is one eye's is ever warped: WarpInputs. Any other texture the compositor draws, the faces of
+    // SteamVR's own backdrop for one, gets no warped picture, no WMAX and no WMASK.)
+    if ((r.shape & SHAPE_DEPTH) && (r.shape & SHAPE_HMODEL) && n == 1 && s->side >= 0 && s->side <= 1 && EnsureWarp(ds, s, ts)) {
         r.shape |= SHAPE_WARP;
         float corr = 0.0f;
         bool issue = false;
