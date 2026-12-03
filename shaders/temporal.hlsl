@@ -209,6 +209,13 @@ uint2 UnpackOrg(uint v) { return uint2(v & 0xffffu, v >> 16); }
 #define TF_BILINEAR 32u   // OUT / OUTER / MARGIN: the spatial upscale outside the region is bilinear
 #define TF_MARGIN 64u     // DECIDE: MARGIN runs with every new frame, not only on repaints (after a resolution change)
 #define TF_SHARPOUT 128u  // OUT / OUTER: the sharpening area reaches past the region (RcasCon set)
+#define TF_OLDER 256u     // DECIDE: (set by POSE alone) SteamVR's table lists an older frame for this run's texture than the
+                          // newest the stream's runs have had. A new frame found in such a run came before the table listed
+                          // it: counted (State 64), and POSE gives the run no poses of another source
+#define TF_HOLD  512u     // DECIDE: new pixels in this run's texture wait (see Decide). Set by POSE (the texture isn't the one
+                          // SteamVR shows at this refresh, and the table lists no frame for it that the stream hasn't had)
+                          // or by the CPU where it reads the table itself (the texture isn't the one shown: its poses are
+                          // those of the frames shown)
 
 SamplerState LinearClamp : register(s0);
 
@@ -428,8 +435,13 @@ RWByteAddressBuffer Ctrl : register(u5);
 RWByteAddressBuffer Link : register(u6);   // this texture's proxy: fingerprint it shows (x, y), valid
 
 // State (bytes): 0 cur history, 4 valid, 8 ring count, 12 ring head, 16..47 ring (4 x uint2),
-//                48 new frames, 52 calls, 56 forced outputs, 60 origin of the history (packed)
+//                48 new frames, 52 calls, 56 forced outputs, 60 origin of the history (packed),
+//                64 new frames in runs whose table entry was an older frame's (TF_OLDER; [temporal] poseSource on the GPU)
+//                TF_HOLD: 68 runs that held new pixels back, 72 how many since the last frame processed, 76 the held
+//                frames' ends (low 16 bits: processed once their texture was shown or listed; high: the wait ran out),
+//                80 the last held pixels' fingerprint (2)
 #define RING 4
+#define HOLD_RUNS 3u
 // Indirect-argument entries (12 bytes each); must match temporal.cpp
 #define A_DOWN2  0
 #define A_DOWN3  1
@@ -472,6 +484,37 @@ void Decide(uint2 fp)
     }
     bool isNew = !seen;
     bool first = valid == 0;
+    // TF_HOLD: SteamVR binds an eye's last three textures at every draw and shows one. New pixels in another are a frame it
+    // shows from a later refresh on: the game's work can be done just before the compositor learns of it. Processed now, the
+    // frame would get no pose from the table (or, with the CPU's table, the pose of the frame on show), and frames would drop
+    // what it keeps. So it waits: its fingerprint isn't noted, and the run of the refresh that shows the texture, or lists
+    // its frame, finds it new. Only pixels that changed in a texture whose proxy was painted before (after a reset every
+    // texture's are new to the stream: those are old frames, processed as ever). At most HOLD_RUNS runs since the last frame
+    // processed; a frame is never left out, only late. And nothing is held any more once the wait ran out twice and for
+    // more than one frame in eight: then the table or the slots aren't what they are taken for, and a texture held while
+    // SteamVR shows it shows its old proxy meanwhile.
+    uint row = State.Load(72), ends = State.Load(76);
+    if (Misc.y & TF_RESET) row = 0u;
+    const uint2 heldFp = State.Load2(80);
+    const uint3 lk0 = Link.Load3(0);
+    const bool changed = lk0.z != 0u && (lk0.x != fp.x || lk0.y != fp.y);
+    const bool holdOff = (ends >> 16) >= 2u && (ends >> 16) * 8u > (ends & 0xffffu);
+    const bool wantHold = isNew && !first && changed && (Misc.y & TF_HOLD) != 0u && (Misc.y & (TF_FORCE | TF_RESET)) == 0u && !holdOff;
+    if (wantHold && row < HOLD_RUNS) {
+        State.Store2(80, fp);
+        State.Store(68, State.Load(68) + 1u);
+        ++row;
+        isNew = false;
+    } else if (isNew) {
+        if (wantHold) {            // the wait ran out: processed as it is
+            if ((ends >> 16) != 0xffffu) ends += 0x10000u;
+        } else if (row != 0u && heldFp.x == fp.x && heldFp.y == fp.y) {   // the held frame, its texture shown or its frame listed now
+            if ((ends & 0xffffu) != 0xffffu) ends += 1u;
+        }
+        row = 0u;
+    }
+    State.Store(72, row);
+    State.Store(76, ends);
     if (isNew) {
         State.Store2(16 + head * 8, fp);
         head = (head + 1) % RING;
@@ -534,6 +577,7 @@ void Decide(uint2 fp)
     State.Store(52, State.Load(52) + 1u);
     State.Store(56, State.Load(56) + ((!isNew && writeOut) ? 1u : 0u));
     State.Store(60, use);
+    if (isNew && (Misc.y & TF_OLDER) != 0) State.Store(64, State.Load(64) + 1u);
     Ctrl.Store4(0, uint4(first ? 1u : 0u, isNew ? 1u : 0u, held, use));
 }
 #else
@@ -3589,10 +3633,17 @@ void main()
     const bool cpuKnown = asfloat(TIn.Load(TPO_POSEINFO)) != 0.0;
     const int cpuSrc = (flags & CI_APPSRC) ? 1 : 0;
     const int src = compOk ? 2 : cpuSrc;
-    // (the run of an older texture's processes nothing: it leaves the record of the source alone)
+    // (the run of an older texture's processes nothing as a rule: it leaves the record of the source alone. But a game
+    // frame's pixels can be in its texture a refresh before SteamVR's table lists the frame: the run is then "older" by the
+    // table and yet processes a new frame. That frame must not get the app's poses while the stream's come from the
+    // compositor (two tracking spaces in the frames kept): it gets none, and DECIDE counts it, TF_OLDER.)
     const bool switched = !older && last >= 0 && src != last && src != 0 && last != 0;
-    const bool known = (compOk || (cpuSrc == 1 && cpuKnown)) && !switched;
+    const bool known = (compOk || (cpuSrc == 1 && cpuKnown)) && !switched && !(older && last == 2);
     if (!older && (known || switched)) last = src;
+    // (TF_HOLD: where the texture isn't the one shown at this refresh either, new pixels in it wait for the table: DECIDE.
+    // Only once the stream has had a frame of the table's, and where the run's slots are known.)
+    const bool holdable = older && h.y != 0u && layout && slots != 0u && !(slots & (1u << shown));
+    if (older) TOut.Store(116u, TIn.Load(116u) | TF_OLDER | (holdable ? TF_HOLD : 0u));   // (Misc.y)
     const bool frames = (flags & CI_FRAMES) != 0u;
     const float ds = max(cpl.y, 1e-6);
     if (src == 2 && known) {

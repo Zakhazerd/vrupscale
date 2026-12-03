@@ -127,8 +127,8 @@ constexpr UINT kWarpBytes = 256;      // temporal.hlsl's Warp buffer (see its de
 constexpr UINT kCamsStride = 1104;   // temporal.hlsl's CAM_STRIDE: per slice, a header, 16 slots of 64 bytes and
 constexpr UINT kCamsStats = 1040;    // 64 bytes of counts for the log (CAM_STATS)
 constexpr UINT TF_TINT = 1, TF_FORCE = 2, TF_RESET = 4, TF_PROBE = 8, TF_PRIME = 16, TF_BILINEAR = 32, TF_MARGIN = 64,
-               TF_SHARPOUT = 128;
-constexpr UINT kStateBytes = 64;
+               TF_SHARPOUT = 128, TF_HOLD = 512;   // (256 is TF_OLDER, which POSE alone sets)
+constexpr UINT kStateBytes = 96;     // temporal.hlsl's State (DECIDE): 16 words, then TF_OLDER's and TF_HOLD's (64..87)
 
 struct Tex {
     Ref<ID3D11Texture2D> tex;
@@ -201,6 +201,10 @@ public:
     uint64_t runsCopied = 0;                         // runs issued before the counters in staging were copied
     bool haveCounters = false;                       // gpuNew.. valid (TemporalPollCounters)
     uint32_t gpuNew = 0, gpuCalls = 0, gpuForced = 0;   // GPU totals: new app frames, checks, forced repaints
+    uint32_t gpuEarly = 0, baseEarly = 0;               // ... and new frames found a refresh before SteamVR's table listed them
+    // ... and DECIDE's TF_HOLD: runs that held new pixels back, held frames processed once shown or listed, frames
+    // processed because the wait ran out (0..2), and the same at the last stats line
+    uint32_t gpuHold[3] = {}, baseHold[3] = {};
     bool haveBaseline = false;
     uint32_t baseNew = 0, baseCalls = 0, baseForced = 0;
     // [temporal] frames: slice 0's counts (RingAdvance in temporal.hlsl), read the same way
@@ -538,11 +542,15 @@ Stream *CreateStream(DevState *ds, const TexState *ts, UINT count, const OutSig 
     return s;
 }
 
-void ReadCounters(const uint32_t *st, uint32_t &newFrames, uint32_t &calls, uint32_t &forced)
+void ReadCounters(const uint32_t *st, uint32_t &newFrames, uint32_t &calls, uint32_t &forced, uint32_t &early, uint32_t hold[3])
 {
     newFrames = st[12];
     calls = st[13];
     forced = st[14];
+    early = st[16];
+    hold[0] = st[17];
+    hold[1] = st[19] & 0xffffu;
+    hold[2] = st[19] >> 16;
 }
 
 } // namespace
@@ -1609,6 +1617,12 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         const bool gpu = known && !compOk && cp && cp->gpuTable && n == 1 && cp->eye == s->side && g_cfg.poseSource != 2 &&
                          EnsurePoseGpu(ds, s);
         const int src = !known ? 0 : (compOk ? 2 : (g_cfg.poseSource == 1 ? 0 : 1));
+        // (The CPU's table: a run's poses are those of the frames shown. SteamVR binds an eye's last three textures; new
+        // pixels in one that isn't the one shown are a frame it shows from a later refresh on, and wait until then:
+        // DECIDE's TF_HOLD. Where the table is read on the GPU, POSE says which runs hold.)
+        if (known && cp && cp->valid && n == 1 && cp->eye == s->side && g_cfg.poseSource != 2 && slots != 0 && cp->entry >= 0 &&
+            cp->entry < 3 && !(slots & (1u << cp->entry)) && s->comp[cp->eye][0].valid)
+            p.misc[1] |= TF_HOLD;
         bool switched = false;
         if (gpu) {
             s->poseSrc = -1;   // (POSE keeps track of where its runs' poses came from, and of a change)
@@ -2487,7 +2501,7 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
         if (s->stagingPending) {
             D3D11_MAPPED_SUBRESOURCE m;
             if (SUCCEEDED(ctx->Map(s->staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
-                ReadCounters((const uint32_t *)m.pData, s->gpuNew, s->gpuCalls, s->gpuForced);
+                ReadCounters((const uint32_t *)m.pData, s->gpuNew, s->gpuCalls, s->gpuForced, s->gpuEarly, s->gpuHold);
                 ctx->Unmap(s->staging.Get(), 0);
                 s->stagingPending = false;
                 s->haveCounters = true;
@@ -2592,15 +2606,31 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
         if (s->dev != dev || !s->haveCounters) continue;
         const uint32_t nf = s->gpuNew, calls = s->gpuCalls, forced = s->gpuForced;
         if (s->haveBaseline) {
+            // ([temporal] poseSource read on the GPU: frames whose pixels were in their texture before SteamVR's table listed
+            // them, which POSE could give no pose; see TF_OLDER in temporal.hlsl)
+            char early[400] = "";
+            int en = 0;
+            if (s->gpuEarly != s->baseEarly)
+                en = snprintf(early, sizeof(early), " early=%u (new frames a refresh before SteamVR's table listed them: processed "
+                                                    "without the compositor's poses)", s->gpuEarly - s->baseEarly);
+            // (DECIDE's TF_HOLD: new pixels in a texture SteamVR doesn't show yet wait for its table)
+            if (s->gpuHold[0] != s->baseHold[0] || s->gpuHold[2] != s->baseHold[2])
+                snprintf(early + en, sizeof(early) - en, " held=%u runs (new frames in a texture SteamVR doesn't show yet, kept "
+                         "back for its table: %u then processed with it, %u when the wait ran out%s)",
+                         s->gpuHold[0] - s->baseHold[0], (s->gpuHold[1] - s->baseHold[1]) & 0xffffu,
+                         (s->gpuHold[2] - s->baseHold[2]) & 0xffffu,
+                         (s->gpuHold[2] >= 2 && s->gpuHold[2] * 8 > s->gpuHold[1]) ? "; that was too often: nothing is held any more" : "");
             LOGI("stats:   temporal stream #%d %ux%u x%u -> %ux%u: textures=%ld draws=%llu new app frames=%u (%.1f/s) "
-                 "repeats=%u forced=%u",
+                 "repeats=%u forced=%u%s",
                  s->id, s->w, s->h, s->slices, s->outW, s->outH, (long)s->textures, (unsigned long long)s->runsInterval,
                  nf - s->baseNew, seconds > 0 ? (nf - s->baseNew) / seconds : 0.0, (calls - s->baseCalls) - (nf - s->baseNew),
-                 forced - s->baseForced);
+                 forced - s->baseForced, early);
         }
         s->baseNew = nf;
         s->baseCalls = calls;
         s->baseForced = forced;
+        s->baseEarly = s->gpuEarly;
+        memcpy(s->baseHold, s->gpuHold, sizeof(s->baseHold));
         s->haveBaseline = true;
         s->runsInterval = 0;
         if (s->frames && s->haveCam) {
@@ -2706,7 +2736,12 @@ extern "C" __declspec(dllexport) int VrUpscaleDebugStream(int index, uint32_t *o
     ctx->CopyResource(s->debugStaging.Get(), s->state.buf.Get());
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(ctx->Map(s->debugStaging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
-        memcpy(out, m.pData, vu::kStateBytes);
+        memcpy(out, m.pData, 64);   // (the state's first 16 words)
+        memcpy(&out[26], (const uint8_t *)m.pData + 64, 4);   // (out[26]: new frames in runs whose table entry was older)
+        // (TF_HOLD: out[27] runs that held new pixels back, out[28] the held frames' ends (low 16 bits processed once shown
+        // or listed, high: the wait ran out))
+        memcpy(&out[27], (const uint8_t *)m.pData + 68, 4);
+        memcpy(&out[28], (const uint8_t *)m.pData + 76, 4);
         ctx->Unmap(s->debugStaging.Get(), 0);
     }
     out[16] = (uint32_t)s->id;
