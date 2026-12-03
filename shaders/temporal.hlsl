@@ -291,6 +291,17 @@ float3 InvX(float3 c)
 
 float Luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
+// [temporal] depth=alpha: an alpha of 1 (255) is no depth there. The avatar shader writes at most 254; 255 is VRChat's own
+// alpha (opaque things write 1): no depth texture that frame, the lens mask, the shader toggled off, another avatar. Such
+// pixels get no depth-based motion: as without depth=alpha. GLOBAL counts them (Model + 52: the share of its points with
+// depth; + 56: 1 if this frame has depth at all, 0 if under DEPTH_MIN percent of them do, and then the frame is taken
+// as without depth everywhere).
+#define NO_DEPTH (254.5 / 255.0)
+bool HasDepth(float a) { return a < NO_DEPTH; }
+#ifndef DEPTH_MIN
+#define DEPTH_MIN 5
+#endif
+
 #if HMODEL
 // The head model. A turn of the head moves a picture made through a wide projection by more at its
 // edges than at its centre, and up or down as well as sideways away from its centre lines: to first
@@ -913,6 +924,13 @@ RWByteAddressBuffer    Model : register(u0);   // per slice, 64 B: a0..a5, weigh
 // 1/distance). Moving sideways, up or forward, the head moves each point by w times (tx, ty), plus w times
 // tz away from the centre, so near things no longer pull the turn off.
 Texture2DArray<float4> Src : register(t2);
+// The depth's statistics for the log, per slice DSTATS_STRIDE bytes of counts that only grow (the DLL reads them now and
+// then): the fit's points, those with depth, frames with depth, frames without, 4 unused, then 64 bins of the points'
+// alpha (4 levels each: bin = alpha * 255 / 4)
+RWByteAddressBuffer DStats : register(u2);
+#define DSTATS_STRIDE 288u
+groupshared uint gsHist[64];
+groupshared float gNoD;   // 1: this frame has (almost) no depth: taken as without depth
 #define GT 128
 #define NB 4
 #define NS 3
@@ -949,13 +967,13 @@ RWByteAddressBuffer Cams : register(u1);
 // centre is compared with the picture's own (the poses' plus the fit, `fitC` at the centre) three ways: this frame's
 // with this frame's, this frame's with the last frame's (right if the poses come a frame late), the last frame's
 // with this frame's (a frame early). Summed in 1/256 px; the smallest sum names the timing.
-void RingAdvance(uint z, bool fresh, float fit, float2 fitC, float mw)
+void RingAdvance(uint z, bool fresh, float fit, float2 fitC, float mw, bool noDepth)
 {
     const uint n = clamp(uint(PoseInfo.z), 1u, 16u);
     const bool known = PoseInfo.x != 0.0;
     const float2 slide = asfloat(Cams.Load2(z * CAM_STRIDE + 4));
     const bool dFit = fit > 1.0, dSlide = length(slide) > PoseInfo.w;
-    if (fresh || !known || dFit || dSlide)
+    if (fresh || !known || dFit || dSlide || noDepth)   // (no depth: this frame can't be placed, nor the kept ones in it)
         for (uint k = 0; k < 16; ++k) Cams.Store(CAM_SLOT(z, k) + 48, 0u);
     const uint slot = (Cams.Load(z * CAM_STRIDE) + 1u) % n;
     {
@@ -982,6 +1000,7 @@ void RingAdvance(uint z, bool fresh, float fit, float2 fitC, float mw)
             Cams.Store2(st + 48, c2);
             Cams.Store4(st + 32, asuint(float4(pm, total)));
             Cams.Store(st + 56, known ? 1u : 0u);
+            if (noDepth) Cams.Store(st + 60, Cams.Load(st + 60) + 1u);   // (frames without depth)
         }
     }
     Cams.Store(z * CAM_STRIDE, slot);
@@ -991,7 +1010,7 @@ void RingAdvance(uint z, bool fresh, float fit, float2 fitC, float mw)
     Cams.Store4(at + 32, asuint(z == 0 ? EyePose0[2] : EyePose1[2]));
     // the part RING copies: LUMA's groups (16 x 16 input pixels each) over the work area
     const uint2 lo = (WorkLo(1) / 8u) * 16u, hi = min(lo + ((WorkHi(1) - WorkLo(1) + 7u) / 8u) * 16u, Size01.xy);
-    Cams.Store4(at + 48, uint4(known ? 1u : 0u, 0u, PackOrg(lo), PackOrg(hi)));
+    Cams.Store4(at + 48, uint4(known && !noDepth ? 1u : 0u, 0u, PackOrg(lo), PackOrg(hi)));
 }
 #endif
 
@@ -1015,9 +1034,13 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint z = gid.z;
     uint base = z * 64;
     if (Ctrl.Load(0) != 0) {
+#if DEPTH
+        if (gi < 16) Model.Store(base + gi * 4, gi == 14 ? asuint(1.0) : 0u);   // (+ 56: depth as each pixel has it)
+#else
         if (gi < 16) Model.Store(base + gi * 4, 0u);
+#endif
 #if FRAMES
-        if (gi == 0) RingAdvance(z, true, 0.0, 0.0, 0.0);   // (the first frame: nothing kept before it)
+        if (gi == 0) RingAdvance(z, true, 0.0, 0.0, 0.0, false);   // (the first frame: nothing kept before it)
 #endif
         return;
     }
@@ -1032,6 +1055,10 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     prevLo -= float(Strides.w) - 48.0;
     prevHi += float(Strides.w) - 48.0;
     if (gi < 2 * NB + NS) gp[gi] = 0.0;
+#if DEPTH
+    if (gi < 64) gsHist[gi] = 0u;
+    if (gi == 0) gNoD = 0.0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     const uint2 cStart = cellsX ? uint2(gi % cellsX, gi / cellsX) : uint2(0, 0);
     const uint2 cStep = cellsX ? uint2(GT % cellsX, GT / cellsX) : uint2(0, 0);
@@ -1055,6 +1082,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 fv[k4] = has ? FlowLoc.Load(int4(cv[k4], z, 0)) : 0.0;
 #if DEPTH
                 dv[k4] = has ? SrcDepth((float2(cv[k4]) + 0.5) * 8.0 - 0.5, z) : 0.0;
+                if (!HasDepth(dv[k4])) dv[k4] = -1.0;   // (no depth there: -1)
 #else
                 dv[k4] = 0.0;
 #endif
@@ -1068,12 +1096,19 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 const float X = (c0.x - half0.x) / half0.x, Y = (c0.y - half0.y) / half0.y;
                 const bool inside = i < total && all(cxy < Size23.zw) && all(c0 >= 12.0) && all(c0 <= float2(Size01.xy) - 13.0) &&
                                     all(c0 >= prevLo) && all(c0 <= prevHi);
+#if DEPTH
+                // its inverse depth: 0 where it has none (or this frame has none), as without depth
+                const float w = (dv[m4] < 0.0 || gNoD != 0.0) ? 0.0 : dv[m4];
+                if (it == 0 && inside && dv[m4] >= 0.0) {   // (the log's histogram of the points' depth)
+                    uint was;
+                    InterlockedAdd(gsHist[min(uint(dv[m4] * 255.0 / 4.0), 63u)], 1u, was);
+                }
+                const float2 f = fv[m4].xy - (inside ? PoseMotion(c0, w, z) : 0.0);   // what the poses' motion leaves
+#else
                 const float2 f = fv[m4].xy - (inside ? PoseMotion(c0, dv[m4], z) : 0.0);   // what the poses' motion leaves
+#endif
                 const float XX = X * X, XY = X * Y, YY = Y * Y;
                 float e = inside ? saturate(fv[m4].z * (1.0 / 2e-4)) : 0.0;   // texture weight (mean sq. gradient)
-#if DEPTH
-                const float w = dv[m4];
-#endif
                 if (it > 0) {
                     float2 mdl = float2(a0 + a1 * X + a2 * Y + g * XX + h * XY, a3 + a4 * X + a5 * Y + A * (g * XY + h * YY));
 #if DEPTH
@@ -1098,6 +1133,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 acc[7] += e * float4(w * f.x, f.y, X * f.y, Y * f.y);
                 acc[8] += e * float4(w * f.y, rs0, rs1, w * (X * f.x + A * Y * f.y));
                 acc[9].x += inside ? 1.0 : 0.0;
+                acc[9].y += (inside && dv[m4] >= 0.0) ? 1.0 : 0.0;   // (points with depth)
 #else
                 // (1, X, Y, XX) | (XY, YY, XXX, XXY) | (XYY, YYY, d00, d01) | (d11, fx, X fx, Y fx) | (fy, X fy, Y fy, rs0) | (rs1, count)
                 acc[0] += e * float4(1.0, X, Y, XX);
@@ -1147,6 +1183,14 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             ry[0] = v[7].y; ry[1] = v[7].z; ry[2] = v[7].w; ry[3] = v[8].x;
             rs[0] = v[8].y; rs[1] = v[8].z; rs[2] = v[8].w;
             cnt = v[9].x;
+            if (it == 0) {   // does this frame have depth? Then the counts for the log
+                const bool noD = v[9].y < DEPTH_MIN * 0.01 * max(v[9].x, 1.0);
+                gNoD = noD ? 1.0 : 0.0;
+                const uint sb = z * DSTATS_STRIDE;
+                DStats.Store4(sb, DStats.Load4(sb) + uint4(uint(v[9].x), uint(v[9].y), noD ? 0u : 1u, noD ? 1u : 0u));
+                for (uint hb = 0; hb < 64; ++hb) DStats.Store(sb + 32 + hb * 4, DStats.Load(sb + 32 + hb * 4) + gsHist[hb]);
+                Model.Store2(base + 52, asuint(float2(v[9].y / max(v[9].x, 1.0), noD ? 0.0 : 1.0)));
+            }
 #else
             const float s1 = v[0].x, sX = v[0].y, sY = v[0].z, sXX = v[0].w, sXY = v[1].x, sYY = v[1].y, sXXX = v[1].z, sXXY = v[1].w;
             const float sXYY = v[2].x, sYYY = v[2].y;
@@ -1285,7 +1329,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                              mw * (float2(th2[3], th2[NB + 3]) + th2[2 * NB + 2] * float2(X, A * Y));
                             worst = max(worst, length(m));
                         }
-                    RingAdvance(z, false, upd ? worst : 0.0, float2(th2[0], th2[NB]) + mw * float2(th2[3], th2[NB + 3]), mw);
+                    RingAdvance(z, false, upd ? worst : 0.0, float2(th2[0], th2[NB]) + mw * float2(th2[3], th2[NB + 3]), mw,
+                                gNoD != 0.0);
                 }
 #endif
             }
@@ -1542,6 +1587,7 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_
     {   // the head's movement at this cell's depth
         const int2 p = clamp(int2(floor(c0 + 0.5)), 0, int2(Size01.xy) - 1);
         wd = Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), id.z + Misc.x, 0)).a;
+        if (!HasDepth(wd) || asfloat(Model.Load(id.z * 64 + 56)) == 0.0) wd = 0.0;   // (no depth here, or this frame: as without)
     }
 #endif
     const float2 gv = HeadModel(Model, c0, wd, id.z);
@@ -1883,6 +1929,8 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
     float outW = wNew;
 #if DEPTH
     const float wPix = sD[(n.y - i0.y) * TILE + (n.x - i0.x)];   // this pixel's depth: the nearest input pixel's
+    // (none there, or none this frame: no motion by depth, no history dropped by depth, nothing gathered by it)
+    const bool dKnown = HasDepth(wPix) && asfloat(Model.Load(z * 64 + 56)) != 0.0;
 #endif
 
     if (!first) {
@@ -1890,7 +1938,7 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
 #if DEPTH
         {
             const int2 cn = clamp(int2(floor((u + 0.5) * 0.25)), 0, int2(Size23.xy) - 1);
-            if (Flow2.Load(int4(cn, z, 0)).w > 0.5) fl.xy = HeadModel(Model, u, wPix, z);
+            if (dKnown && Flow2.Load(int4(cn, z, 0)).w > 0.5) fl.xy = HeadModel(Model, u, wPix, z);
         }
 #endif
 #if ORACLE & 3
@@ -1913,7 +1961,7 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
             {   // something else was there: none of the four history pixels round it was made at this depth
                 const float4 dh = DHist.GatherRed(LinearClamp, float3(qp / float2(Region.zw), z));
                 const float tol = 0.1 * wPix + 2.5 / 255.0;
-                if (!any(abs(dh - wPix) <= tol)) W = 0.0;
+                if (dKnown && !any(abs(dh - wPix) <= tol || dh < 0.0)) W = 0.0;   // (history made without depth: kept)
             }
 #endif
             float3 mu = m1 * (1.0 / 9.0);
@@ -1954,7 +2002,7 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
         const bool plain = dmax - dmin <= 0.1 * wPix + 2.5 / 255.0;
         // (this frame's slot is usable: the poses came; the cell follows the head and doesn't drift)
         const float fw = saturate((Flow2.Load(int4(cn, z, 0)).w - 0.75) * 4.0);   // (REFINE: how far the frames hold here)
-        if (plain && sCamInfo[head].x != 0u && fw > 0.0) {
+        if (dKnown && plain && sCamInfo[head].x != 0u && fw > 0.0) {
             const float4 pj = z == 0 ? Proj0 : Proj1;
             const float4 e0 = z == 0 ? EyePose0[0] : EyePose1[0], e1 = z == 0 ? EyePose0[1] : EyePose1[1],
                          e2 = z == 0 ? EyePose0[2] : EyePose1[2];
@@ -2009,7 +2057,7 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
 #endif
     HistOut[uint3(q - org, z)] = float4(outC, outW);
 #if DEPTH
-    DHistOut[uint3(q - org, z)] = wPix;
+    DHistOut[uint3(q - org, z)] = dKnown ? wPix : -1.0;   // (-1: made without depth)
 #endif
 }
 
@@ -2648,6 +2696,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const uint2 half = uint2(c) * 2u >= lo + hi ? 1u : 0u;
             const float4 qm = float4(half.x + half.y * 2u == uint4(0u, 1u, 2u, 3u));   // (the point's quarter)
             const float a = Src.Load(int4(min(c + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).a;
+            if (!HasDepth(a)) continue;   // (no depth there)
             const float2 tt = (float2(c) + 0.5) / float2(Size01.xy);
             const float3 dc = float3(pj.x + tt.x * (pj.y - pj.x), pj.w - tt.y * (pj.w - pj.z), -1.0) * (PoseInfo.y / max(a, 0.5 / 255.0));
             const float3 X = float3(dot(e0.xyz, dc) + e0.w, dot(e1.xyz, dc) + e1.w, dot(e2.xyz, dc) + e2.w);
@@ -2791,6 +2840,7 @@ void main(uint3 tid : SV_DispatchThreadID)
                 // the L1 pixel's centre (input px, pixel centres at + 0.5), its point by the depth there
                 const int2 p = min(l * 2, int2(Size01.xy) - 1);
                 const float a = Src.Load(int4(min(p + int2(SrcRect.xy), int2(SrcRect.zw) - 1), z + Misc.x, 0)).a;
+                if (!HasDepth(a)) continue;   // (no depth there)
                 const float2 tt = (float2(l) * 2.0 + 1.0) * isz;
                 const float3 dc = float3(pj.x + tt.x * (pj.y - pj.x), pj.w - tt.y * (pj.w - pj.z), -1.0) * (PoseInfo.y / max(a, 0.5 / 255.0));
                 const float3 X = float3(dot(e0.xyz, dc) + e0.w, dot(e1.xyz, dc) + e1.w, dot(e2.xyz, dc) + e2.w);
