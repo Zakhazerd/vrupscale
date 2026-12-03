@@ -4,6 +4,8 @@
 #   ab_prepare <dxgi.dll> <dir>   fresh <dir> with the exe and that DLL
 #   ab_exe <dir> [timeout s]      runs it there (output appended to <dir>/out.txt); env VRUPSCALE_TEST_* etc.
 #                                 set by the caller. VRUPSCALE_LOG goes to <dir>/vrupscale.log.
+# With any script: VRUPSCALE_TEST_D3D_DEBUG=1 makes the harness's device with D3D11's debug layer (Windows' Graphics
+# Tools feature) and prints what the layer says of any call on it, the DLL's own among them; an error fails a check.
 VU_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VU_SELFTEST=${VU_SELFTEST:-$VU_ROOT/build/selftest.exe}
 VU_WINEPREFIX=${VU_WINEPREFIX:-$HOME/.cache/vrupscale/wine}

@@ -3,6 +3,7 @@
 // CI). Expects to be started with VRUPSCALE_FORCE=1 and our dxgi.dll next to the exe.
 #include <windows.h>
 #include <d3d11_1.h>
+#include <d3d11sdklayers.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #include <math.h>
@@ -85,9 +86,56 @@ struct Gfx {
     bool keepState = false;   // FinishCommandList(RestoreDeferredContextState)
 };
 
+// VRUPSCALE_TEST_D3D_DEBUG=1: the device is made with D3D11's debug layer (D3D11_CREATE_DEVICE_DEBUG; Windows' "Graphics
+// Tools" feature has it), and what the layer says about any call on the device, the DLL's own among them (its passes run on
+// the compositor's device and contexts), is printed: each kind of message three times in full, then counted. Errors and
+// corruptions fail a check at the end (D3dDebugFinish). A binding hazard (a resource bound as input and output at once), a
+// dispatch out of range or a view of the wrong kind shows here and nowhere else.
+static ID3D11InfoQueue *g_d3dInfo = nullptr;
+static unsigned g_d3dErrors = 0, g_d3dWarnings = 0, g_d3dOther = 0;
+static std::vector<std::pair<int, unsigned>> g_d3dIds;   // message id, times seen
+
+static void D3dDebugDrain()
+{
+    if (!g_d3dInfo) return;
+    const UINT64 n = g_d3dInfo->GetNumStoredMessages();
+    for (UINT64 i = 0; i < n; ++i) {
+        SIZE_T len = 0;
+        if (FAILED(g_d3dInfo->GetMessage(i, nullptr, &len)) || !len) continue;
+        std::vector<uint8_t> buf(len);
+        D3D11_MESSAGE *m = (D3D11_MESSAGE *)buf.data();
+        if (FAILED(g_d3dInfo->GetMessage(i, m, &len))) continue;
+        const bool err = m->Severity == D3D11_MESSAGE_SEVERITY_ERROR || m->Severity == D3D11_MESSAGE_SEVERITY_CORRUPTION;
+        const bool warn = m->Severity == D3D11_MESSAGE_SEVERITY_WARNING;
+        if (!err && !warn) { g_d3dOther++; continue; }   // (info and messages: counted only)
+        (err ? g_d3dErrors : g_d3dWarnings)++;
+        unsigned seen = 0;
+        for (auto &e : g_d3dIds)
+            if (e.first == (int)m->ID) seen = ++e.second;
+        if (!seen) { g_d3dIds.push_back({ (int)m->ID, 1u }); seen = 1; }
+        if (seen <= 3)
+            printf("  d3d11 %s #%d: %.*s\n", err ? "ERROR" : "warning", (int)m->ID, (int)m->DescriptionByteLength, m->pDescription);
+    }
+    g_d3dInfo->ClearStoredMessages();
+    fflush(stdout);
+}
+
+// Before a RESULT line: what the debug layer said in all, and a check that fails on any error
+static void D3dDebugFinish(int &pass, int &fail)
+{
+    if (!g_d3dInfo) return;
+    D3dDebugDrain();
+    for (auto &e : g_d3dIds)
+        if (e.second > 3) printf("  d3d11 message #%d: %u times in all\n", e.first, e.second);
+    const bool ok = g_d3dErrors == 0;
+    (ok ? pass : fail)++;
+    printf("  %s D3D11 debug layer: %u errors, %u warnings (%u other messages)\n", ok ? "ok  " : "FAIL", g_d3dErrors, g_d3dWarnings, g_d3dOther);
+}
+
 // Executes what the compositor recorded (deferred mode); a no-op on the immediate context.
 static void Submit(Gfx &g)
 {
+    if (g_d3dInfo && g_d3dInfo->GetNumStoredMessages() > 256) D3dDebugDrain();
     if (!g.deferred) return;
     ID3D11CommandList *cl = nullptr;
     if (SUCCEEDED(g.rc->FinishCommandList(g.keepState ? TRUE : FALSE, &cl)) && cl) {
@@ -113,8 +161,19 @@ static bool Compile(pD3DCompile compile, const char *entry, const char *target, 
 static bool InitGfx(Gfx &g)
 {
     D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &g.dev, &fl, &g.ctx);
-    if (FAILED(hr)) { printf("D3D11CreateDevice failed 0x%08lx\n", (unsigned long)hr); return false; }
+    char dbg[8] = "";
+    const bool debug = GetEnvironmentVariableA("VRUPSCALE_TEST_D3D_DEBUG", dbg, sizeof(dbg)) > 0 && dbg[0] == '1';
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, debug ? D3D11_CREATE_DEVICE_DEBUG : 0, nullptr, 0,
+                                   D3D11_SDK_VERSION, &g.dev, &fl, &g.ctx);
+    if (FAILED(hr)) { printf("D3D11CreateDevice failed 0x%08lx%s\n", (unsigned long)hr, debug ? " (with the debug layer: is it installed?)" : ""); return false; }
+    if (debug) {
+        if (SUCCEEDED(g.dev->QueryInterface(__uuidof(ID3D11InfoQueue), (void **)&g_d3dInfo)) && g_d3dInfo) {
+            g_d3dInfo->SetMessageCountLimit(65536);
+            printf("D3D11 debug layer on: its messages are printed (VRUPSCALE_TEST_D3D_DEBUG)\n");
+        } else {
+            printf("D3D11 debug layer asked for, but the device has no info queue\n");
+        }
+    }
     HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
     auto compile = dc ? (pD3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
     if (!compile) { printf("no d3dcompiler\n"); return false; }
@@ -451,6 +510,7 @@ static void Pump(Gfx &g)
     // (config reload, deferred releases).
     ID3D11ShaderResourceView *nullView = nullptr;
     g.ctx->PSSetShaderResources(0, 1, &nullView);
+    D3dDebugDrain();
 }
 
 static void SavePpm(const Image &im, const char *path)
@@ -580,8 +640,11 @@ int main(int argc, char **argv)
             CHECK(a.extraBodies > 0, "a deferred context's method bodies were found and hooked (%ld beyond the first device's)",
                   (long)a.extraBodies);
             ID3D11ShaderResourceView *nv = nullptr;
+            D3dDebugDrain();
             dc->PSSetShaderResources(0, 1, &nv);
             dc->Draw(3, 0);
+            // (a draw with no pipeline state, on purpose: what the debug layer says of it is the harness's own)
+            if (g_d3dInfo) g_d3dInfo->ClearStoredMessages();
             DebugStats b = Stats();
             CHECK(b.psHookCalls - a.psHookCalls == 1 && b.drawHookCalls - a.drawHookCalls == 1,
                   "calls on it reach the hooks exactly once (PS %ld, draws %ld)", (long)(b.psHookCalls - a.psHookCalls),
@@ -617,6 +680,7 @@ int main(int argc, char **argv)
         char buf[16];
         DWORD n = GetEnvironmentVariableA("VRUPSCALE_PERF_FRAMES", buf, sizeof(buf));
         RunPerfTest(g, reqShared, sharedOk, (n > 0 && n < sizeof(buf)) ? atoi(buf) : 60);
+        D3dDebugFinish(g_pass, g_fail);
         printf("RESULT: %d passed, %d failed (performance only)\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
@@ -742,6 +806,7 @@ int main(int argc, char **argv)
     }
     if (EnvStr("VRUPSCALE_TEST_QUALITY_ONLY")[0] == '1' || EnvStr("VRUPSCALE_TEST_ONLY")[0]) {
         RunTemporalTests(g, outDir, reqShared, sharedOk, true);
+        D3dDebugFinish(g_pass, g_fail);
         printf("RESULT: %d passed, %d failed (quality only)\n", g_pass, g_fail);
         return g_fail ? 1 : 0;
     }
@@ -1283,6 +1348,7 @@ int main(int argc, char **argv)
 
     printf("\nstats: ps=%ld subs=%ld upscales=%ld rejects=%ld copiesMarked=%ld\n", (long)st.psHookCalls,
            (long)st.substitutions, (long)st.upscales, (long)st.rejects, (long)st.copiesMarked);
+    D3dDebugFinish(g_pass, g_fail);
     printf("RESULT: %d passed, %d failed%s%s\n", g_pass, g_fail, sharedOk ? "" : " (shared-texture checks skipped)",
            g_gazeSkipped ? " (eye tracking checks skipped: the shared gaze data named by VRUPSCALE_GAZE_MAP was there already)" : "");
     return g_fail ? 1 : 0;
