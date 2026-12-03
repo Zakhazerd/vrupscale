@@ -1226,7 +1226,7 @@ volatile LONG g_srcSaid = 0;
 // copy, the run's parameters in and out, the constant buffer the passes read when issued one by one, POSE's counts) and the
 // stream's record of its frames (PState), made on first use.
 constexpr uint32_t CI_ON = 1, CI_FRAMES = 2, CI_WARP = 4, CI_RESET = 8, CI_APPSRC = 16, CI_PLANE = 32, CI_WARPRUN = 64;
-constexpr UINT kTableBytes = 2800, kPoseStateBytes = 128, kPoseStatsBytes = 144;   // (PStats: 36 words)
+constexpr UINT kTableBytes = 2800, kPoseStateBytes = 128, kPoseStatsBytes = 160;   // (PStats: 40 words)
 
 bool EnsurePoseGpu(DevState *ds, Stream *s)
 {

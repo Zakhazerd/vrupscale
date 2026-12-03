@@ -117,7 +117,7 @@ UINT g_tableOff = 0;
 volatile LONG g_gpuDraws = 0, g_gpuEver = 0, g_saidGpu = 0;
 // POSE's counts (CompositorNoteGpu, on the render thread): the last read, what changed since the last stats line, and
 // whether the table was read right lately (a warp is planned only then)
-constexpr int kGpuWords = 36;
+constexpr int kGpuWords = 40;
 uint32_t g_gpuPrev[kGpuWords] = {}, g_gpuAcc[kGpuWords] = {};
 bool g_gpuSaidRead = false, g_gpuSaidWhy[8] = {};
 volatile LONG g_gpuOk = 0;
@@ -1213,6 +1213,7 @@ void CompositorNoteGpu(const uint32_t *v)
     InterlockedExchange(&g_gpuOk, shownOk > 0 && shownBad == 0 && d[7] == 0 ? 1 : 0);
     g_gpuAcc[23] += shownOk;
     g_gpuAcc[35] += shownBad;
+    for (int i = 36; i < 40; ++i) g_gpuAcc[i] += v[i] - g_gpuPrev[i];   // (the index or the fallback; frames listed ahead)
     memcpy(g_gpuPrev, v, sizeof(g_gpuPrev));
     g_gpuAcc[22] = v[22];
     if (!g_gpuSaidRead && d[1] > 0) {
@@ -1282,9 +1283,12 @@ void CompositorLogStats(double seconds)
              "of the others: their own entry read right %u, not %u; %u new game frames; posed from the compositor %u, from the app "
              "%u, without poses %u; source changes %u. The entry shown read right %u times, not %u. depthWarp: %u runs of the "
              "texture shown, %u of another (no warp), %u with the one shown not known; the eye moved over 5 cm %u times; its "
-             "movement since the frame: %.1f mm at first showings, %.1f mm shown again, %.1f mm at most",
+             "movement since the frame: %.1f mm at first showings, %.1f mm shown again, %.1f mm at most. The shader showed the "
+             "table's index at %u runs and cb3's fallback at %u (at %u of them another entry than the index); %u new frames were "
+             "in the table before the refresh that showed them",
              a[0], a[13], a[1], a[7] + a[8] + a[9] + a[10] + a[11] + a[12], a[6], a[2], a[3], a[4], a[5], a[23], a[35], a[14], a[15],
-             a[16], a[17], a[19] ? a[18] / 1000.0 / a[19] : 0.0, a[21] ? a[20] / 1000.0 / a[21] : 0.0, a[22] / 1000.0);
+             a[16], a[17], a[19] ? a[18] / 1000.0 / a[19] : 0.0, a[21] ? a[20] / 1000.0 / a[21] : 0.0, a[22] / 1000.0, a[36], a[37],
+             a[38], a[39]);
 }
 
 } // namespace vu

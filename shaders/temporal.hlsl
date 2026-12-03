@@ -3490,7 +3490,10 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 // showings (um, summed), 76 their count, 80 shown again (um), 84 their count, 88 the most (um); 92 runs whose entry shown was
 // read right (rigid, its inverse, an OpenVR projection: the warp is planned on that, CompositorGpuTableOk), 140 those whose
 // wasn't; the last entry read right: 96 its frame id, 100 entry, 104 the entry shown, 108 g_nSceneTextureIndex, 112 the eye's
-// position (3 floats), 124 the projection's tangents (4 floats)
+// position (3 floats), 124 the projection's tangents (4 floats); how the shader comes to the entry shown: 144 runs at which
+// it is the table's index (its predicted vsync is the target), 148 the fallback, 152 of those: another entry than the index
+// (the index's frame is for a later refresh); 156 new frames found in the run of a texture not shown at that refresh (in the
+// table before the refresh that shows them)
 // PState (per stream, 128 bytes): 0 the newest frame's id, 4 1 if there is one, 8 the frame before's id, 12 1 if there is
 // one, 16 the newest's eye pose (3 rows: world from eye, the position in w), 64 the one before's, 112 where the last run's
 // poses came from (int: -1 nothing yet, 0 none, 1 the app, 2 the compositor), 116 the frame the last run shown showed, 120 1
@@ -3611,6 +3614,7 @@ void main()
     float4 rs[3];
     float4 tshown;
     const bool shownOk = layout && PRigid(sb + 128u, rs) && PInverse(sb + 128u, sb + 256u) && PProj(sb, pj, tshown) == 0u;
+    const bool viaIndex = layout && shown == index && Table.Load(16u + index * 928u + 8u) == target;
 
     // the frame before this one
     float4 f0[3], f1[3], prev[3];
@@ -3725,6 +3729,9 @@ void main()
     if (!older) PCount(src == 2 && known ? 8u : (src == 1 && known ? 12u : 16u), 1u);
     if (switched) PCount(20u, 1u);
     if (newer) PCount(24u, 1u);
+    if (layout) PCount(viaIndex ? 144u : 148u, 1u);
+    if (layout && !viaIndex && fallback != index) PCount(152u, 1u);
+    if (newer && layout && slots != 0u && !(slots & (1u << shown))) PCount(156u, 1u);
     if (ok) {   // the last entry read right, for the log
         PStats.Store4(96u, uint4(ownId, own, shown, index));
         PStats.Store3(112u, asuint(float3(ren[0].w, ren[1].w, ren[2].w)));
