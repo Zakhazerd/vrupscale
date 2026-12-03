@@ -236,7 +236,7 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     const bool vrView = EnvStr("VRUPSCALE_TEST_TEXT_VRVIEW")[0] != '0';   // (0: without the VR View's draws)
     // the compositor's own record of each frame, in its distortion shader's constant buffers at the eye draws
     const std::string cbm = EnvStr("VRUPSCALE_TEST_TEXT_CB");
-    const int cbMode = cbm == "0" || cbm == "none" ? 0 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : 1));
+    const int cbMode = cbm == "0" || cbm == "none" ? 0 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 : 1))));
     const bool cbLate = cbMode && EnvStr("VRUPSCALE_TEST_TEXT_CB_LATE")[0] == '1';
     const bool cbOk = cbMode && CompInit(g, cbMode);
     uint32_t cbFrame = 1000;
@@ -251,7 +251,8 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     printf("serving text for %d s (phases from %d, %d, %d and %d s)%s%s%s%s\n", seconds, at[0], at[1], at[2], at[3],
            unsteady ? ", the unsteady scene" : (turning ? ", the turning scene" : (depthAlpha ? ", depth in the alpha" : "")),
            !cbMode ? "" : (!cbOk ? ", the compositor's records: buffers not made" :
-                           (cbMode == 1 ? ", the compositor's records: map" : (cbMode == 2 ? ", the compositor's records: update" : ", the compositor's records: offset"))),
+                           (cbMode == 1 ? ", the compositor's records: map" : (cbMode == 2 ? ", the compositor's records: update" :
+                           (cbMode == 3 ? ", the compositor's records: offset" : (cbMode == 4 ? ", the compositor's records: copy" : ", the compositor's records: ring"))))),
            cbLate ? ", a frame off" : "", cbOk && EnvStr("STUB_RAW")[0] ? ", in the raw space" : "");
     fflush(stdout);
     const DWORD start = GetTickCount();

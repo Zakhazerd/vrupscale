@@ -24,6 +24,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace vu {
@@ -33,22 +34,37 @@ ID3D11Resource *volatile g_cbWatch[kCbWatch] = {};
 
 namespace {
 
-constexpr UINT kCbBytes = 4096;          // the most of a buffer copied (the three hold 300, 2800 and 400 bytes)
+// SteamVR may fill the buffers the draws bind by a GPU copy from another buffer (the headset, 2026-12-02: "filled by a GPU
+// copy"). Such a buffer that feeds them ("a feeder") is watched too, from its first copy on: at its writes, the part of it
+// its copies have taken is copied, and a copy carries that part over into the bound buffer's copy. Each copy keeps which of
+// its 16-byte constants hold what was last written, so a draw reads only what is known.
+constexpr UINT kCbBytes = 4096;          // the most of a buffer the draws bind kept (the three hold 304, 2800 and 400 bytes)
+constexpr UINT kFeedBytes = 65536;       // the most of a feeder kept
+constexpr UINT kFeedSpan = 16384;        // the most of a feeder read at one of its writes: the part its copies took
 constexpr UINT kCb0Need = 300, kCb2Need = 2800, kCb3Need = 396;
 
 struct Shadow {
     ID3D11Buffer *buf;                    // held (AddRef) while watched; g_cbWatch[i] is the same object
     D3D11_BUFFER_DESC desc;
-    uint8_t data[kCbBytes];
-    uint32_t seq;                         // whole writes copied
+    uint8_t *data;                        // its first `cap` bytes as last written (malloc'd)
+    UINT cap;
+    uint64_t known[kFeedBytes / 16 / 64]; // which of data's 16-byte constants hold what was last written
+    uint32_t seq;                         // writes (and copies carried over) copied
     uint32_t methods;                     // bits: 1 Map(WRITE_DISCARD), 2 Map(other write), 4 UpdateSubresource, 8 Update-
-                                          // Subresource1, 16 a copy from another resource (no CPU copy then)
-    uint32_t ctxKinds;                    // bits: 1 the immediate context, 2 a deferred one
+                                          // Subresource1, 16 a GPU copy into it, 32 one whose bytes came from a feeder's copy
+    uint32_t ctxKinds;                    // its writes: 1 on the immediate context, 2 on a deferred one
+    uint32_t copyKinds;                   // copies into it: 1 CopyResource, 2 CopySubresourceRegion(1); 4 on the immediate
+                                          // context, 8 on a deferred one
     uint32_t lateWrites;                  // writes on the immediate context after a draw reading it was recorded on a
                                           // deferred context (and before the next such draw): late latching
-    bool valid;                           // data holds what was last written
+    bool feeder;                          // watched because it is copied into a watched buffer, not bound at the draws
     bool lastDrawDeferred;                // the last draw that read it was recorded on a deferred context
     bool logged;
+    int fedBy;                            // the slot of the buffer the last copy into it came from; -1 none, or not a buffer
+    UINT fromLo, fromHi, toLo;            // that copy: bytes [fromLo, fromHi) of fedBy's buffer, put at toLo of this one
+    UINT hotLo, hotHi;                    // a feeder: the bytes its copies have taken, from the first to the last of them
+    bool hot;                             // ... once there was one
+    uint32_t spread;                      // a feeder: writes not read, its copies' bytes spreading over more than kFeedSpan
     LONGLONG lastUse;
 };
 Shadow g_sh[kCbWatch];
@@ -71,7 +87,10 @@ volatile LONG g_saidCase = 0, g_saidLate[kCbWatch] = {};
 
 // counts for the stats line
 volatile LONG g_draws = 0, g_good = 0, g_newFrames = 0, g_fail = 0, g_runsComp = 0, g_runsApp = 0, g_runsNone = 0, g_switches = 0,
-              g_waits = 0;
+              g_waits = 0, g_copyCarried = 0, g_copyLost = 0;
+// since the reader was last switched on: draws read right, and draws that failed before any was (the failure is said once
+// it lasts: the first draws after a buffer is found have nothing of it yet)
+volatile LONG g_goodEver = 0, g_failEver = 0;
 
 int FindSlot(ID3D11Resource *r)
 {
@@ -80,17 +99,59 @@ int FindSlot(ID3D11Resource *r)
     return -1;
 }
 
+// Slot i given up (caller holds g_shLock exclusively)
+void Drop(int i)
+{
+    g_cbWatch[i] = nullptr;
+    if (g_sh[i].buf) DeferRelease(g_sh[i].buf);
+    free(g_sh[i].data);
+    memset(&g_sh[i], 0, sizeof(g_sh[i]));
+    g_sh[i].fedBy = -1;
+    for (int k = 0; k < kCbWatch; ++k)
+        if (g_sh[k].fedBy == i) g_sh[k].fedBy = -1;
+}
+
 void ReleaseAll()
 {
     AcquireSRWLockExclusive(&g_shLock);
     InterlockedExchange(&g_cbWatchOn, 0);
-    for (int i = 0; i < kCbWatch; ++i) {
-        g_cbWatch[i] = nullptr;
-        if (g_sh[i].buf) DeferRelease(g_sh[i].buf);
-        memset(&g_sh[i], 0, sizeof(g_sh[i]));
-    }
+    for (int i = 0; i < kCbWatch; ++i) Drop(i);
     memset(g_pend, 0, sizeof(g_pend));
     ReleaseSRWLockExclusive(&g_shLock);
+    InterlockedExchange(&g_goodEver, 0);
+    InterlockedExchange(&g_failEver, 0);
+}
+
+// Which constants of a copy hold what was last written: [at, at + n) now does (k: the constants it covers whole, and the
+// last one if it reaches the end) or may not (!k: every constant it touches)
+void SetKnown(Shadow &s, UINT at, UINT n, bool k)
+{
+    const UINT lim = (s.cap + 15) / 16;
+    UINT a = k ? (at + 15) / 16 : at / 16;
+    UINT b = k ? (at + n >= s.cap ? lim : (at + n) / 16) : (at + n + 15) / 16;
+    if (b > lim) b = lim;
+    for (UINT c = a; c < b; ++c) {
+        if (k) s.known[c >> 6] |= 1ull << (c & 63);
+        else s.known[c >> 6] &= ~(1ull << (c & 63));
+    }
+}
+
+bool Known(const Shadow &s, UINT at, UINT n)
+{
+    if (!s.data || at + n > s.cap) return false;
+    for (UINT c = at / 16; c < (at + n + 15) / 16; ++c)
+        if (!((s.known[c >> 6] >> (c & 63)) & 1)) return false;
+    return true;
+}
+
+// A feeder's bytes its copies have taken: [lo, hi), within what is kept of it. All of them since it was found, so that a
+// buffer SteamVR writes in turns (a ring) is read wherever its next copy takes from.
+void HotRange(const Shadow &s, UINT &lo, UINT &hi)
+{
+    lo = s.hot ? s.hotLo : 0;
+    hi = s.hot ? s.hotHi : 0;
+    if (hi > s.cap) hi = s.cap;
+    if (lo > hi) lo = hi;
 }
 
 const char *UsageName(D3D11_USAGE u)
@@ -110,40 +171,87 @@ void SayOnce(int reason, const char *fmt, ...)
     LOGI("compositor poses: %s", msg);
 }
 
-// A buffer the draw binds: watched from now on (held), its shadow's index; -1 if there is none.
-// Caller holds g_shLock exclusively.
-int Watch(ID3D11Buffer *b, LONGLONG now)
+// A buffer watched from now on (held), its shadow's index; -1 if there is none: one the draw binds, or (feeder) one copied
+// into a watched buffer, which keeps slot `avoid`. Caller holds g_shLock exclusively.
+int Watch(ID3D11Buffer *b, LONGLONG now, bool feeder = false, int avoid = -1)
 {
     if (!b) return -1;
     int i = FindSlot(b);
     if (i < 0) {
-        int oldest = 0;
+        int oldest = -1;
         for (int k = 0; k < kCbWatch; ++k) {
+            if (k == avoid) continue;
             if (!g_sh[k].buf) { oldest = k; break; }
-            if (g_sh[k].lastUse < g_sh[oldest].lastUse) oldest = k;
+            if (oldest < 0 || g_sh[k].lastUse < g_sh[oldest].lastUse) oldest = k;
         }
+        D3D11_BUFFER_DESC d;
+        b->GetDesc(&d);
+        const UINT most = feeder ? kFeedBytes : kCbBytes, cap = d.ByteWidth < most ? d.ByteWidth : most;
+        uint8_t *data = oldest >= 0 ? (uint8_t *)malloc(cap ? cap : 16) : nullptr;
+        if (!data) return -1;
         i = oldest;
-        if (g_sh[i].buf) DeferRelease(g_sh[i].buf);
-        memset(&g_sh[i], 0, sizeof(g_sh[i]));
+        Drop(i);
         b->AddRef();
-        g_sh[i].buf = b;
-        b->GetDesc(&g_sh[i].desc);
+        Shadow &s = g_sh[i];
+        s.buf = b;
+        s.desc = d;
+        s.data = data;
+        s.cap = cap;
+        s.feeder = feeder;
         g_cbWatch[i] = b;
         InterlockedExchange(&g_cbWatchOn, 1);
+    } else if (!feeder) {
+        g_sh[i].feeder = false;   // (a feeder the draws bind too: read whole at its writes from now on)
     }
     g_sh[i].lastUse = now;
     return i;
 }
 
 // The bytes a draw reads of shadow i through the window it bound (VSSetConstantBuffers1's first and count, in 16-byte
-// constants; 0 and 0 for the whole buffer): at least `need` of them
+// constants; 0 and 0 for the whole buffer): at least `need` of them, if they hold what was last written
 const uint8_t *Bytes(int i, UINT first, UINT num, UINT need)
 {
-    if (i < 0 || !g_sh[i].valid) return nullptr;
+    if (i < 0) return nullptr;
     const UINT off = first * 16;
-    if (off + need > g_sh[i].desc.ByteWidth || off + need > kCbBytes) return nullptr;
+    if (off + need > g_sh[i].desc.ByteWidth || !Known(g_sh[i], off, need)) return nullptr;
     if (num && num * 16 < need) return nullptr;
     return g_sh[i].data + off;
+}
+
+const char *CtxText(uint32_t kinds)   // (bits: 1 the immediate context, 2 a deferred one)
+{
+    return (kinds & 3) == 3 ? "the immediate context and a deferred one" : ((kinds & 1) ? "the immediate context" : ((kinds & 2) ? "a deferred context" : "no context yet"));
+}
+
+// How shadow i is written, for the log: " Map(WRITE_DISCARD) UpdateSubresource ..."
+void WrittenBy(const Shadow &s, char *out, size_t n)
+{
+    snprintf(out, n, "%s%s%s%s%s%s", (s.methods & 1) ? " Map(WRITE_DISCARD)" : "", (s.methods & 2) ? " Map(another write)" : "",
+             (s.methods & 4) ? " UpdateSubresource" : "", (s.methods & 8) ? " UpdateSubresource1" : "",
+             (s.methods & 32) ? " a copy from a buffer written on the CPU" : ((s.methods & 16) ? " a GPU copy" : ""),
+             (s.methods & 63) ? "" : " nothing seen yet");
+}
+
+// A line for the log on how bound buffer i is filled by copies, and what came through them (cbN: its slots)
+void LogCopies(int i, const char *cbN)
+{
+    const Shadow &d = g_sh[i];
+    if (!(d.methods & 16)) return;
+    const char *how = (d.copyKinds & 3) == 3 ? "CopyResource and CopySubresourceRegion" : ((d.copyKinds & 1) ? "CopyResource" : "CopySubresourceRegion");
+    const char *on = CtxText((d.copyKinds >> 2) & 3);
+    if (d.fedBy < 0) {
+        LOGI("compositor poses:   %s is filled by %s on %s from something that isn't a buffer (or itself): not followed", cbN, how, on);
+        return;
+    }
+    const Shadow &f = g_sh[d.fedBy];
+    char by[160];
+    WrittenBy(f, by, sizeof(by));
+    UINT lo, hi;
+    HotRange(f, lo, hi);
+    LOGI("compositor poses:   %s is filled by %s on %s from %p: %u B, %s, cpu 0x%x, bind 0x%x; the last copy took its bytes %u..%u "
+         "into %u; that buffer is written by%s on %s (%u writes; its copies have taken bytes %u..%u%s)",
+         cbN, how, on, (void *)f.buf, f.desc.ByteWidth, UsageName(f.desc.Usage), f.desc.CPUAccessFlags, f.desc.BindFlags, d.fromLo,
+         d.fromHi, d.toLo, by, CtxText(f.ctxKinds), f.seq, lo, hi, f.spread ? ", too far apart to be read at its writes" : "");
 }
 
 // A 4x4 at p (registers = rows of v' = v M) as world-from-eye rows of 4 (the axes' components, the position in the fourth),
@@ -191,12 +299,28 @@ bool Decode(int s0, int s2, int s3, const UINT *first, const UINT *num, int side
     if (!c0 || !c2 || !c3) {
         const bool copied = (s0 >= 0 && (g_sh[s0].methods & 16)) || (s2 >= 0 && (g_sh[s2].methods & 16)) || (s3 >= 0 && (g_sh[s3].methods & 16));
         why = copied ? kCopied : kNotWritten;
-        if (why == kNotWritten)
-            SayOnce(kNotWritten, "no write seen yet into the vertex shader's cb0 (%u B), cb2 (%u B) or cb3 (%u B) of an eye draw (or too small)",
-                    s0 >= 0 ? g_sh[s0].desc.ByteWidth : 0, s2 >= 0 ? g_sh[s2].desc.ByteWidth : 0, s3 >= 0 ? g_sh[s3].desc.ByteWidth : 0);
-        else
-            SayOnce(kCopied, "a constant buffer of the eye draws is filled by a GPU copy: its contents can't be read on the CPU; the app's "
-                             "poses stay in use");
+        // said once it has lasted 150 draws without any read right (about a second; the first draws after a buffer is found
+        // have nothing of it yet), with how each buffer not read is filled
+        if (g_goodEver == 0 && InterlockedIncrement(&g_failEver) == 150) {
+            if (why == kNotWritten)
+                SayOnce(kNotWritten, "no write seen into the vertex shader's cb0 (%u B), cb2 (%u B) or cb3 (%u B) of an eye draw (or too small)",
+                        s0 >= 0 ? g_sh[s0].desc.ByteWidth : 0, s2 >= 0 ? g_sh[s2].desc.ByteWidth : 0, s3 >= 0 ? g_sh[s3].desc.ByteWidth : 0);
+            else
+                SayOnce(kCopied, "the eye draws' constant buffers are filled by GPU copies, and in 150 draws nothing readable came through "
+                                 "them; the app's poses stay in use");
+            const int sl[3] = { s0, s2, s3 }, role[3] = { 0, 2, 3 };
+            const uint8_t *got[3] = { c0, c2, c3 };
+            for (int k = 0; k < 3; ++k) {
+                if (got[k] || sl[k] < 0) continue;
+                const Shadow &s = g_sh[sl[k]];
+                char by[160], name[8];
+                WrittenBy(s, by, sizeof(by));
+                snprintf(name, sizeof(name), "cb%d", role[k]);
+                LOGI("compositor poses:   %s (%u B, %s, cpu 0x%x, bind 0x%x) is written by%s on %s", name, s.desc.ByteWidth,
+                     UsageName(s.desc.Usage), s.desc.CPUAccessFlags, s.desc.BindFlags, by, CtxText(s.ctxKinds | ((s.copyKinds >> 2) & 3)));
+                LogCopies(sl[k], name);
+            }
+        }
         return false;
     }
     const uint32_t index = U32(c2, 0), fallback = U32(c3, 384), target = U32(c3, 388), eye = U32(c0, 288);
@@ -309,10 +433,22 @@ void OnCbUnmap(ID3D11DeviceContext *ctx, ID3D11Resource *r)
         const int i = FindSlot(r);
         if (i >= 0) {
             Shadow &s = g_sh[i];
-            const UINT n = s.desc.ByteWidth < kCbBytes ? s.desc.ByteWidth : kCbBytes;
-            memcpy(s.data, g_pend[k].ptr, n);
+            const uint8_t *p = (const uint8_t *)g_pend[k].ptr;
+            if (!s.feeder) {   // a buffer the draws bind: all of it (what is kept)
+                memcpy(s.data, p, s.cap);
+                SetKnown(s, 0, s.cap, true);
+            } else {           // a feeder: the part its copies have taken (nothing else of it is vouched for any more)
+                memset(s.known, 0, sizeof(s.known));
+                UINT lo, hi;
+                HotRange(s, lo, hi);
+                if (hi - lo <= kFeedSpan) {
+                    memcpy(s.data + lo, p + lo, hi - lo);
+                    SetKnown(s, lo, hi - lo, true);
+                } else {
+                    s.spread++;
+                }
+            }
             s.seq++;
-            s.valid = true;
             s.methods |= g_pend[k].type == D3D11_MAP_WRITE_DISCARD ? 1u : 2u;
             const bool imm = ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
             s.ctxKinds |= imm ? 1u : 2u;
@@ -330,15 +466,18 @@ void OnCbUpdate(ID3D11DeviceContext *ctx, ID3D11Resource *r, const D3D11_BOX *bo
     const int i = FindSlot(r);
     if (i >= 0) {
         Shadow &s = g_sh[i];
-        const UINT w = s.desc.ByteWidth < kCbBytes ? s.desc.ByteWidth : kCbBytes;
-        UINT at = 0, n = w;
+        if (how == 3) memset(s.known, 0, sizeof(s.known));   // (D3D11_COPY_DISCARD: the rest of it is gone)
+        UINT at = 0, n = s.desc.ByteWidth;
         if (box) {   // (a buffer's box is in bytes; a constant buffer is normally updated whole)
-            at = box->left < w ? box->left : w;
-            n = box->right > at ? (box->right < w ? box->right : w) - at : 0;
+            at = box->left;
+            n = box->right > box->left ? box->right - box->left : 0;
         }
-        memcpy(s.data + at, src, n);
+        if (at < s.cap) {
+            const UINT m = n < s.cap - at ? n : s.cap - at;
+            memcpy(s.data + at, src, m);
+            SetKnown(s, at, m, true);
+        }
         s.seq++;
-        s.valid = s.valid || !box || (at == 0 && n == w);
         s.methods |= how == 0 ? 4u : 8u;
         const bool imm = ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
         s.ctxKinds |= imm ? 1u : 2u;
@@ -347,16 +486,64 @@ void OnCbUpdate(ID3D11DeviceContext *ctx, ID3D11Resource *r, const D3D11_BOX *bo
     ReleaseSRWLockExclusive(&g_shLock);
 }
 
-void CbNoteCopy(ID3D11Resource *dst)
+void CbNoteCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, UINT dstX, ID3D11Resource *src, const D3D11_BOX *box, bool whole)
 {
     if (!CbWatchOn() || !CbWatched(dst)) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    ID3D11Buffer *sb = nullptr;
+    if (src) {
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        src->GetType(&dim);
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) src->QueryInterface(__uuidof(ID3D11Buffer), (void **)&sb);
+    }
+    const bool imm = ctx && ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+    bool carried = false, seen = false;
     AcquireSRWLockExclusive(&g_shLock);
     const int i = FindSlot(dst);
     if (i >= 0) {
-        g_sh[i].methods |= 16;
-        g_sh[i].valid = false;   // (its contents now come from somewhere the CPU doesn't see)
+        seen = true;
+        int j = -1;
+        UINT lo = 0, hi = 0;
+        if (sb) {
+            D3D11_BUFFER_DESC sd;
+            sb->GetDesc(&sd);
+            lo = whole || !box ? 0 : box->left;
+            hi = whole || !box ? sd.ByteWidth : box->right;
+            if (hi > sd.ByteWidth) hi = sd.ByteWidth;
+            if (lo > hi) lo = hi;
+            j = FindSlot(sb);
+            if (j < 0) j = Watch(sb, now.QuadPart, true, i);   // (its writes are followed from now on)
+            if (j == i) j = -1;                                  // (a copy within the buffer itself: not followed)
+        }
+        Shadow &d = g_sh[i];
+        const UINT at = whole ? 0 : dstX, n = hi - lo;
+        d.methods |= 16;
+        d.copyKinds |= (whole ? 1u : 2u) | (imm ? 4u : 8u);
+        d.fedBy = j;
+        d.fromLo = lo;
+        d.fromHi = hi;
+        d.toLo = at;
+        if (j >= 0) {
+            Shadow &f = g_sh[j];
+            f.lastUse = now.QuadPart;
+            if (!f.hot || lo < f.hotLo) f.hotLo = lo;
+            if (!f.hot || hi > f.hotHi) f.hotHi = hi;
+            f.hot = true;
+            if (at < d.cap && Known(f, lo, n)) {   // what the copy takes is what was last written there: carried over
+                const UINT m = n < d.cap - at ? n : d.cap - at;
+                memcpy(d.data + at, f.data + lo, m);
+                SetKnown(d, at, m, true);
+                d.methods |= 32;
+                d.seq++;
+                carried = true;
+            }
+        }
+        if (!carried) SetKnown(d, at, whole ? d.cap : n, false);   // (what it holds there now came from where the CPU isn't seen)
     }
     ReleaseSRWLockExclusive(&g_shLock);
+    if (seen) InterlockedIncrement(carried ? &g_copyCarried : &g_copyLost);
+    if (sb) sb->Release();
 }
 
 // ---- at the draws, and the render thread's tick ---------------------------------------------------
@@ -399,14 +586,15 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
                     if (first[r] != 0 || (num[r] != 0 && num[r] != D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT)) window = true;
                     lw += snprintf(windows + lw, sizeof(windows) - lw, "%scb%d from constant %u, %u constants", lw ? "; " : "", r, first[r], num[r]);
                 }
-                LOGI("compositor poses: VS %s is %p: %u B, %s, cpu 0x%x, bind 0x%x, misc 0x%x; bound %s; written by%s%s%s%s%s on %s%s; "
-                     "%u writes so far",
+                char by[160];
+                WrittenBy(s, by, sizeof(by));
+                LOGI("compositor poses: VS %s is %p: %u B, %s, cpu 0x%x, bind 0x%x, misc 0x%x; bound %s; written by%s on %s; %u writes "
+                     "so far",
                      slots, (void *)s.buf, s.desc.ByteWidth, UsageName(s.desc.Usage), s.desc.CPUAccessFlags, s.desc.BindFlags,
-                     s.desc.MiscFlags, window ? "with an offset (VSSetConstantBuffers1)" : "whole", (s.methods & 1) ? " Map(WRITE_DISCARD)" : "",
-                     (s.methods & 2) ? " Map(another write)" : "", (s.methods & 4) ? " UpdateSubresource" : "", (s.methods & 8) ? " UpdateSubresource1" : "",
-                     (s.methods & 16) ? " a copy" : "", (s.ctxKinds & 1) ? "the immediate context" : "",
-                     (s.ctxKinds & 3) == 3 ? " and a deferred one" : ((s.ctxKinds & 2) ? "a deferred context" : ""), s.seq);
+                     s.desc.MiscFlags, window ? "with an offset (VSSetConstantBuffers1)" : "whole", by,
+                     CtxText(s.ctxKinds | ((s.copyKinds >> 2) & 3)), s.seq);
                 if (window) LOGI("compositor poses:   windows: %s (the buffer may hold others' constants too)", windows);
+                LogCopies(sIdx[k], slots);
             }
             if (s.lateWrites && !InterlockedExchange(&g_saidLate[sIdx[k]], 1))
                 LOGI("compositor poses: VS cb%d is written on the immediate context after draws reading it were recorded on a deferred "
@@ -422,6 +610,7 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
         return false;
     }
     InterlockedIncrement(&g_good);
+    InterlockedIncrement(&g_goodEver);
     if (!InterlockedExchange(&g_saidCase, 1))
         LOGI("compositor poses: reading them (frame %u, entry %d, eye %d at %.3f %.3f %.3f m; projection %.4f %.4f %.4f %.4f); SteamVR "
              "warps %s", out.frameId, out.entry, out.eye, out.render[3], out.render[7], out.render[11], out.proj[0], out.proj[1], out.proj[2],
@@ -456,12 +645,15 @@ void CompositorLogStats(double seconds)
 {
     const LONG d = InterlockedExchange(&g_draws, 0), good = InterlockedExchange(&g_good, 0), nf = InterlockedExchange(&g_newFrames, 0),
                fail = InterlockedExchange(&g_fail, 0), rc = InterlockedExchange(&g_runsComp, 0), ra = InterlockedExchange(&g_runsApp, 0),
-               rn = InterlockedExchange(&g_runsNone, 0), sw = InterlockedExchange(&g_switches, 0), wt = InterlockedExchange(&g_waits, 0);
+               rn = InterlockedExchange(&g_runsNone, 0), sw = InterlockedExchange(&g_switches, 0), wt = InterlockedExchange(&g_waits, 0),
+               cc = InterlockedExchange(&g_copyCarried, 0), cl = InterlockedExchange(&g_copyLost, 0);
     if (!g_wanted || (d == 0 && rc + ra + rn == 0)) return;
+    char copies[120] = "";
+    if (cc + cl) snprintf(copies, sizeof(copies), "; GPU copies into its buffers %ld, their bytes carried over from a CPU write %ld", (long)(cc + cl), (long)cc);
     LOGI("stats:   compositor poses: %ld eye draws read (%.1f/s), %ld of them right, %ld not (the first reasons are in the log); "
          "%ld new game frames; runs posed from the compositor %ld, from the app %ld, without poses %ld; source changes %ld; runs left "
-         "to the eye's own draw %ld", (long)d, seconds > 0 ? d / seconds : 0.0, (long)good, (long)fail, (long)nf, (long)rc, (long)ra,
-         (long)rn, (long)sw, (long)wt);
+         "to the eye's own draw %ld%s", (long)d, seconds > 0 ? d / seconds : 0.0, (long)good, (long)fail, (long)nf, (long)rc, (long)ra,
+         (long)rn, (long)sw, (long)wt, copies);
 }
 
 } // namespace vu

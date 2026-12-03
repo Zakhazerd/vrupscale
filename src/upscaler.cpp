@@ -2078,7 +2078,6 @@ void OnAfterExecuteCommandList(ID3D11DeviceContext *ctx, bool restore)
 
 void OnCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, ID3D11Resource *src)
 {
-    CbNoteCopy(dst);   // ([temporal] poseSource: a copy into a watched buffer, which its CPU copy can't follow)
     if (dst && ctx && ctx->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
         // remember what this command list writes (see OnBeforeDraw)
         if (CtxState *cs = GetCtx(ctx, "first copy")) {

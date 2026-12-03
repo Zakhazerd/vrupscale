@@ -194,6 +194,10 @@ void STDMETHODCALLTYPE Hook_CopyResource(ID3D11DeviceContext *ctx, ID3D11Resourc
     VuScope scope;
     InterlockedIncrement(&g_stats.copyHookCalls);
     g_oCopyResource[V](ctx, dst, src);
+    if (CbWatchOn() && CbWatched(dst)) {   // ([temporal] poseSource: a copy into a watched buffer, compositor.cpp)
+        HookCpu cpu;
+        CbNoteCopy(ctx, dst, 0, src, nullptr, true);
+    }
     OnCopy(ctx, dst, src);
 }
 
@@ -205,6 +209,10 @@ void STDMETHODCALLTYPE Hook_CopySubresourceRegion(ID3D11DeviceContext *ctx, ID3D
     VuScope scope;
     InterlockedIncrement(&g_stats.copyHookCalls);
     g_oCopySubresourceRegion[V](ctx, dst, dsub, x, y, z, src, ssub, box);
+    if (CbWatchOn() && dsub == 0 && ssub == 0 && CbWatched(dst)) {
+        HookCpu cpu;
+        CbNoteCopy(ctx, dst, x, src, box, false);
+    }
     OnCopy(ctx, dst, src);
 }
 
@@ -216,6 +224,10 @@ void STDMETHODCALLTYPE Hook_CopySubresourceRegion1(ID3D11DeviceContext1 *ctx, ID
     VuScope scope;
     InterlockedIncrement(&g_stats.copyHookCalls);
     g_oCopySubresourceRegion1[V](ctx, dst, dsub, x, y, z, src, ssub, box, flags);
+    if (CbWatchOn() && dsub == 0 && ssub == 0 && CbWatched(dst)) {
+        HookCpu cpu;
+        CbNoteCopy(ctx, dst, x, src, box, false);
+    }
     OnCopy(ctx, dst, src);
 }
 
@@ -244,9 +256,10 @@ void STDMETHODCALLTYPE Hook_ExecuteCommandList(ID3D11DeviceContext *ctx, ID3D11C
 }
 
 // The compositor's pose reader ([temporal] poseSource, compositor.cpp): a copy of what SteamVR writes into the constant
-// buffers its distortion shader reads (found at the eye draws). Read only: the calls go on unchanged, and nothing but those
-// few buffers is looked at. Off (CbWatchOn false: the setting off, or no buffer found yet), the detours only pass on; the
-// stats line's time in hooks counts only the copies of watched buffers.
+// buffers its distortion shader reads (found at the eye draws), and into the buffers it copies into them on the GPU (the
+// copy detours above). Read only: the calls go on unchanged, and nothing but those few buffers is looked at. Off (CbWatchOn
+// false: the setting off, or no buffer found yet), the detours only pass on; the stats line's time in hooks counts only the
+// copies of watched buffers.
 template <int V>
 HRESULT STDMETHODCALLTYPE Hook_Map(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT sub, D3D11_MAP type, UINT flags,
                                    D3D11_MAPPED_SUBRESOURCE *m)
@@ -290,7 +303,7 @@ void STDMETHODCALLTYPE Hook_UpdateSubresource1(ID3D11DeviceContext1 *ctx, ID3D11
     if (CbWatchOn() && !g_shuttingDown && sub == 0 && src && CbWatched(r) && !InVu()) {
         VuScope scope;
         HookCpu cpu;
-        OnCbUpdate(ctx, r, box, src, flags ? 2 : 1);
+        OnCbUpdate(ctx, r, box, src, (flags & D3D11_COPY_DISCARD) ? 3 : (flags ? 2 : 1));
     }
     g_oUpdateSubresource1[V](ctx, r, sub, box, src, rowPitch, depthPitch, flags);
 }
