@@ -145,7 +145,9 @@ UINT Place(float t, UINT origin, UINT pic, UINT size)
     return (UINT)(c < lo ? lo : (c > hi ? hi : c));
 }
 
-void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int side)
+// eyeDraw: the draw it is taken at shows that eye (its viewport says so), so the compositor's record read at it is
+// that eye's frame. Not so where a texture holding both eyes is taken by its slices at a draw that doesn't tell.
+void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int side, bool eyeDraw)
 {
     if (g_round.eyes & (1u << eye)) return;
     ID3D11Texture2D *proxy = ts->proxy.Get();
@@ -178,7 +180,7 @@ void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int si
     e.picH = geo.outH;
     e.side = side;
     e.shown = g_shownCount[eye];
-    if (side >= 0) {   // SteamVR's own record of the frame this draw shows: the eye's pose the game rendered it with
+    if (eyeDraw) {   // SteamVR's own record of the frame this draw shows: the eye's pose the game rendered it with
         Ref<ID3D11DeviceContext1> ctx1;
         ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)ctx1.Put());
         CompPose cp;
@@ -255,10 +257,10 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         g_round.shownUs = us < 0 ? 0 : (int32_t)(us > 2000000000 ? 2000000000 : us) + 1;
     }
     if (both && side < 0) {
-        TakeEye(ctx, ts, 0, 0, 0);
-        TakeEye(ctx, ts, 1, 1, 1);
+        TakeEye(ctx, ts, 0, 0, 0, false);
+        TakeEye(ctx, ts, 1, 1, 1, false);
     } else {
-        TakeEye(ctx, ts, eye, both ? (UINT)eye : 0u, side);
+        TakeEye(ctx, ts, eye, both ? (UINT)eye : 0u, side, side >= 0);
     }
     if (g_round.eyes == 3) Publish();
 }
