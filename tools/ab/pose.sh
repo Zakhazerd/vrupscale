@@ -7,7 +7,7 @@
 #   TURN=0.5 (degrees per frame), PARALLAX=0.3 (cm per frame sideways), STICK=0 (degrees per frame turned
 #   with the stick), MEASURE=1 (centred part measured), POSES=0 (1: the head poses go to the DLL),
 #   POSE_LAG=0 (1: one frame late), POSE_RACE=0 (each frame's pose a frame late with this chance),
-#   CB= (map, update, offset, copy or ring: SteamVR's distortion shader's constant buffers at the eye draws, for
+#   CB= (map, update, offset, copy, ring or hidden (cb2 copied from a buffer written past the DLL): SteamVR's distortion shader's constant buffers at the eye draws, for
 #   [temporal] poseSource; CB_FALLBACK=1 its table's index stale, CB_TRANSPOSE=1 its matrices transposed),
 #   WINDOW=1 (SteamVR's VR View first: both eyes over a window before the eye draws), NODEPTH=all|edge|toggle
 #   (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15);

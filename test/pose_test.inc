@@ -40,7 +40,7 @@
 // VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could.
 // VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
 // mask), or frames 8 to 15 (the avatar shader toggled off and on).
-// SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset|copy|ring writes the distortion
+// SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset|copy|ring|hidden writes the distortion
 // shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
 // how each way writes them), VRUPSCALE_TEST_CB_FALLBACK=1 makes the table's index stale (the shader's fallback entry is the
 // right one), VRUPSCALE_TEST_CB_TRANSPOSE=1 writes the matrices transposed (the reader must refuse them).
@@ -979,7 +979,7 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     }
     {   // [temporal] poseSource: SteamVR's distortion shader's constant buffers at the eye draws (VRUPSCALE_TEST_CB)
         const std::string cbm = EnvStr("VRUPSCALE_TEST_CB");
-        const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 : 0))));
+        const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 : (cbm == "hidden" ? 6 : 0)))));
         g_compFallback = EnvStr("VRUPSCALE_TEST_CB_FALLBACK")[0] == '1';
         g_compTranspose = EnvStr("VRUPSCALE_TEST_CB_TRANSPOSE")[0] == '1';
         if (mode) {

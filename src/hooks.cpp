@@ -250,9 +250,9 @@ void STDMETHODCALLTYPE Hook_ExecuteCommandList(ID3D11DeviceContext *ctx, ID3D11C
 {
     if (g_shuttingDown || InVu()) return g_oExecuteCommandList[V](ctx, cl, restore);
     VuScope scope;
-    { HookCpu cpu; OnBeforeExecuteCommandList(ctx, cl); }
+    { HookCpu cpu; OnBeforeExecuteCommandList(ctx, cl); CompositorReadback(ctx, false); }
     g_oExecuteCommandList[V](ctx, cl, restore);
-    { HookCpu cpu; OnAfterExecuteCommandList(ctx, restore != FALSE); }
+    { HookCpu cpu; OnAfterExecuteCommandList(ctx, restore != FALSE); CompositorReadback(ctx, true); }
 }
 
 // The compositor's pose reader ([temporal] poseSource, compositor.cpp): a copy of what SteamVR writes into the constant
@@ -933,3 +933,11 @@ void FormatHookVariantHits(char *out, size_t n)
 }
 
 } // namespace vu
+
+// Test hook (the pose scene's CB=hidden): while on, the calling thread's D3D11 calls pass the detours unseen, as calls made
+// from inside vrupscale do. The harness writes a buffer this way that SteamVR's would be written past them, as cb2's source
+// was in the headset (2026-12-03). Nothing calls it in normal operation.
+extern "C" __declspec(dllexport) void VrUpscaleDebugHidden(int on)
+{
+    if (vu::g_tls != TLS_OUT_OF_INDEXES) TlsSetValue(vu::g_tls, on ? (void *)1 : nullptr);
+}

@@ -114,6 +114,8 @@ void Drop(int i)
         if (g_sh[k].fedBy == i) g_sh[k].fedBy = -1;
 }
 
+void RbStop();   // (the GPU readback, below)
+
 void ReleaseAll()
 {
     AcquireSRWLockExclusive(&g_shLock);
@@ -123,6 +125,7 @@ void ReleaseAll()
     ReleaseSRWLockExclusive(&g_shLock);
     InterlockedExchange(&g_goodEver, 0);
     InterlockedExchange(&g_failEver, 0);
+    RbStop();
 }
 
 // Which constants of a copy hold what was last written: [at, at + n) now does (k: the constants it covers whole, and the
@@ -291,6 +294,158 @@ uint32_t U32(const uint8_t *p, UINT off)
     return v;
 }
 
+// ---- the GPU readback of cb2's source (a diagnostic, 2026-12-03) ----------------------------------------------------------
+// In the headset cb2 was copied at every refresh, on a deferred context, from a 2800 B default constant buffer that no hooked
+// call wrote, so nothing of it could be read. Once the reader has failed that way (said after 150 draws), for a minute: around
+// each command list the compositor executes on its immediate context (at most one every 4 ms), the buffer copied into cb2 is
+// copied on the GPU into a staging buffer of our own before the list and after it, and cb2 after it; they are read back once
+// the GPU is done with them (Map with DO_NOT_WAIT: never waiting), and once a second the log says whether they change and
+// what they decode to. Our copies read SteamVR's buffers; nothing of SteamVR's is written.
+constexpr int kRb = 16;
+struct RbSlot {
+    ID3D11Buffer *st[3];   // the source before the command list, the source after it, cb2 after it (staging, ours)
+    bool busy;             // copies issued, not read back yet
+    uint32_t seq;
+    LONGLONG issued;
+};
+struct RbAgg {
+    int n, changedBetween, changedWithin, cb2Same, valid, badIndex, shownChanges;
+    double delaySum, delayMax;
+    uint32_t index, frame, vsync, predicted;
+    float pos[3];
+};
+SRWLOCK g_rbLock = SRWLOCK_INIT;
+volatile LONG g_rbOn = 0;
+ID3D11Buffer *g_rbSrc = nullptr, *g_rbCb2 = nullptr;   // held while on
+RbSlot g_rb[kRb];
+int g_rbOpen = -1;                                       // the slot whose "before" copy is issued, waiting for its others
+uint32_t g_rbSeq = 0;
+LONGLONG g_rbStart = 0, g_rbLastIssue = 0, g_rbLastLog = 0;
+RbAgg g_rbAgg;
+bool g_rbHavePrev = false, g_rbFirstSaid = false;
+uint64_t g_rbPrevHash = 0;
+uint32_t g_rbPrevFrame = 0;
+
+uint64_t Fnv(const uint8_t *p, size_t n)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+void RbStopLocked()   // (caller holds g_rbLock)
+{
+    for (auto &s : g_rb) {
+        for (auto &b : s.st)
+            if (b) DeferRelease(b), b = nullptr;
+        s.busy = false;
+    }
+    if (g_rbSrc) DeferRelease(g_rbSrc), g_rbSrc = nullptr;
+    if (g_rbCb2) DeferRelease(g_rbCb2), g_rbCb2 = nullptr;
+    g_rbOpen = -1;
+    InterlockedExchange(&g_rbOn, 0);
+}
+
+void RbStop()
+{
+    AcquireSRWLockExclusive(&g_rbLock);
+    RbStopLocked();
+    ReleaseSRWLockExclusive(&g_rbLock);
+}
+
+void RbStart(ID3D11Buffer *cb2, ID3D11Buffer *src)
+{
+    if (!cb2 || !src) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    AcquireSRWLockExclusive(&g_rbLock);
+    if (!g_rbOn) {
+        RbStopLocked();
+        g_rbSrc = src;
+        g_rbSrc->AddRef();
+        g_rbCb2 = cb2;
+        g_rbCb2->AddRef();
+        g_rbStart = g_rbLastLog = now.QuadPart;
+        g_rbLastIssue = 0;
+        memset(&g_rbAgg, 0, sizeof(g_rbAgg));
+        g_rbHavePrev = g_rbFirstSaid = false;
+        InterlockedExchange(&g_rbOn, 1);
+        LOGI("compositor poses: for a minute, cb2 and the buffer copied into it are read back from the GPU around each command "
+             "list (a diagnostic: does it hold the frames' poses, and does it change)");
+    }
+    ReleaseSRWLockExclusive(&g_rbLock);
+}
+
+// Entry k of a table read back: its ids (nFrameId, nVsyncId, nPredictedVsyncId), eye 0's position; true if both eyes'
+// matRendered0 are rigid and matInvRendered0 their inverses
+bool RbEntry(const uint8_t *b, uint32_t k, uint32_t ids[3], float pos[3])
+{
+    const UINT e = 16 + 928 * k;
+    for (int i = 0; i < 3; ++i) ids[i] = U32(b, e + 4 * i);
+    bool ok = true;
+    for (int eye = 0; eye < 2; ++eye) {
+        const UINT o = e + 32 + 448 * eye;
+        float m[16], inv[16], r[12];
+        memcpy(m, b + o + 128, 64);
+        memcpy(inv, b + o + 256, 64);
+        if (eye == 0) memcpy(pos, m + 12, 12);
+        double err = 0, worst = 0;
+        if (!Rigid(m, r, &err)) ok = false;
+        for (int i = 0; i < 4; ++i)   // m inv = I (v' = v M)
+            for (int j = 0; j < 4; ++j) {
+                double s = 0;
+                for (int t = 0; t < 4; ++t) s += (double)m[i * 4 + t] * inv[t * 4 + j];
+                worst = fmax(worst, fabs(s - (i == j ? 1.0 : 0.0)));
+            }
+        if (!(worst < 1e-2)) ok = false;
+    }
+    return ok;
+}
+
+// One read back: the source before and after a command list, cb2 after it (caller holds g_rbLock)
+void RbNote(const uint8_t *pre, const uint8_t *post, const uint8_t *cb2, double delayMs)
+{
+    RbAgg &a = g_rbAgg;
+    const uint64_t hPre = Fnv(pre, kCb2Need), hPost = Fnv(post, kCb2Need);
+    a.n++;
+    a.delaySum += delayMs;
+    a.delayMax = fmax(a.delayMax, delayMs);
+    if (g_rbHavePrev && hPost != g_rbPrevHash) a.changedBetween++;
+    if (hPre != hPost) a.changedWithin++;
+    if (memcmp(post, cb2, kCb2Need) == 0) a.cb2Same++;
+    const uint32_t index = U32(post, 0);
+    if (index <= 2) {
+        uint32_t ids[3] = {};
+        float pos[3] = {};
+        if (RbEntry(post, index, ids, pos)) a.valid++;
+        if (g_rbHavePrev && ids[0] != g_rbPrevFrame) a.shownChanges++;
+        a.index = index;
+        a.frame = ids[0];
+        a.vsync = ids[1];
+        a.predicted = ids[2];
+        memcpy(a.pos, pos, sizeof(pos));
+        g_rbPrevFrame = ids[0];
+    } else {
+        a.badIndex++;
+    }
+    g_rbPrevHash = hPost;
+    g_rbHavePrev = true;
+    if (!g_rbFirstSaid) {   // the first one in full: every entry, and the bytes it starts with
+        g_rbFirstSaid = true;
+        char hex[3 * 48 + 1] = "", ent[400] = "";
+        for (int i = 0; i < 48; ++i) snprintf(hex + 3 * i, 4, "%02x ", post[i]);
+        int len = 0;
+        for (uint32_t k = 0; k < 3 && len < (int)sizeof(ent); ++k) {
+            uint32_t id[3] = {};
+            float p[3] = {};
+            const bool ok = RbEntry(post, k, id, p);
+            len += snprintf(ent + len, sizeof(ent) - len, "%s[%u] frame %u, vsync %u, predicted %u, %s, eye 0 at %.3f %.3f %.3f",
+                            k ? "; " : "", k, id[0], id[1], id[2], ok ? "rigid" : "not rigid", p[0], p[1], p[2]);
+        }
+        LOGI("compositor poses:   read back first: index %u; %s; it starts %s", index, ent, hex);
+    }
+}
+
 enum Reason { kNoBuffers = 0, kNotWritten, kCopied, kIndex, kEye, kRendered, kInverse, kProj, kProjApp, kCurrent, kFarApart };
 
 // What the draw's shader reads, from the three shadows through the windows it bound (caller holds g_shLock). False (and
@@ -323,6 +478,10 @@ bool Decode(int s0, int s1, int s2, int s3, const UINT *first, const UINT *num, 
                      UsageName(s.desc.Usage), s.desc.CPUAccessFlags, s.desc.BindFlags, by, CtxText(s.ctxKinds | ((s.copyKinds >> 2) & 3)));
                 LogCopies(sl[k], name);
             }
+            // cb2 copied from a buffer nothing is seen writing: read both back from the GPU for a while (a diagnostic)
+            if (why == kCopied && !c2 && s2 >= 0 && g_sh[s2].fedBy >= 0 && g_sh[s2].desc.ByteWidth == kCb2Need &&
+                g_sh[g_sh[s2].fedBy].desc.ByteWidth == kCb2Need)
+                RbStart(g_sh[s2].buf, g_sh[g_sh[s2].fedBy].buf);
         }
         return false;
     }
@@ -567,6 +726,109 @@ void CbNoteCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, UINT dstX, ID3D11
 // ---- at the draws, and the render thread's tick ---------------------------------------------------
 
 bool CompositorReaderWanted() { return g_wanted != 0; }
+
+// hooks.cpp's ExecuteCommandList detour, before (after = false) and after the command list runs: the GPU readback of cb2's
+// source while it is on (see RbStart)
+void CompositorReadback(ID3D11DeviceContext *ctx, bool after)
+{
+    if (!g_rbOn || !ctx || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    AcquireSRWLockExclusive(&g_rbLock);
+    if (!g_rbOn || !g_rbSrc || !g_rbCb2) {
+        ReleaseSRWLockExclusive(&g_rbLock);
+        return;
+    }
+    if (now.QuadPart - g_rbStart > 60 * f.QuadPart) {
+        RbStopLocked();
+        ReleaseSRWLockExclusive(&g_rbLock);
+        LOGI("compositor poses: the read back from the GPU (a diagnostic) is done");
+        return;
+    }
+    ID3D11Device *dc = nullptr, *ds = nullptr;   // (only on the buffers' own device)
+    ctx->GetDevice(&dc);
+    g_rbSrc->GetDevice(&ds);
+    const bool same = dc && dc == ds;
+    if (!same || !g_rb[0].st[0]) {
+        bool ok = same;
+        for (int i = 0; i < kRb && ok; ++i)   // the staging buffers, on first use
+            for (int k = 0; k < 3 && ok; ++k) {
+                D3D11_BUFFER_DESC d = {};
+                (k < 2 ? g_rbSrc : g_rbCb2)->GetDesc(&d);
+                D3D11_BUFFER_DESC sd = { d.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+                ok = SUCCEEDED(dc->CreateBuffer(&sd, nullptr, &g_rb[i].st[k]));
+            }
+        if (same && !ok) {
+            RbStopLocked();
+            LOGI("compositor poses: no staging buffers for the read back from the GPU");
+        }
+        if (!ok) {
+            if (dc) dc->Release();
+            if (ds) ds->Release();
+            ReleaseSRWLockExclusive(&g_rbLock);
+            return;
+        }
+    }
+    if (dc) dc->Release();
+    if (ds) ds->Release();
+    if (!after) {   // before the command list: the source, at most every 4 ms
+        if (g_rbOpen < 0 && now.QuadPart - g_rbLastIssue >= f.QuadPart / 250) {
+            for (int i = 0; i < kRb && g_rbOpen < 0; ++i)
+                if (!g_rb[i].busy) g_rbOpen = i;
+            if (g_rbOpen >= 0) ctx->CopyResource(g_rb[g_rbOpen].st[0], g_rbSrc);
+        }
+    } else if (g_rbOpen >= 0) {   // after it: the source and cb2
+        RbSlot &s = g_rb[g_rbOpen];
+        ctx->CopyResource(s.st[1], g_rbSrc);
+        ctx->CopyResource(s.st[2], g_rbCb2);
+        s.busy = true;
+        s.seq = ++g_rbSeq;
+        s.issued = now.QuadPart;
+        g_rbOpen = -1;
+        g_rbLastIssue = now.QuadPart;
+    }
+    for (;;) {   // what the GPU has done, oldest first, never waiting
+        int o = -1;
+        for (int i = 0; i < kRb; ++i)
+            if (g_rb[i].busy && (o < 0 || g_rb[i].seq < g_rb[o].seq)) o = i;
+        if (o < 0) break;
+        RbSlot &s = g_rb[o];
+        D3D11_MAPPED_SUBRESOURCE mp[3] = {};
+        int mapped = 0;
+        HRESULT hr = S_OK;
+        for (; mapped < 3; ++mapped)
+            if (FAILED(hr = ctx->Map(s.st[mapped], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp[mapped]))) break;
+        if (mapped < 3) {
+            for (int k = 0; k < mapped; ++k) ctx->Unmap(s.st[k], 0);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) break;
+            s.busy = false;   // (another failure: dropped)
+            continue;
+        }
+        static uint8_t b[3][kCb2Need];   // (under g_rbLock)
+        for (int k = 0; k < 3; ++k) {
+            memcpy(b[k], mp[k].pData, kCb2Need);
+            ctx->Unmap(s.st[k], 0);
+        }
+        s.busy = false;
+        RbNote(b[0], b[1], b[2], double(now.QuadPart - s.issued) * 1000.0 / double(f.QuadPart));
+    }
+    if (now.QuadPart - g_rbLastLog >= f.QuadPart) {   // once a second, what was read back
+        const RbAgg &a = g_rbAgg;
+        if (a.n)
+            LOGI("compositor poses:   read back %d times (%.1f ms after the copies, at most %.1f): the source changed %d times between "
+                 "them and %d times while a command list ran; cb2 after it = the source %d times; the entry shown (index %u): frame %u, "
+                 "vsync %u, predicted %u, a new frame %d times; rigid with its inverse %d times (index out of range %d); eye 0 at %.3f "
+                 "%.3f %.3f",
+                 a.n, a.delaySum / a.n, a.delayMax, a.changedBetween, a.changedWithin, a.cb2Same, a.index, a.frame, a.vsync,
+                 a.predicted, a.shownChanges, a.valid, a.badIndex, a.pos[0], a.pos[1], a.pos[2]);
+        else
+            LOGI("compositor poses:   nothing read back from the GPU in the last second");
+        memset(&g_rbAgg, 0, sizeof(g_rbAgg));
+        g_rbLastLog = now.QuadPart;
+    }
+    ReleaseSRWLockExclusive(&g_rbLock);
+}
 
 bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, int side, CompPose &out)
 {

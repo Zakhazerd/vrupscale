@@ -349,7 +349,8 @@ static bool g_compFallback = false, g_compTranspose = false;
 static uint8_t g_compTable[2800];     // cb2: kept from draw to draw, as SteamVR's
 static uint32_t g_compVsync = 100;
 static ID3D11Buffer *g_compBuf[4] = {};
-static ID3D11Buffer *g_compUp[4] = {};   // "copy": each buffer's upload buffer; "ring": [1] the one for all three
+static ID3D11Buffer *g_compUp[4] = {};   // "copy" and "hidden": each buffer's upload buffer; "ring": [1] the one for all three
+static void (*g_compHidden)(int) = nullptr;   // the DLL's VrUpscaleDebugHidden ("hidden": cb2's upload written past its detours)
 static uint32_t g_compRing = 0;
 static ID3D11Buffer *g_compCb1 = nullptr;   // cb1 (every mode but 3, written directly; mode 3 has it in its one buffer)
 static double g_compPlane = 0.0;            // VRUPSCALE_TEST_CB_PLANE (m; 0: turning only)
@@ -372,8 +373,10 @@ static bool CompInit(Gfx &g, int mode)
         D3D11_BUFFER_DESC d = { sizes[k], mode == 1 ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER,
                                 mode == 1 ? (UINT)D3D11_CPU_ACCESS_WRITE : 0u, 0, 0 };
         if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compBuf[k]))) return false;
-        if (mode == 4) {   // its upload buffer
-            D3D11_BUFFER_DESC u = { sizes[k], D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+        if (mode == 4 || mode == 6) {   // its upload buffer ("hidden": cb2's a default one, as SteamVR's in the headset)
+            const bool hid = mode == 6 && k == 2;
+            D3D11_BUFFER_DESC u = { sizes[k], hid ? D3D11_USAGE_DEFAULT : D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER,
+                                    hid ? 0u : (UINT)D3D11_CPU_ACCESS_WRITE, 0, 0 };
             if (FAILED(g.dev->CreateBuffer(&u, nullptr, &g_compUp[k]))) return false;
         }
     }
@@ -525,6 +528,14 @@ static void CompBind(Gfx &g, int eye)
         Write(g_compUp[3], cb3, sizeof(cb3), 0);
         for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
         rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);   // (cb1 directly: only depthWarp reads it)
+    } else if (g_compMode == 6) {   // as "copy", but cb2's upload buffer is a default one written where the DLL doesn't see it
+        Write(g_compUp[0], cb0, sizeof(cb0), 0);
+        Write(g_compUp[3], cb3, sizeof(cb3), 0);
+        if (g_compHidden) g_compHidden(1);
+        rc->UpdateSubresource(g_compUp[2], 0, nullptr, g_compTable, 0, 0);
+        if (g_compHidden) g_compHidden(0);
+        for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
+        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     } else if (g_compMode == 5) {   // all three into the next place of the one upload buffer, then copies from there
         const UINT o = (g_compRing++ % 3) * 4096, at[4] = { 0, 0, 512, 3328 }, len[4] = { 304, 0, 2800, 400 };
         std::vector<uint8_t> all(4096, 0);
@@ -927,6 +938,7 @@ static void LoadDebugExports()
 {
     HMODULE dxgi = GetModuleHandleA("dxgi.dll");
     g_hotkey = (PFN_Hotkey)GetProcAddress(dxgi, "VrUpscaleDebugHotkey");
+    g_compHidden = (void (*)(int))GetProcAddress(dxgi, "VrUpscaleDebugHidden");
     g_debugStream = (PFN_DebugStream)GetProcAddress(dxgi, "VrUpscaleDebugStream");
     g_debugFlow = (PFN_DebugFlow)GetProcAddress(dxgi, "VrUpscaleDebugFlow");
     g_forceFlow = (PFN_ForceFlow)GetProcAddress(dxgi, "VrUpscaleDebugForceFlow");

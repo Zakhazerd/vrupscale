@@ -253,6 +253,9 @@ void OnCbUpdate(ID3D11DeviceContext *ctx, ID3D11Resource *r, const D3D11_BOX *bo
                                                                                                                   // 3 with D3D11_COPY_DISCARD
 // A GPU copy into a watched buffer (CopyResource: whole; CopySubresourceRegion(1): src's bytes in box, or all, to dstX)
 void CbNoteCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, UINT dstX, ID3D11Resource *src, const D3D11_BOX *box, bool whole);
+// The ExecuteCommandList detour, before (after = false) and after the list: the GPU readback of cb2's source, a diagnostic that
+// runs for a minute once the reader has failed for want of it (compositor.cpp)
+void CompositorReadback(ID3D11DeviceContext *ctx, bool after);
 
 // Original (trampoline) functions, filled in by hooks.cpp
 typedef void (STDMETHODCALLTYPE *PFN_SetSRVs)(ID3D11DeviceContext *, UINT, UINT, ID3D11ShaderResourceView *const *);
