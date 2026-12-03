@@ -7,6 +7,18 @@
 // can tell how far away a text is from where it sits in each. One CopySubresourceRegion per eye and
 // capture is all that happens here: nothing is read back, and the picture the compositor shows is not
 // touched.
+//
+// Which game frame a capture shows, and the pose the game rendered it with (the app places the texts
+// it reads with that pose). Two ways:
+//   - SteamVR's own record of the frame, which its distortion shader reads at the very draw the
+//     picture is taken at (compositor.cpp, CompositorPoseAtDraw): the eye's pose goes out with the
+//     picture (VuCaptureEye::pose). The buffers are watched while Translation is on, also when
+//     [temporal] headModel isn't pose. A draw's buffers are known from the first read on, and what
+//     SteamVR writes into them from then on: the first eye of the first capture has no pose.
+//   - Where that can't be read: a game hands the compositor another texture with every frame, so
+//     each eye's frames are counted by the changes of the texture drawn for it. A capture carries the
+//     count (VuCaptureEye::shown) and how long that frame had been on show (VuCapture::shownUs), and
+//     the app finds SteamVR's record of that frame by them (app/trcore.h, FramePoses).
 #include "internal.h"
 #include "control_shared.h"
 
@@ -33,12 +45,18 @@ LONGLONG g_openQpc = 0;        // when it was started
 LONGLONG g_lastQpc = 0;        // ... the same, kept once it is done (0: none since Translate went on)
 uint32_t g_rounds = 0;
 bool g_loggedOn = false, g_loggedFail = false, g_loggedIdle = false;
+int g_loggedPose = 0;          // what the log has said of the frames' poses: 1 read, 2 not read
+uint32_t g_poseless = 0;       // captures in a row without a pose from the compositor
 // Which eye the compositor draws first in a frame: the one that follows the longer pause. A capture
 // starts with that eye, so that its two eyes are of one frame.
 LONGLONG g_drawQpc[2] = {};    // each eye's last draw
 LONGLONG g_pause[2] = {};      // how long after the other eye's last draw each eye's turn started
 int g_firstEye = 0;
 LONGLONG g_sinceQpc = 0;       // the first draw since Translation was switched on
+// the game frame each eye shows: the texture last drawn for it, since when, and how many there have been
+const TexState *g_shownTex[2] = {};
+LONGLONG g_shownQpc[2] = {};
+uint32_t g_shownCount[2] = {};
 
 void DropEye(EyeTex &e) { e = EyeTex(); }
 
@@ -86,7 +104,21 @@ ID3D11Texture2D *EnsureEye(int i, ID3D11Device *dev, UINT w, UINT h, DXGI_FORMAT
 void Publish()
 {
     g_open = false;
-    if (g_round.eyes) ControlPublishCapture(g_round);
+    if (!g_round.eyes) return;
+    // (said once each way: whether the pictures carry their frame's pose)
+    const VuCaptureEye *posed = (g_round.eyes & 1) && g_round.eye[0].poseValid ? &g_round.eye[0] :
+                                ((g_round.eyes & 2) && g_round.eye[1].poseValid ? &g_round.eye[1] : nullptr);
+    g_poseless = posed ? 0 : g_poseless + 1;
+    if (posed && g_loggedPose != 1) {
+        g_loggedPose = 1;
+        LOGI("translate: the pictures carry the pose their frame was rendered with, from the compositor's own record "
+             "(capture %u: SteamVR's frame %u)", g_round.round, posed->poseFrame);
+    } else if (!posed && g_poseless == 12 && g_loggedPose != 2) {
+        g_loggedPose = 2;
+        LOGI("translate: the compositor's record of the frames isn't read (the 'compositor poses' lines say why): the app "
+             "finds each picture's pose among SteamVR's frame records itself");
+    }
+    ControlPublishCapture(g_round);
 }
 
 // Straight ahead in an eye's picture (0..1 from the top left), from the projection SteamVR reports
@@ -113,7 +145,9 @@ UINT Place(float t, UINT origin, UINT pic, UINT size)
     return (UINT)(c < lo ? lo : (c > hi ? hi : c));
 }
 
-void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int side)
+// eyeDraw: the draw it is taken at shows that eye (its viewport says so), so the compositor's record read at it is
+// that eye's frame. Not so where a texture holding both eyes is taken by its slices at a draw that doesn't tell.
+void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int side, bool eyeDraw)
 {
     if (g_round.eyes & (1u << eye)) return;
     ID3D11Texture2D *proxy = ts->proxy.Get();
@@ -145,6 +179,17 @@ void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int si
     e.picW = geo.outW;
     e.picH = geo.outH;
     e.side = side;
+    e.shown = g_shownCount[eye];
+    if (eyeDraw) {   // SteamVR's own record of the frame this draw shows: the eye's pose the game rendered it with
+        Ref<ID3D11DeviceContext1> ctx1;
+        ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)ctx1.Put());
+        CompPose cp;
+        if (CompositorPoseAtDraw(ctx, ctx1.Get(), side, cp) && cp.valid) {
+            e.poseValid = 1;
+            e.poseFrame = cp.frameId;
+            memcpy(e.pose, cp.render, sizeof(e.pose));
+        }
+    }
     g_round.eyes |= 1u << eye;
     if (live) g_round.gazeLive = 1;
 }
@@ -158,6 +203,12 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
     const bool both = ts->src.ArraySize == 2;   // an array of the two eyes
     if (!g_sinceQpc) g_sinceQpc = now;
     const int eye = side == 1 ? 1 : 0;
+    for (int e = 0; e < 2; ++e) {   // another texture than the last one drawn for the eye: the game's next frame
+        if (!(side >= 0 ? e == eye : both) || g_shownTex[e] == ts) continue;
+        g_shownTex[e] = ts;
+        g_shownQpc[e] = now;
+        if (!++g_shownCount[e]) g_shownCount[e] = 1;
+    }
     const LONGLONG firstSeen = g_drawQpc[g_firstEye];   // the first eye's last draw before this one
     if (side >= 0) {
         if (g_drawQpc[1 - eye] > g_drawQpc[eye]) {   // the other eye was drawn since: this eye's turn starts
@@ -200,12 +251,16 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         g_round = VuCapture();
         g_round.round = ++g_rounds;
         g_round.qpc = now;
+        // how long the frame it shows had been on show (of the eye it starts with)
+        const int e = both && side < 0 ? 0 : eye;
+        const LONGLONG us = g_shownQpc[e] ? (now - g_shownQpc[e]) * 1000000 / f : -1;
+        g_round.shownUs = us < 0 ? 0 : (int32_t)(us > 2000000000 ? 2000000000 : us) + 1;
     }
     if (both && side < 0) {
-        TakeEye(ctx, ts, 0, 0, 0);
-        TakeEye(ctx, ts, 1, 1, 1);
+        TakeEye(ctx, ts, 0, 0, 0, false);
+        TakeEye(ctx, ts, 1, 1, 1, false);
     } else {
-        TakeEye(ctx, ts, eye, both ? (UINT)eye : 0u, side);
+        TakeEye(ctx, ts, eye, both ? (UINT)eye : 0u, side, side >= 0);
     }
     if (g_round.eyes == 3) Publish();
 }
@@ -219,9 +274,12 @@ void CaptureTick(LONGLONG now)
         DropEye(g_eye[1]);
         g_lastQpc = 0;
         g_drawQpc[0] = g_drawQpc[1] = g_pause[0] = g_pause[1] = g_sinceQpc = 0;
+        g_shownTex[0] = g_shownTex[1] = nullptr;   // (the counts go on: the app tells a new count from an old one by its going back)
         g_firstEye = 0;
         if (g_loggedOn) LOGI("translate: off");
         g_loggedOn = g_loggedFail = g_loggedIdle = false;
+        g_loggedPose = 0;
+        g_poseless = 0;
         VuCapture none = {};
         none.round = ++g_rounds;   // (tells the app the textures are gone)
         ControlPublishCapture(none);

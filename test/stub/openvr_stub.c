@@ -132,8 +132,30 @@ static bool __stdcall PollNextEvent(void *ev, uint32_t size)
 static void __stdcall AcknowledgeQuit(void) { Log("AcknowledgeQuit_Exiting"); }
 // The eyes and the head, for the app's translation labels: the eyes 64 mm apart; the head at
 // STUB_HEAD ("x y z yaw": metres and degrees turned to the left; default 0 1.6 0 0), standing space.
+// STUB_SWING ("degrees ms") swings it that far to each side, once to and fro in that time, by the
+// clock (GetTickCount), so that a scene drawn by another program can swing with it (test/text_scene.inc).
+// STUB_RAW ("x y z yaw"): the raw tracking space is another than the standing one: a pose in it is that
+// matrix (as the head's) times the pose in the standing space. Without it the two are one.
 typedef struct { float m[3][4]; } Mat34;
 typedef struct { Mat34 m; float v[3], w[3]; int result; bool valid, connected; } Pose;
+// The head at a time (ms of GetTickCount); turn: degrees a second on top (GetFrameTiming's STUB_TURN).
+// rate: how fast it turns then, radians a second.
+static Mat34 HeadAt(double ms, double turn, float *rate)
+{
+    char b[128];
+    float x = 0, y = 1.6f, z = 0, yaw = 0, swing = 0, period = 0;
+    if (GetEnvironmentVariableA("STUB_HEAD", b, sizeof(b))) sscanf(b, "%f %f %f %f", &x, &y, &z, &yaw);
+    if (GetEnvironmentVariableA("STUB_SWING", b, sizeof(b))) sscanf(b, "%f %f", &swing, &period);
+    double a = yaw + fmod(turn * ms / 1000.0, 360.0), w = turn;
+    if (period > 0) {
+        a += swing * sin(ms * 6.283185307179586 / period);
+        w += swing * 6283.185307179586 / period * cos(ms * 6.283185307179586 / period);
+    }
+    if (rate) *rate = (float)(w * 0.01745329252);
+    const float c = (float)cos(a * 0.01745329252), s = (float)sin(a * 0.01745329252);
+    Mat34 m = { { { c, 0, s, x }, { 0, 1, 0, y }, { -s, 0, c, z } } };
+    return m;
+}
 static Mat34 __stdcall EyeToHead(int eye)
 {
     Mat34 m = { { { 1, 0, 0, eye ? 0.032f : -0.032f }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } };
@@ -143,23 +165,28 @@ static Mat34 __stdcall EyeToHead(int eye)
 static int g_poses = 0;
 static void __stdcall DevicePoses(int origin, float seconds, Pose *poses, uint32_t count)
 {
-    char b[128];
-    float x = 0, y = 1.6f, z = 0, yaw = 0;
-    if (GetEnvironmentVariableA("STUB_HEAD", b, sizeof(b))) sscanf(b, "%f %f %f %f", &x, &y, &z, &yaw);
     if (g_poses++ < 3) Log("GetDeviceToAbsoluteTrackingPose origin %d seconds %.3f count %u", origin, seconds, count);
     if (!count) return;
     memset(poses, 0, sizeof(Pose) * count);
-    const float c = (float)cos(yaw * 0.01745329252), s = (float)sin(yaw * 0.01745329252);
-    Mat34 m = { { { c, 0, s, x }, { 0, 1, 0, y }, { -s, 0, c, z } } };
-    poses[0].m = m;
+    poses[0].m = HeadAt((double)GetTickCount() + 1000.0 * seconds, 0, &poses[0].w[1]);
+    char b[128];
+    float rx, ry, rz, ryaw;
+    if (origin == 2 && GetEnvironmentVariableA("STUB_RAW", b, sizeof(b)) && sscanf(b, "%f %f %f %f", &rx, &ry, &rz, &ryaw) == 4) {
+        const float c = (float)cos(ryaw * 0.01745329252), s = (float)sin(ryaw * 0.01745329252);
+        const Mat34 h = poses[0].m, r = { { { c, 0, s, rx }, { 0, 1, 0, ry }, { -s, 0, c, rz } } };
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j)
+                poses[0].m.m[i][j] = r.m[i][0] * h.m[0][j] + r.m[i][1] * h.m[1][j] + r.m[i][2] * h.m[2][j] + (j == 3 ? r.m[i][3] : 0);
+    }
     poses[0].result = 200;   // TrackingResult_Running_OK
     poses[0].valid = poses[0].connected = true;
 }
 static void *g_system[48] = { 0, 0, (void *)ProjectionRaw };
 
-// IVRCompositor_029's frame timing, for the app's head poses (app/poses.cpp): the pose the game rendered its newest
-// frame with, a game frame every STUB_FRAME_MS (default 45), the head turning STUB_TURN degrees a second to the left
-// (default 30) at 0 1.6 0; SteamVR's frame index counts 11 ms frames.
+// IVRCompositor_029's frame timing, for the app's head poses (app/poses.cpp) and its translation labels: the pose the
+// game rendered a frame with (the newest, or the one framesAgo before it), a game frame every STUB_FRAME_MS (default
+// 45) by the clock, the head as above and turning STUB_TURN degrees a second to the left on top (default 30);
+// SteamVR's frame index counts 11 ms frames. STUB_RECORDS_LATE=1: a frame's record comes when the next frame starts.
 typedef struct {
     uint32_t size, frameIndex, presents, misPresented, dropped, reprojection;
     double systemSeconds;
@@ -176,15 +203,12 @@ static bool __stdcall GetFrameTiming(FrameTiming *t, uint32_t framesAgo)
         return false;
     }
     const int frameMs = Env("STUB_FRAME_MS", 45), turn = Env("STUB_TURN", 30);
-    const DWORD now = GetTickCount(), game = now / (DWORD)frameMs;
-    const double yaw = fmod((double)turn * (double)game * frameMs / 1000.0, 360.0) * 0.01745329252;
+    const DWORD now = GetTickCount(), game = now / (DWORD)frameMs - framesAgo - (DWORD)Env("STUB_RECORDS_LATE", 0);
     memset(t, 0, sizeof(*t));
     t->size = sizeof(*t);
-    t->frameIndex = now / 11;
+    t->frameIndex = (uint32_t)((double)game * frameMs / 11.0);
     t->presents = 1;
-    const float c = (float)cos(yaw), s = (float)sin(yaw);
-    Mat34 m = { { { c, 0, s, 0 }, { 0, 1, 0, 1.6f }, { -s, 0, c, 0 } } };
-    t->hmd.m = m;
+    t->hmd.m = HeadAt((double)game * frameMs, turn, NULL);
     t->hmd.result = 200;
     t->hmd.valid = t->hmd.connected = true;
     if (g_timings++ < 3) Log("GetFrameTiming ago %u -> frame %u, game frame %lu", framesAgo, t->frameIndex, (unsigned long)game);
