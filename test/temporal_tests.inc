@@ -325,9 +325,13 @@ static void EnsureEyeTarget(Gfx &g, EyeTarget &t, int w, int h)
 // ---------------------------------------------------------------------------------------------
 // [temporal] poseSource: SteamVR's distortion shader's constant buffers (their layout: src/compositor.cpp), filled with the
 // scene's true poses and bound to the vertex shader at the eye draws (DrawEye), so that the DLL's reader can be tested.
-// VRUPSCALE_TEST_CB: 1 "map" dynamic buffers written by Map(WRITE_DISCARD) on the context the draws are recorded on (what
-// SteamVR most likely does), 2 "update" default buffers written by UpdateSubresource, 3 "offset" one dynamic buffer holding
-// all three, bound with VSSetConstantBuffers1's windows. VRUPSCALE_TEST_CB_FALLBACK=1: the table's index points at a stale
+// VRUPSCALE_TEST_CB: 1 "map" dynamic buffers written by Map(WRITE_DISCARD) on the context the draws are recorded on,
+// 2 "update" default buffers written by UpdateSubresource, 3 "offset" one dynamic buffer holding all three, bound with
+// VSSetConstantBuffers1's windows, 4 "copy" default buffers filled by CopyResource from dynamic buffers of their size
+// written by Map(WRITE_DISCARD), 5 "ring" default buffers filled by CopySubresourceRegion from one 12 KB dynamic buffer that
+// holds all three, at the next of its three places with every eye draw (the copies too on the recording context). SteamVR
+// fills at least one of its buffers by a GPU copy (the headset, 2026-12-02); how is not known yet.
+// VRUPSCALE_TEST_CB_FALLBACK=1: the table's index points at a stale
 // entry (its predicted vsync isn't the target) and the fallback at the right one, as when SteamVR's choice falls back.
 // VRUPSCALE_TEST_CB_TRANSPOSE=1: every matrix written transposed (the other convention), which the reader must refuse.
 struct CompEye {
@@ -343,8 +347,15 @@ static bool g_compFallback = false, g_compTranspose = false;
 static uint8_t g_compTable[2800];     // cb2: kept from draw to draw, as SteamVR's
 static uint32_t g_compVsync = 100;
 static ID3D11Buffer *g_compBuf[4] = {};
+static ID3D11Buffer *g_compUp[4] = {};   // "copy": each buffer's upload buffer; "ring": [1] the one for all three
+static uint32_t g_compRing = 0;
 
-static void CompRelease() { for (auto &b : g_compBuf) SafeRelease(b); g_compMode = 0; }
+static void CompRelease()
+{
+    for (auto &b : g_compBuf) SafeRelease(b);
+    for (auto &b : g_compUp) SafeRelease(b);
+    g_compMode = 0;
+}
 
 static bool CompInit(Gfx &g, int mode)
 {
@@ -356,10 +367,19 @@ static bool CompInit(Gfx &g, int mode)
         D3D11_BUFFER_DESC d = { sizes[k], mode == 1 ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER,
                                 mode == 1 ? (UINT)D3D11_CPU_ACCESS_WRITE : 0u, 0, 0 };
         if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compBuf[k]))) return false;
+        if (mode == 4) {   // its upload buffer
+            D3D11_BUFFER_DESC u = { sizes[k], D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+            if (FAILED(g.dev->CreateBuffer(&u, nullptr, &g_compUp[k]))) return false;
+        }
     }
     if (mode == 3) {   // one buffer: cb0 at constant 0 (32 constants), cb2 at 32 (176), cb3 at 208 (32)
         D3D11_BUFFER_DESC d = { 4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
         if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compBuf[1]))) return false;
+    }
+    if (mode == 5) {   // one upload buffer for all three, in three places of 4096 bytes taken in turn
+        D3D11_BUFFER_DESC u = { 3 * 4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+        if (FAILED(g.dev->CreateBuffer(&u, nullptr, &g_compUp[1]))) return false;
+        g_compRing = 0;
     }
     g_compMode = mode;
     return true;
@@ -449,6 +469,22 @@ static void CompBind(Gfx &g, int eye)
         rc->UpdateSubresource(g_compBuf[0], 0, nullptr, cb0, 0, 0);
         rc->UpdateSubresource(g_compBuf[2], 0, nullptr, g_compTable, 0, 0);
         rc->UpdateSubresource(g_compBuf[3], 0, nullptr, cb3, 0, 0);
+    } else if (g_compMode == 4) {   // the upload buffers, then a GPU copy of each into the buffer the draw binds
+        Write(g_compUp[0], cb0, sizeof(cb0), 0);
+        Write(g_compUp[2], g_compTable, sizeof(g_compTable), 0);
+        Write(g_compUp[3], cb3, sizeof(cb3), 0);
+        for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
+    } else if (g_compMode == 5) {   // all three into the next place of the one upload buffer, then copies from there
+        const UINT o = (g_compRing++ % 3) * 4096, at[4] = { 0, 0, 512, 3328 }, len[4] = { 304, 0, 2800, 400 };
+        std::vector<uint8_t> all(4096, 0);
+        memcpy(all.data(), cb0, sizeof(cb0));
+        memcpy(all.data() + 512, g_compTable, sizeof(g_compTable));
+        memcpy(all.data() + 3328, cb3, sizeof(cb3));
+        Write(g_compUp[1], all.data(), all.size(), o);
+        for (int k : { 0, 2, 3 }) {
+            const D3D11_BOX bx = { o + at[k], 0, 0, o + at[k] + len[k], 1, 1 };
+            rc->CopySubresourceRegion(g_compBuf[k], 0, 0, 0, 0, g_compUp[1], 0, &bx);
+        }
     }
     if (g_compMode == 3) {
         std::vector<uint8_t> all(4096, 0);

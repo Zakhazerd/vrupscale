@@ -490,7 +490,6 @@ void CompositorNoteNewFrame();    // (for the stats line)
 void CompositorNoteRun(int src, bool switched);   // (a run's poses came from: 0 nowhere, 1 the app, 2 the compositor)
 void CompositorTick();            // render thread: the settings (watching on / off)
 void CompositorLogStats(double seconds);
-void CbNoteCopy(ID3D11Resource *dst);   // a copy into a watched buffer: its CPU copy can't follow
 // temporal.cpp: cp's frame into link's stream's record of its eyes' frames; fills cp.prev* (the frame before it)
 void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now);
 // temporal.cpp: a run at a draw that doesn't tell the eye (SteamVR's VR View) waits for the eye's own draw, where the

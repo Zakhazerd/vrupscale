@@ -40,7 +40,7 @@
 // VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could.
 // VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
 // mask), or frames 8 to 15 (the avatar shader toggled off and on).
-// SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset writes the distortion
+// SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset|copy|ring writes the distortion
 // shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
 // how each way writes them), VRUPSCALE_TEST_CB_FALLBACK=1 makes the table's index stale (the shader's fallback entry is the
 // right one), VRUPSCALE_TEST_CB_TRANSPOSE=1 writes the matrices transposed (the reader must refuse them).
@@ -979,14 +979,18 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     }
     {   // [temporal] poseSource: SteamVR's distortion shader's constant buffers at the eye draws (VRUPSCALE_TEST_CB)
         const std::string cbm = EnvStr("VRUPSCALE_TEST_CB");
-        const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : 0));
+        const int mode = cbm == "map" ? 1 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 : 0))));
         g_compFallback = EnvStr("VRUPSCALE_TEST_CB_FALLBACK")[0] == '1';
         g_compTranspose = EnvStr("VRUPSCALE_TEST_CB_TRANSPOSE")[0] == '1';
         if (mode) {
             const bool ok = CompInit(g, mode);
             CHECK(ok, "pose scene: the compositor's constant buffers (%s) made", cbm.c_str());
             printf("         the compositor's constant buffers at the eye draws: %s%s%s\n",
-                   mode == 1 ? "Map(WRITE_DISCARD) on the recording context" : (mode == 2 ? "UpdateSubresource" : "one buffer, windows by VSSetConstantBuffers1"),
+                   mode == 1 ? "Map(WRITE_DISCARD) on the recording context"
+                   : mode == 2 ? "UpdateSubresource"
+                   : mode == 3 ? "one buffer, windows by VSSetConstantBuffers1"
+                   : mode == 4 ? "GPU copies (CopyResource) from upload buffers written by Map(WRITE_DISCARD)"
+                               : "GPU copies (CopySubresourceRegion) from one upload buffer, at a place that moves on with every draw",
                    g_compFallback ? ", the index stale and the fallback right" : "",
                    g_compTranspose ? ", every matrix transposed (the reader must refuse them)" : "");
         }

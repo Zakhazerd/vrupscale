@@ -226,8 +226,9 @@ void OnSharedOpened(ID3D11Device *dev, IUnknown *obj, REFIID riid, const char *h
 void OnCSSetShaderResources(ID3D11DeviceContext *ctx, UINT num, ID3D11ShaderResourceView *const *views);
 
 // The compositor's pose reader (compositor.cpp, [temporal] poseSource): the few constant buffers SteamVR's distortion shader
-// reads, found at the eye draws, whose writes the Map / Unmap / UpdateSubresource(1) detours copy. Off: nothing watched.
-constexpr int kCbWatch = 8;
+// reads, found at the eye draws, whose writes the Map / Unmap / UpdateSubresource(1) detours copy, and the buffers copied into
+// them on the GPU (the copy detours: CbNoteCopy). Off: nothing watched.
+constexpr int kCbWatch = 16;
 extern volatile LONG g_cbWatchOn;
 extern ID3D11Resource *volatile g_cbWatch[kCbWatch];
 inline bool CbWatchOn() { return g_cbWatchOn != 0; }
@@ -240,7 +241,10 @@ inline bool CbWatched(ID3D11Resource *r)
 void OnCbMapped(ID3D11DeviceContext *ctx, ID3D11Resource *r, UINT mapType, void *data);
 void OnCbUnmap(ID3D11DeviceContext *ctx, ID3D11Resource *r);
 void OnCbUpdate(ID3D11DeviceContext *ctx, ID3D11Resource *r, const D3D11_BOX *box, const void *src, int how);   // 0 Update-
-                                                                                                                  // Subresource, 1 its 1 version, 2 with flags
+                                                                                                                  // Subresource, 1 its 1 version, 2 with flags,
+                                                                                                                  // 3 with D3D11_COPY_DISCARD
+// A GPU copy into a watched buffer (CopyResource: whole; CopySubresourceRegion(1): src's bytes in box, or all, to dstX)
+void CbNoteCopy(ID3D11DeviceContext *ctx, ID3D11Resource *dst, UINT dstX, ID3D11Resource *src, const D3D11_BOX *box, bool whole);
 
 // Original (trampoline) functions, filled in by hooks.cpp
 typedef void (STDMETHODCALLTYPE *PFN_SetSRVs)(ID3D11DeviceContext *, UINT, UINT, ID3D11ShaderResourceView *const *);
