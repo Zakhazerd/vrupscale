@@ -8,28 +8,33 @@
 #   with the stick), MEASURE=1 (centred part measured), POSES=0 (1: the head poses go to the DLL),
 #   POSE_LAG=0 (1: one frame late), POSE_RACE=0 (each frame's pose a frame late with this chance),
 #   CB= (map, update, offset, copy, ring or hidden (cb2 copied from a buffer written past the DLL): SteamVR's distortion shader's constant buffers at the eye draws, for
-#   [temporal] poseSource; CB_FALLBACK=1 its table's index stale, CB_TRANSPOSE=1 its matrices transposed),
+#   [temporal] poseSource; CB_FALLBACK=1 its table's index stale, CB_TRANSPOSE=1 its matrices transposed; with
+#   VRUPSCALE_TEST_DEFERRED=1: CB_LATCH=1 cb3 written on the immediate context after the draw is recorded, as SteamVR
+#   latches the headset's pose late (2: an early version of it at the recording), CB_VR=1 the table's ids as SteamVR's
+#   below the display's rate),
 #   WINDOW=1 (SteamVR's VR View first: both eyes over a window before the eye draws; 2: in the first eye draw's
 #   command list), NODEPTH=all|edge|toggle (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15);
-#   W=640 H=640 FACTOR=1.3 FRAMES=24
+#   W=640 H=640 FACTOR=1.3 FRAMES=24; UPSCALE="fxaa=after|sharpness=1" ([upscale] lines for A and B), UPSCALE2 (more for B)
 # More, read by the harness itself (test/pose_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR,
 # _SHARPNESS, _IPD, _JITTER (with _JITTER_N, _JITTER_MODE), _DUMP, _IDEAL (the reference), _EXPORT / _EVAL / _NORUN
 # (other upscalers), _OVERRIDES / _ORACLE (variants of the DLL's shaders and the truth: tools/ab/oracle.sh).
 set -u
 . "$(dirname "$0")/common.sh"
-[ $# -ge 2 ] || { sed -n '2,17p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,20p' "$0"; exit 2; }
 D=$2
 ab_prepare "$1" "$D"
 export VRUPSCALE_TEST_ONLY=pose VRUPSCALE_TEST_TURN=${TURN:-0.5} VRUPSCALE_TEST_PARALLAX=${PARALLAX:-0.3} \
   VRUPSCALE_TEST_STICK=${STICK:-0} VRUPSCALE_TEST_MEASURE=${MEASURE:-1} VRUPSCALE_TEST_POSES=${POSES:-0} \
   VRUPSCALE_TEST_POSE_LAG=${POSE_LAG:-0} VRUPSCALE_TEST_POSE_RACE=${POSE_RACE:-0} VRUPSCALE_TEST_CB=${CB:-} \
   VRUPSCALE_TEST_CB_FALLBACK=${CB_FALLBACK:-0} VRUPSCALE_TEST_CB_TRANSPOSE=${CB_TRANSPOSE:-0} \
+  VRUPSCALE_TEST_CB_LATCH=${CB_LATCH:-0} VRUPSCALE_TEST_CB_VR=${CB_VR:-0} \
   VRUPSCALE_TEST_POSE_WINDOW=${WINDOW:-0} VRUPSCALE_TEST_NODEPTH=${NODEPTH:-} VRUPSCALE_TEST_W=${W:-640} \
   VRUPSCALE_TEST_H=${H:-640} VRUPSCALE_TEST_FACTOR=${FACTOR:-1.3} VRUPSCALE_TEST_FRAMES=${FRAMES:-24}
 export VRUPSCALE_TEST_EXTRA="$(printf '%s' "${3:-}" | tr '|' '\n')"
 B=${4:-depth=alpha}
 [ "$B" = none ] && B=" "   # (a space: set, and nothing)
 export VRUPSCALE_TEST_EXTRA2="$(printf '%s' "$B" | tr '|' '\n')"
+export VRUPSCALE_TEST_UPSCALE="$(printf '%s' "${UPSCALE:-}" | tr '|' '\n')" VRUPSCALE_TEST_UPSCALE2="$(printf '%s' "${UPSCALE2:-}" | tr '|' '\n')"
 ab_exe "$D" 3600
 rc=$?
 echo "exit $rc" >> "$D/out.txt"

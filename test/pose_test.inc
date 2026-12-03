@@ -1021,8 +1021,10 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     run.tag = 'f';
     PoseResult rf = noRun ? PoseResult() : RunPoseSequence(g, tgt, q, app, views, warm, measure, cls, prevXY, run);
     // (the extras before the defaults: Windows' ini reading takes a key's first line, so B's own come first)
-    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\ntemporalArea=1\n",
-             iniBase, reqShared, eyes, F, sharp, extra);
+    // VRUPSCALE_TEST_UPSCALE: [upscale] lines for A and B (fxaa=after, sharpness=1 ...), VRUPSCALE_TEST_UPSCALE2: more for B
+    const std::string upA = EnvStr("VRUPSCALE_TEST_UPSCALE"), upB = std::string(EnvStr("VRUPSCALE_TEST_UPSCALE2")) + "\n" + upA;
+    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\n%s\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\ntemporalArea=1\n",
+             iniBase, reqShared, eyes, upA.c_str(), F, sharp, extra);
     WriteIni(ini);
     Pump(g);
     // A and B: each with its variants of the DLL's shaders, if any, and then with the truth to read
@@ -1056,8 +1058,8 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
         return r;
     };
     PoseResult ra = Variant('a', ovA);
-    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\n%s\ntemporalArea=1\n",
-             iniBase, reqShared, eyes, F, sharp, extra2.c_str(), extra);
+    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\n%s\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\n%s\ntemporalArea=1\n",
+             iniBase, reqShared, eyes, upB.c_str(), F, sharp, extra2.c_str(), extra);
     WriteIni(ini);
     Pump(g);
     PoseResult rb = Variant('b', ovB);

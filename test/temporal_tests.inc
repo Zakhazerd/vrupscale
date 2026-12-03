@@ -354,13 +354,43 @@ static void (*g_compHidden)(int) = nullptr;   // the DLL's VrUpscaleDebugHidden 
 static uint32_t g_compRing = 0;
 static ID3D11Buffer *g_compCb1 = nullptr;   // cb1 (every mode but 3, written directly; mode 3 has it in its one buffer)
 static double g_compPlane = 0.0;            // VRUPSCALE_TEST_CB_PLANE (m; 0: turning only)
+// VRUPSCALE_TEST_CB_LATCH (with "map", "copy" or "hidden", drawing through command lists): cb3 (g_matCurrent0, the target
+// vsync, the fallback) is latched late, as SteamVR's compositor latches the headset's pose (its own strings:
+// CGraphicsDevice::LateLatchHmdPose, "Late-latched mid-frame predicted", "submitting deferred command list"): its bytes are
+// written on the immediate context after the eye draw was recorded and before its command list is executed. 1: at the
+// recording the buffer still holds what the refresh before latched (each eye has its own); 2: at the recording it holds an
+// early version of this refresh's (the same target and fallback, the pose it turns to 1 mm off: a prediction refined later),
+// written on the immediate context before the draw is recorded. "copy" and "hidden": the buffer latched is the one cb3 is
+// copied from on the GPU (the copy is in the command list); "map": cb3 itself (a dynamic buffer per eye).
+// VRUPSCALE_TEST_CB_VR=1: the table's ids as SteamVR has them below the display's rate. A frame's entry gets its ids once,
+// when it is first shown (its predicted vsync that refresh's target); the index is the newest frame's entry; at a first
+// showing the shader takes the index (predicted = target) and the fallback names the frame before; shown again, the
+// entry's predicted vsync is no longer the target and the shader takes the fallback, which names the frame on show.
+// g_compNext (the warp scene's VRUPSCALE_TEST_EARLY=2, with the ids as SteamVR's): the frame SteamVR shows from the next
+// refresh on is in the table already. The index names it, its predicted vsync is the next refresh's target (g_compVsync +
+// g_compNextStep + 1), and the shader takes the fallback, the frame on show. (SteamVR's own table has such entries: the
+// headset, 2026-12-03, "vsync 11680, predicted 11681".)
+static int g_compLatch = 0;
+static bool g_compVr = false;
+static CompEye g_compNext[2];
+static uint32_t g_compNextStep = 2;
+static ID3D11Buffer *g_compLatchBuf[2] = {};
+static uint8_t g_compLateBytes[2][400];
+static bool g_compLatePending[2] = {};
+static uint32_t g_compEntryFrame[3] = {}, g_compEntryPredicted[3] = {};
 
 static void CompRelease()
 {
     for (auto &b : g_compBuf) SafeRelease(b);
     for (auto &b : g_compUp) SafeRelease(b);
+    for (auto &b : g_compLatchBuf) SafeRelease(b);
     SafeRelease(g_compCb1);
     g_compMode = 0;
+    g_compLatch = 0;
+    g_compVr = false;
+    g_compNext[0].valid = g_compNext[1].valid = false;
+    g_compLatePending[0] = g_compLatePending[1] = false;
+    memset(g_compEntryFrame, 0, sizeof(g_compEntryFrame));
 }
 
 static bool CompInit(Gfx &g, int mode)
@@ -395,7 +425,33 @@ static bool CompInit(Gfx &g, int mode)
         g_compRing = 0;
     }
     g_compMode = mode;
+    // (nothing can be late when the draws go straight to the immediate context)
+    g_compLatch = (g.deferred && (mode == 1 || mode == 4 || mode == 6)) ? atoi(EnvStr("VRUPSCALE_TEST_CB_LATCH")) : 0;
+    g_compVr = EnvStr("VRUPSCALE_TEST_CB_VR")[0] == '1';
+    for (int e = 0; e < 2 && g_compLatch; ++e) {
+        D3D11_BUFFER_DESC u = { 400, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+        if (FAILED(g.dev->CreateBuffer(&u, nullptr, &g_compLatchBuf[e]))) return false;
+    }
+    if (g_compLatch || g_compVr)
+        printf("         the compositor's buffers:%s%s\n",
+               g_compLatch == 2 ? " cb3 latched late (an early version at the recording)" : (g_compLatch ? " cb3 latched late (the refresh before's at the recording)" : ""),
+               g_compVr ? " the table's ids as SteamVR's below the display's rate (shown again: by the fallback)" : "");
     return true;
+}
+
+// VRUPSCALE_TEST_CB_LATCH: what CompBind left to be latched, written on the immediate context now: after the eye draw was
+// recorded, before its command list is executed (DrawEye, DrawEye3)
+static void CompLatchWrite(Gfx &g)
+{
+    for (int e = 0; e < 2; ++e) {
+        if (!g_compLatePending[e] || !g_compLatchBuf[e]) continue;
+        g_compLatePending[e] = false;
+        D3D11_MAPPED_SUBRESOURCE mp;
+        if (SUCCEEDED(g.ctx->Map(g_compLatchBuf[e], 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+            memcpy(mp.pData, g_compLateBytes[e], sizeof(g_compLateBytes[e]));
+            g.ctx->Unmap(g_compLatchBuf[e], 0);
+        }
+    }
 }
 
 // v' = v M with the registers as rows: eye to world holds the eye's axes in reg0..2 and its position in reg3; world to eye
@@ -454,7 +510,15 @@ static void CompBind(Gfx &g, int eye)
     const CompEye &ce = g_compEye[eye];
     const uint32_t entry = ce.frameId % 3;
     uint8_t *eb = g_compTable + 16 + entry * 928, *ob = eb + 32 + eye * 448;
-    const uint32_t hdr[3] = { ce.frameId, g_compVsync, g_compVsync + 1 };   // nFrameId, nVsyncId, nPredictedVsyncId
+    uint32_t predicted = g_compVsync + 1;
+    if (g_compVr) {   // (VRUPSCALE_TEST_CB_VR: a frame's ids once, when it is first shown)
+        if (g_compEntryFrame[entry] != ce.frameId) {
+            g_compEntryFrame[entry] = ce.frameId;
+            g_compEntryPredicted[entry] = g_compVsync + 1;
+        }
+        predicted = g_compEntryPredicted[entry];
+    }
+    const uint32_t hdr[3] = { ce.frameId, g_compVsync, predicted };   // nFrameId, nVsyncId, nPredictedVsyncId
     memcpy(eb, hdr, sizeof(hdr));
     float m[16];
     auto Put = [](uint8_t *dst, const float *mm) {           // (transposed: VRUPSCALE_TEST_CB_TRANSPOSE)
@@ -462,18 +526,34 @@ static void CompBind(Gfx &g, int eye)
         for (int i = 0; i < 16; ++i) t[i] = g_compTranspose ? mm[(i % 4) * 4 + i / 4] : mm[i];
         memcpy(dst, t, 64);
     };
-    CompProj(m, ce.proj);
-    Put(ob, m);
-    memset(ob + 64, 0, 64);                                   // matInvProj (not read)
-    CompRigid(m, ce.R, ce.p, false);
-    Put(ob + 128, m);                                         // matRendered0, 1
-    Put(ob + 192, m);
-    CompRigid(m, ce.R, ce.p, true);
-    Put(ob + 256, m);                                         // matInvRendered0, 1
-    Put(ob + 320, m);
-    memset(ob + 384, 0, 64);                                  // matTexDetails (not read)
+    auto Block = [&](uint8_t *b, const CompEye &c) {         // an entry's block of one eye
+        CompProj(m, c.proj);
+        Put(b, m);
+        memset(b + 64, 0, 64);                                // matInvProj (not read)
+        CompRigid(m, c.R, c.p, false);
+        Put(b + 128, m);                                      // matRendered0, 1
+        Put(b + 192, m);
+        CompRigid(m, c.R, c.p, true);
+        Put(b + 256, m);                                      // matInvRendered0, 1
+        Put(b + 320, m);
+        memset(b + 384, 0, 64);                               // matTexDetails (not read)
+    };
+    Block(ob, ce);
     uint32_t index = entry, fallback = (entry + 2) % 3;
     const uint32_t target = g_compVsync + 1;
+    if (g_compVr && predicted != target) fallback = entry;   // (shown again: the shader takes the fallback, the frame on show)
+    if (g_compNext[eye].valid) {   // the next frame, in the table a refresh before it is shown (g_compNext)
+        const uint32_t ne = g_compNext[eye].frameId % 3;
+        uint8_t *nb = g_compTable + 16 + ne * 928;
+        const uint32_t nh[3] = { g_compNext[eye].frameId, g_compVsync, g_compVsync + g_compNextStep + 1 };
+        memcpy(nb, nh, sizeof(nh));
+        g_compEntryFrame[ne] = nh[0];
+        g_compEntryPredicted[ne] = nh[2];
+        for (int e2 = 0; e2 < 2; ++e2)
+            if (g_compNext[e2].valid && g_compNext[e2].frameId == nh[0]) Block(nb + 32 + e2 * 448, g_compNext[e2]);
+        index = ne;
+        fallback = entry;
+    }
     if (g_compFallback) {
         index = (entry + 1) % 3;
         fallback = entry;
@@ -512,10 +592,31 @@ static void CompBind(Gfx &g, int eye)
             rc->Unmap(b, 0);
         }
     };
+    // VRUPSCALE_TEST_CB_LATCH: cb3's bytes are written later, on the immediate context (CompLatchWrite, before the command
+    // list is executed); 2: an early version of them now, on the immediate context too (the pose it turns to 1 mm off)
+    const bool latch = g_compLatch != 0 && g_compLatchBuf[eye] != nullptr;
+    ID3D11Buffer *const up3 = latch ? g_compLatchBuf[eye] : g_compUp[3];
+    if (latch) {
+        memcpy(g_compLateBytes[eye], cb3, sizeof(cb3));
+        g_compLatePending[eye] = true;
+        if (g_compLatch == 2) {
+            uint8_t early[400];
+            memcpy(early, cb3, sizeof(early));
+            float px;
+            memcpy(&px, early + 48, 4);
+            px += 0.001f;
+            memcpy(early + 48, &px, 4);
+            D3D11_MAPPED_SUBRESOURCE mp;
+            if (SUCCEEDED(g.ctx->Map(g_compLatchBuf[eye], 0, D3D11_MAP_WRITE_DISCARD, 0, &mp))) {
+                memcpy(mp.pData, early, sizeof(early));
+                g.ctx->Unmap(g_compLatchBuf[eye], 0);
+            }
+        }
+    }
     if (g_compMode == 1) {
         Write(g_compBuf[0], cb0, sizeof(cb0), 0);
         Write(g_compBuf[2], g_compTable, sizeof(g_compTable), 0);
-        Write(g_compBuf[3], cb3, sizeof(cb3), 0);
+        if (!latch) Write(g_compBuf[3], cb3, sizeof(cb3), 0);   // (latched: this eye's own cb3, bound below)
         Write(g_compCb1, cb1, sizeof(cb1), 0);
     } else if (g_compMode == 2) {
         rc->UpdateSubresource(g_compBuf[0], 0, nullptr, cb0, 0, 0);
@@ -525,18 +626,18 @@ static void CompBind(Gfx &g, int eye)
     } else if (g_compMode == 4) {   // the upload buffers, then a GPU copy of each into the buffer the draw binds
         Write(g_compUp[0], cb0, sizeof(cb0), 0);
         Write(g_compUp[2], g_compTable, sizeof(g_compTable), 0);
-        Write(g_compUp[3], cb3, sizeof(cb3), 0);
-        for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
+        if (!latch) Write(g_compUp[3], cb3, sizeof(cb3), 0);
+        for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], k == 3 ? up3 : g_compUp[k]);
         rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);   // (cb1 directly: only depthWarp reads it)
     } else if (g_compMode == 6) {   // as "copy", but cb2's upload buffer is a default one written where the DLL doesn't see it
         Write(g_compUp[0], cb0, sizeof(cb0), 0);
-        Write(g_compUp[3], cb3, sizeof(cb3), 0);
+        if (!latch) Write(g_compUp[3], cb3, sizeof(cb3), 0);
         // (between command lists, as SteamVR's is: on the immediate context, ahead of the list that copies it into cb2)
         ID3D11DeviceContext *hc = g.deferred ? g.ctx : rc;
         if (g_compHidden) g_compHidden(1);
         hc->UpdateSubresource(g_compUp[2], 0, nullptr, g_compTable, 0, 0);
         if (g_compHidden) g_compHidden(0);
-        for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], g_compUp[k]);
+        for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], k == 3 ? up3 : g_compUp[k]);
         rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     } else if (g_compMode == 5) {   // all three into the next place of the one upload buffer, then copies from there
         const UINT o = (g_compRing++ % 3) * 4096, at[4] = { 0, 0, 512, 3328 }, len[4] = { 304, 0, 2800, 400 };
@@ -566,7 +667,7 @@ static void CompBind(Gfx &g, int eye)
             rc1->Release();
         }
     } else {
-        ID3D11Buffer *bs[4] = { g_compBuf[0], g_compCb1, g_compBuf[2], g_compBuf[3] };
+        ID3D11Buffer *bs[4] = { g_compBuf[0], g_compCb1, g_compBuf[2], (latch && g_compMode == 1) ? g_compLatchBuf[eye] : g_compBuf[3] };
         rc->VSSetConstantBuffers(0, 4, bs);
     }
 }
@@ -605,6 +706,7 @@ static Image DrawEye(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *view, int e
     ID3D11RenderTargetView *nullRtv = nullptr;
     rc->OMSetRenderTargets(1, &nullRtv, nullptr);
     if (gpuMs && g.deferred) { g.ctx->Begin(t.dj); g.ctx->End(t.t0); }
+    CompLatchWrite(g);   // (VRUPSCALE_TEST_CB_LATCH: cb3 written now, after the recording)
     Submit(g);
     if (gpuMs && g.deferred) { g.ctx->End(t.t1); g.ctx->End(t.dj); }
 
@@ -660,6 +762,7 @@ static Image DrawEye3(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *const view
     rc->PSSetShaderResources(0, 3, nullViews);
     ID3D11RenderTargetView *nullRtv = nullptr;
     rc->OMSetRenderTargets(1, &nullRtv, nullptr);
+    CompLatchWrite(g);   // (VRUPSCALE_TEST_CB_LATCH: cb3 written now, after the recording)
     Submit(g);
     Image im;
     D3D11_BOX box = { (UINT)(eye * t.w), 0, 0, (UINT)(eye * t.w + t.w), (UINT)t.h, 1 };

@@ -202,11 +202,17 @@ static WarpSeq MakeWarpSequence(const World &Wd, int W, int H, int OW, int OH, i
     return q;
 }
 
+// VRUPSCALE_TEST_STRESS=1: a third run with B's settings in which settings change while it runs (RunWarpTest): called at the
+// start of each refresh
+static std::function<void(int)> g_warpHook;
+
 struct WarpResult {
     Acc reg[2][5], all[2], flicker;   // [0] repeated showings, [1] first showings
     size_t n[2][5] = {};
     std::vector<uint32_t> hist[5];    // repeated showings: each pixel's error (mean over RGB, 8-bit levels) in quarter levels
     uint32_t warpedRight = 0, warpedWrong = 0, copied = 0, notPlanned = 0, unread = 0, repeats = 0;
+    uint32_t tailRight = 0, tailChecks = 0, notFinite = 0;   // (the last 8 refreshes' checks; refreshes whose picture wasn't finite)
+    Acc tail;                         // ... and the whole picture there, shown again
     uint32_t why[8] = {};             // the GPU's reasons for a copy
     double maxDeltaErr = 0, corrSum = 0, corrMax = 0;
     Image last, lastGt;
@@ -346,10 +352,24 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
     Image prevD;
     std::vector<uint8_t> prevGt;
     static uint32_t frameBase = 0;
+    // VRUPSCALE_TEST_EARLY (with three textures): a game frame's pixels are in its texture a refresh before it is first shown.
+    // 1: before the compositor's table lists the frame too (the game's GPU work done just before the compositor learns of
+    // it); 2: the table lists it at that refresh already, for the next one (g_compNext: its index names the frame, whose
+    // predicted vsync is the next refresh's, and the shader takes the fallback, the frame on show).
+    // VRUPSCALE_TEST_EARLY_LEAD=n: n refreshes before (1; at the earliest when the frame before it is first shown).
+    const int earlyMode = app3 ? atoi(EnvStr("VRUPSCALE_TEST_EARLY")) : 0;
+    const bool early = earlyMode != 0;
+    const int lead = std::max(1, atoi(EnvStr("VRUPSCALE_TEST_EARLY_LEAD")));
     for (int r = 0; r < q.R; ++r) {
+        if (g_warpHook) g_warpHook(r);
         const int k = q.frameOf[r];
         const uint32_t fid = frameBase + k + 1;   // (the table's frame id: its entry fid % 3)
-        if (q.first[k] == r) UploadSlices(g, app3 ? app3[fid % 3] : app, q.in[0][k], q.in[1][k]);
+        if (!early || r == 0) {
+            if (q.first[k] == r) UploadSlices(g, app3 ? app3[fid % 3] : app, q.in[0][k], q.in[1][k]);
+        }
+        const int nextAt = (early && k + 1 < q.K) ? std::max(q.first[k + 1] - lead, q.first[k]) : -1;
+        if (nextAt == r) UploadSlices(g, app3[(fid + 1) % 3], q.in[0][k + 1], q.in[1][k + 1]);
+        const bool nextNow = nextAt >= 0 && r >= nextAt;   // (the next frame is in its texture)
         if (cb) {   // SteamVR's record of the frame on show and the pose it turns it to
             g_compVsync += 2;
             for (int e = 0; e < 2; ++e) {
@@ -365,6 +385,16 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
                 ce.p[0] = pk.x; ce.p[1] = pk.y; ce.p[2] = pk.z;
                 ce.pc[0] = pd.x; ce.pc[1] = pd.y; ce.pc[2] = pd.z;
                 for (int j = 0; j < 4; ++j) ce.proj[j] = kPoseProj[e][j];
+                CompEye &cn = g_compNext[e];
+                cn.valid = earlyMode == 2 && nextNow;
+                if (cn.valid) {
+                    g_compNextStep = 2u * (uint32_t)(q.first[k + 1] - r);   // (its predicted vsync: the refresh it is first shown at)
+                    WarpEyePose(q.disp[q.first[k + 1]], e, rk, pk);
+                    cn.frameId = fid + 1;
+                    memcpy(cn.R, rk.m, sizeof(cn.R));
+                    cn.p[0] = pk.x; cn.p[1] = pk.y; cn.p[2] = pk.z;
+                    for (int j = 0; j < 4; ++j) cn.proj[j] = kPoseProj[e][j];
+                }
             }
         }
         Image outs[2];
@@ -377,8 +407,21 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
             }
         }
         if (r >= q.warm) {
+            const uint32_t right0 = res.warpedRight;
             if (q.first[k] != r) WarpCheck(q, r, dw, res);
-            for (int e = 0; e < 2; ++e) WarpMeasure(q, r, e, outs[e], res, prevD, prevGt);
+            if (q.first[k] != r && r >= q.R - 8) {   // (the run's end apart: what a stress run has come back to)
+                res.tailRight += res.warpedRight - right0;
+                res.tailChecks += 2;
+            }
+            const Acc all0 = res.all[0];
+            for (int e = 0; e < 2; ++e) {
+                if (!AllFinite(outs[e])) res.notFinite++;
+                WarpMeasure(q, r, e, outs[e], res, prevD, prevGt);
+            }
+            if (q.first[k] != r && r >= q.R - 8) {
+                res.tail.se += res.all[0].se - all0.se;
+                res.tail.n += res.all[0].n - all0.n;
+            }
         }
         Sleep(4);   // > dedupeMs: the next draw of a texture is the next refresh
     }
@@ -431,6 +474,10 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
             for (int e = 0; e < 2; ++e) views3[t][e] = MakeView(g, app3[t], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, e);
         }
         printf("         three textures per eye, bound at t0..t2 at every eye draw and the one shown sampled, as SteamVR binds them\n");
+        if (EnvStr("VRUPSCALE_TEST_EARLY")[0] == '1')
+            printf("         each game frame's pixels are in its texture a refresh before the table lists it and it is first shown\n");
+        if (EnvStr("VRUPSCALE_TEST_EARLY")[0] == '2')
+            printf("         each game frame's pixels are in its texture, and the frame in the table (its index), a refresh before it is first shown\n");
     }
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, OW, OH);
@@ -438,6 +485,7 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
                      (cbm == "hidden" ? 6 : 0)))));
     if (mode) CHECK(CompInit(g, mode), "warp scene: the compositor's constant buffers (%s) made", cbm.c_str());
     else printf("         no compositor buffers: no poses for the DLL\n");
+    if (mode && three && EnvStr("VRUPSCALE_TEST_EARLY")[0] == '2') g_compVr = true;   // (a frame's ids once: when it is listed)
     if (g_compPlane > 0.0) printf("         SteamVR's warp puts every point %.2f m away (not turning only)\n", g_compPlane);
     PFN_DebugWarp dw = (PFN_DebugWarp)GetProcAddress(GetModuleHandleA("dxgi.dll"), "VrUpscaleDebugWarp");
     char eyes[256];
@@ -445,13 +493,15 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
              kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3]);
     char ini[4096];
     // (the extras before the defaults: Windows' ini reading takes a key's first line, so B's own come first)
-    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\ntemporalArea=1\n",
-             iniBase, reqShared, eyes, F, sharp, extra);
+    // VRUPSCALE_TEST_UPSCALE: [upscale] lines for A and B (fxaa=after, sharpness=1 ...), VRUPSCALE_TEST_UPSCALE2: more for B
+    const std::string upA = EnvStr("VRUPSCALE_TEST_UPSCALE"), upB = std::string(EnvStr("VRUPSCALE_TEST_UPSCALE2")) + "\n" + upA;
+    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\n%s\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\ntemporalArea=1\n",
+             iniBase, reqShared, eyes, upA.c_str(), F, sharp, extra);
     WriteIni(ini);
     Pump(g);
     const WarpResult ra = RunWarpSequence(g, tgt, q, app, views, mode != 0, dw, three ? app3 : nullptr, three ? views3 : nullptr);
-    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\n%s\ntemporalArea=1\n",
-             iniBase, reqShared, eyes, F, sharp, extra2.c_str(), extra);
+    snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\n%s\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\n%s\ntemporalArea=1\n",
+             iniBase, reqShared, eyes, upB.c_str(), F, sharp, extra2.c_str(), extra);
     WriteIni(ini);
     Pump(g);
     const PFN_DebugShader debugShader = (PFN_DebugShader)GetProcAddress(GetModuleHandleA("dxgi.dll"), "VrUpscaleDebugShader");
@@ -498,6 +548,43 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
                x.notPlanned);
     }
     CHECK(AllFinite(rb.last), "warp scene, B: output finite and in range");
+    if (EnvStr("VRUPSCALE_TEST_STRESS")[0] == '1') {
+        // A third run with B's settings in which things change while it runs, as they do in a session: the depth warp off
+        // and on by its shortcut, frames off and on, the upscale factor (every texture planned anew, new streams), FSR 1
+        // and back, depth=alpha off and on. Nothing may break: every picture finite, the D3D11 debug layer (if on) quiet,
+        // and at the end the warp works as in B's own run.
+        auto With = [&](const char *up, const char *tp) {
+            snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\n%s\n%s\nmode=temporal\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\n%s\n%s\n%s\ntemporalArea=1\n",
+                     iniBase, reqShared, eyes, up, upB.c_str(), F, sharp, tp, extra2.c_str(), extra);
+            WriteIni(ini);
+            Pump(g);
+        };
+        g_warpHook = [&](int r) {
+            switch (r) {
+            case 18: case 22: if (g_hotkey) { g_hotkey(11); Pump(g); } break;   // Ctrl+F12: the depth warp off, on
+            case 26: With("", "frames=0"); break;
+            case 30: With("", ""); break;
+            case 34: With("upscaleFactor=1.00", ""); break;
+            case 36: With("", ""); break;
+            case 40: With("mode=fsr", ""); break;
+            case 42: With("", ""); break;
+            case 44: With("", "depth=off"); break;
+            case 46: With("", ""); break;
+            }
+        };
+        With("", "");
+        const WarpResult rc = RunWarpSequence(g, tgt, q, app, views, mode != 0, dw, three ? app3 : nullptr, three ? views3 : nullptr);
+        g_warpHook = nullptr;
+        printf("         stress (B's settings; depthWarp off at refresh 18, on at 22; frames=0 at 26, back at 30; factor 1.0 at 34, "
+               "back at 36; FSR 1 at 40, back at 42; depth off at 44, back at 46): the last 8 refreshes shown again: whole %.2f dB "
+               "(B's own run there %.2f), warped with the true movement %u of %u (B %u of %u); all run: warped right %u, wrong %u, "
+               "copied %u, not planned %u, not read %u; pictures not finite %u\n",
+               rc.tail.Psnr(), rb.tail.Psnr(), rc.tailRight, rc.tailChecks, rb.tailRight, rb.tailChecks, rc.warpedRight,
+               rc.warpedWrong, rc.copied, rc.notPlanned, rc.unread, rc.notFinite);
+        CHECK(rc.notFinite == 0, "warp scene, stress: every refresh's picture finite and in range");
+        CHECK(rc.tailChecks > 0 && rc.tailRight + 2 >= rb.tailRight && rc.tail.Psnr() > rb.tail.Psnr() - 3.0,
+              "warp scene, stress: after the changes the warp works as in B's own run");
+    }
     char path[MAX_PATH];
     snprintf(path, sizeof(path), "%s\\warp_gt.ppm", outDir); SavePpm(ra.lastGt, path);
     snprintf(path, sizeof(path), "%s\\warp_a.ppm", outDir); SavePpm(ra.last, path);

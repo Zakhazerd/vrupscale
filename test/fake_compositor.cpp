@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#include <algorithm>
+#include <functional>
 #include <stdlib.h>
 #include "../src/control_shared.h"
 
