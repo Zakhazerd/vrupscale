@@ -84,6 +84,7 @@ VuSettings DefaultSettings()
     s.fastHistory = 1;   // Sharp history off
     s.bilinearEdges = 0;
     s.fsrFlow = 0;   // FSR 3 optical flow off
+    s.depthWarp = 0;   // Depth warp off
     s.clipGamma = 1.25f;
     s.maxStreams = 4;
     s.temporalArea = 0.6f;
@@ -145,6 +146,7 @@ static void Clamp(VuSettings &s)
     s.fastHistory = s.fastHistory ? 1 : 0;
     s.bilinearEdges = s.bilinearEdges ? 1 : 0;
     s.fsrFlow = s.fsrFlow ? 1 : 0;
+    s.depthWarp = s.depthWarp ? 1 : 0;
     s.gazeFollow = s.gazeFollow ? 1 : 0;
     s.gazeShow = s.gazeShow ? 1 : 0;
     for (float &o : s.gazeOffset) o = cl(o, -1.0f, 1.0f);
@@ -201,6 +203,7 @@ bool LoadSettings(const std::wstring &p, VuSettings &s, bool *adjusted)
         const std::wstring of = IniStr(p, L"temporal", L"opticalFlow");
         if (!of.empty()) s.fsrFlow = towlower(of[0]) == L'f' ? 1 : 0;
     }
+    IniBool(p, L"temporal", L"depthWarp", s.depthWarp);
     IniBool(p, L"eyes", L"followGaze", s.gazeFollow);
     IniBool(p, L"eyes", L"showGaze", s.gazeShow);
     {
@@ -297,6 +300,7 @@ bool SaveSettings(const std::wstring &p, const VuSettings &s)
     put(L"temporal", L"sharpHistory", s.fastHistory ? L"0" : L"1");
     put(L"temporal", L"bilinearEdges", s.bilinearEdges ? L"1" : L"0");
     put(L"temporal", L"opticalFlow", s.fsrFlow ? L"fsr3" : L"default");
+    put(L"temporal", L"depthWarp", s.depthWarp ? L"1" : L"0");
     put(L"eyes", L"followGaze", s.gazeFollow ? L"1" : L"0");
     put(L"eyes", L"showGaze", s.gazeShow ? L"1" : L"0");
     put(L"eyes", L"offset", Fmt(L"%.4f %.4f", s.gazeOffset[0], s.gazeOffset[1]));   // (offsetX / offsetY: see LoadSettings)
@@ -321,7 +325,7 @@ bool SameSettings(const VuSettings &a, const VuSettings &b)
     auto feq = [](float x, float y) { return fabsf(x - y) < 0.004f; };
     if (a.enabled != b.enabled || a.mode != b.mode || !feq(a.upscaleFactor, b.upscaleFactor) ||
         a.fastHistory != b.fastHistory || a.bilinearEdges != b.bilinearEdges || a.fsrFlow != b.fsrFlow ||
-        a.gazeFollow != b.gazeFollow ||
+        a.depthWarp != b.depthWarp || a.gazeFollow != b.gazeFollow ||
         a.gazeShow != b.gazeShow || fabsf(a.gazeOffset[0] - b.gazeOffset[0]) > 0.0002f ||
         fabsf(a.gazeOffset[1] - b.gazeOffset[1]) > 0.0002f ||
         !feq(a.sharpness, b.sharpness) ||
@@ -356,6 +360,7 @@ bool SetSettingByName(VuSettings &s, const std::wstring &key, const std::wstring
     else if (key == L"sharpHistory") s.fastHistory = b ? 0 : 1;
     else if (key == L"bilinearEdges") s.bilinearEdges = b;
     else if (key == L"opticalFlow") s.fsrFlow = !v.empty() && towlower(v[0]) == L'f';   // fsr3 (or default)
+    else if (key == L"depthWarp") s.depthWarp = b;
     else if (key == L"followGaze") s.gazeFollow = b;
     else if (key == L"showGaze") s.gazeShow = b;
     else if (key == L"offsetX") s.gazeOffset[0] = f;   // (the calibration's parts, saved as "offset")

@@ -122,7 +122,9 @@ typedef struct VuSettings {
                                   // which the app reads text from and translates (layout 5)
     int32_t fsrFlow;              // [temporal] opticalFlow: 1 = FSR 3's optical flow (an experiment, since 0.7.0; 0 from
                                   // an older app = the default flow)
-    int32_t reserved[10];
+    int32_t depthWarp;            // [temporal] depthWarp: 1 = a frame shown again is moved by the eye's movement since it
+                                  // was rendered, by its depth in alpha (an experiment, since 0.7.0; 0 from an older app = off)
+    int32_t reserved[9];
 } VuSettings;
 
 typedef struct VuTexInfo {

@@ -1312,12 +1312,12 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
 
 typedef SHORT (WINAPI *PFN_GetAsyncKeyState)(int);
 PFN_GetAsyncKeyState g_getKey = nullptr;
-bool g_keyWasDown[11] = {};
+bool g_keyWasDown[12] = {};
 volatile LONG g_testHotkey = -1;   // a shortcut the self-test asks for (VrUpscaleDebugHotkey)
 SRWLOCK g_tickLock = SRWLOCK_INIT;
 LONGLONG g_lastHotkey = 0, g_lastStats = 0, g_lastCounters = 0, g_lastProbePoll = 0, g_lastFullTick = 0;
 
-// Ctrl+F1..F11. Goes through ApplyConfig like any other change, so a new factor re-plans the
+// Ctrl+F1..F12. Goes through ApplyConfig like any other change, so a new factor re-plans the
 // textures; the app mirrors the result and saves it.
 void ApplyHotkey(int idx)
 {
@@ -1372,6 +1372,10 @@ void ApplyHotkey(int idx)
         nc.translate = !nc.translate;
         LOGI("hotkey: translation %s", nc.translate ? "ON" : "OFF");
         break;
+    case 11:   // (an experiment: [temporal] depthWarp)
+        nc.depthWarp = !nc.depthWarp;
+        LOGI("hotkey: depth warp %s", nc.depthWarp ? "ON" : "OFF");
+        break;
     default: return;
     }
     ApplyConfig(nc, "a shortcut");
@@ -1386,7 +1390,7 @@ void PollHotkeys()
         if (!g_getKey) return;
     }
     bool ctrl = (g_getKey(VK_CONTROL) & 0x8000) != 0;
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < 12; ++i) {
         bool down = (g_getKey(VK_F1 + i) & 0x8000) != 0;
         if (ctrl && down && !g_keyWasDown[i]) ApplyHotkey(i);
         g_keyWasDown[i] = down;

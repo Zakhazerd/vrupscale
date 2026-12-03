@@ -42,7 +42,7 @@ enum : int {
     IDC_DEFAULTS, IDC_SAVED, IDC_OPENLOG, IDC_OPENFOLDER, IDC_STATUS, IDC_DETAIL, IDC_TEXLIST, IDC_TEXHINT, IDC_EVENTS,
     IDC_TICKALL, IDC_SHARPHIST, IDC_BILEDGES, IDC_GAMERES, IDC_GAZEFOLLOW, IDC_GAZESHOW, IDC_CALIBRATE, IDC_CALCLEAR,
     IDC_GAZESTATUS, IDC_CALSTATUS, IDC_UPDATE, IDC_CHANGELOG, IDC_WITHVR, IDC_SHARPAREA, IDC_SHARPAREAVAL, IDC_FXAA,
-    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW, IDC_SPEECH,
+    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW, IDC_SPEECH, IDC_DWARP,
 };
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_SAVE, TIMER_PUSH, TIMER_INSTALL, TIMER_REPLAN, TIMER_TIP, TIMER_VR };
 const UINT WM_APP_SYNCLIST = WM_APP + 1, WM_APP_GAMERES = WM_APP + 2, WM_APP_PROJ = WM_APP + 3, WM_APP_UPDCHECK = WM_APP + 4,
@@ -144,15 +144,15 @@ DWORD g_lastInstallCheck = 0;
 
 // ---- layout (logical pixels) ------------------------------------------------------------------
 
-constexpr float kW = 1120, kH = 900;   // the page
+constexpr float kW = 1120, kH = 930;   // the page
 constexpr float kColW = 348;
 const RectF kCardUp = { 24, 214, kColW, 444 };
-const RectF kCardEye = { 24, 672, kColW, 210 };
-const RectF kCardTemp = { 386, 214, kColW, 332 };
-const RectF kCardVR = { 386, 560, kColW, 322 };   // SteamVR, and the settings file
+const RectF kCardEye = { 24, 672, kColW, 240 };
+const RectF kCardTemp = { 386, 214, kColW, 362 };
+const RectF kCardVR = { 386, 590, kColW, 322 };   // SteamVR, and the settings file
 const RectF kCardTex = { 748, 214, kColW, 262 };
-const RectF kCardEv = { 748, 490, kColW, 186 };
-const RectF kCardTr = { 748, 690, kColW, 192 };   // Translation, and captions for speech
+const RectF kCardEv = { 748, 490, kColW, 216 };
+const RectF kCardTr = { 748, 720, kColW, 192 };   // Translation, and captions for speech
 const RectF kList = { kCardTex.x + 14, kCardTex.y + 52, kColW - 28, 160 };
 const RectF kLog = { kCardEv.x + 14, kCardEv.y + 52, kColW - 28, kCardEv.h - 66 };
 constexpr float kRowH = 40, kLogLineH = 15;
@@ -362,13 +362,14 @@ void ModelToUi()
     SetCheck(IDC_SHARPHIST, g_s.fastHistory == 0);
     SetCheck(IDC_BILEDGES, g_s.bilinearEdges != 0);
     SetCheck(IDC_OFLOW, g_s.fsrFlow != 0);
+    SetCheck(IDC_DWARP, g_s.depthWarp != 0);
     SetCheck(IDC_GAZEFOLLOW, g_s.gazeFollow != 0);
     SetCheck(IDC_GAZESHOW, g_s.gazeShow != 0);
     SetCheck(IDC_WITHVR, g_withVR);
     SetCheck(IDC_TRANSLATE, g_s.translate != 0);
     SetCheck(IDC_SPEECH, g_speechOn);
     const bool temporal = g_s.mode == kVuModeTemporal;
-    for (int id : { IDC_HIST, IDC_MOVING, IDC_TOL, IDC_SHARPHIST, IDC_OFLOW }) Enable(id, temporal);
+    for (int id : { IDC_HIST, IDC_MOVING, IDC_TOL, IDC_SHARPHIST, IDC_OFLOW, IDC_DWARP }) Enable(id, temporal);
     Enable(IDC_AREA, g_s.mode != kVuModeBilinear);
     {
         const wchar_t *what = temporal ? L"temporal detail" : L"FSR 1", *rest = g_s.bilinearEdges ? L"a bilinear upscale" : L"a fast spatial upscale";
@@ -1627,7 +1628,7 @@ void CreateControls()
     AddWidget(IDC_TINT, Kind::Toggle, { U.x + 20, U.y + 376, U.w - 40, 26 }, L"Debug tint", ui::BtnOutline,
               L"magenta = upscaled");
     AddWidget(IDC_HOTKEYS, Kind::Toggle, { U.x + 20, U.y + 406, U.w - 40, 26 }, L"Shortcuts in VR", ui::BtnOutline,
-              L"Ctrl+F1 to F11");
+              L"Ctrl+F1 to F12");
     AddSlider(IDC_AREA, { T.x + 20, T.y + 50, T.w - 40, 30 }, L"Temporal area", 30, 100, 128);
     AddSlider(IDC_HIST, { T.x + 20, T.y + 122, T.w - 40, 30 }, L"History strength", 10, 200, 128);
     AddSlider(IDC_MOVING, { T.x + 20, T.y + 156, T.w - 40, 30 }, L"Moving objects", 0, 100, 128);
@@ -1638,11 +1639,13 @@ void CreateControls()
               L"cheaper, softer");
     AddWidget(IDC_OFLOW, Kind::Toggle, { T.x + 20, T.y + 288, T.w - 40, 26 }, L"FSR 3 optical flow", ui::BtnOutline,
               L"more GPU");
+    AddWidget(IDC_DWARP, Kind::Toggle, { T.x + 20, T.y + 318, T.w - 40, 26 }, L"Depth warp", ui::BtnOutline,
+              L"steadier leaning, more GPU");
     const RectF Y = kCardEye;
     AddWidget(IDC_GAZEFOLLOW, Kind::Toggle, { Y.r() - 64, Y.y + 15, 44, 26 }, L"");
-    AddWidget(IDC_GAZESHOW, Kind::Toggle, { Y.x + 20, Y.y + 92, Y.w - 40, 26 }, L"Show gaze", ui::BtnOutline, L"a green ring in VR");
-    AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 126, 112, 32 }, L"Calibrate", ui::BtnPrimary);
-    AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 126, 150, 32 }, L"Clear calibration");
+    AddWidget(IDC_GAZESHOW, Kind::Toggle, { Y.x + 20, Y.y + 100, Y.w - 40, 26 }, L"Show gaze", ui::BtnOutline, L"a green ring in VR");
+    AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 138, 112, 32 }, L"Calibrate", ui::BtnPrimary);
+    AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 138, 150, 32 }, L"Clear calibration");
     AddWidget(IDC_WITHVR, Kind::Toggle, { V.x + 20, V.y + 230, V.w - 40, 26 }, L"Start with SteamVR", ui::BtnOutline,
               L"and close with it");
     AddWidget(IDC_DEFAULTS, Kind::Button, { V.x + 20, V.y + 270, 150, 32 }, L"Restore defaults");
@@ -1941,7 +1944,8 @@ std::wstring TipText(int id, int part, std::wstring &title)
         title = L"Shortcuts in VR";
         return L"Function-key shortcuts that work while you are in VR: Ctrl+F1 on/off, F2 mode, F3 debug tint, F4 sharpness, "
                L"F5 next scaling preset, F6 Sharp history, F7 Bilinear edges, F8 calibrate the eye tracking, F9 FXAA (off, "
-               L"before, after), F10 FSR 3 optical flow, F11 Translation. The app's controls follow along and save the change.";
+               L"before, after), F10 FSR 3 optical flow, F11 Translation, F12 Depth warp. The app's controls follow along and "
+               L"save the change.";
     case IDC_FXAA:
         title = L"FXAA";
         return L"FXAA anti-aliasing, before the upscale (on the game's picture, so the upscale works from it) or after it (on "
@@ -1993,6 +1997,13 @@ std::wstring TipText(int id, int part, std::wstring &title)
         return L"Estimates the motion between frames with AMD FSR 3's optical flow instead of vrupscale's own. It may hold "
                L"up better in fast head turns, and costs more GPU time. Switching it restarts the history. Default off. "
                L"Ctrl+F10 in VR.";
+    case IDC_DWARP:
+        title = L"Depth warp";
+        return L"Between the game's frames SteamVR shows the last frame again, turned to where your head now points. Depth "
+               L"warp also moves it by how far your head has moved, using the depth your avatar's depth shader writes, so "
+               L"near things stop stepping back and forth when you lean or sway. It needs that shader on your avatar, with "
+               L"depth switched on in the settings file. Turning or walking with the stick, and things that move on their "
+               L"own, stay as SteamVR shows them. Costs GPU time at every refresh. Default off. Ctrl+F12 in VR.";
     case IDC_GAZEFOLLOW:
         title = L"Follow gaze";
         return L"Bigscreen Beyond 2e eye tracking: the area (temporal detail, or FSR 1) moves to where you look, so the "
@@ -2212,7 +2223,7 @@ void DrawPage(ui::Canvas &c, const PageView &v)
     const ui::Widget *gf = W(IDC_GAZEFOLLOW);
     c.Text(ui::F_SMALL, L"Follow gaze", gf->r.x - 10, ui::Mid(ui::F_SMALL, gf->r.cy()), col::inkSoft, 2);
     c.Wrap(ui::F_SMALL, TextOf(IDC_GAZESTATUS), { Y.x + 20, Y.y + 52, Y.w - 40, 34 }, 17, col::inkSoft, 2);
-    c.Wrap(ui::F_SMALL, TextOf(IDC_CALSTATUS), { Y.x + 20, Y.y + 166, Y.w - 40, 34 }, 17, col::inkSoft, 2);
+    c.Wrap(ui::F_SMALL, TextOf(IDC_CALSTATUS), { Y.x + 20, Y.y + 182, Y.w - 40, 34 }, 17, col::inkSoft, 2);
 
     // Temporal
     const RectF T = kCardTemp;
@@ -2278,7 +2289,7 @@ void Paint(HDC target)
 
 // ---- the page in SteamVR's dashboard (vroverlay.h) -------------------------------------------------
 
-constexpr UINT kVrDpi = 96;   // 1120 x 900: under the size vrupscale's DLL takes for an eye texture
+constexpr UINT kVrDpi = 96;   // 1120 x 930: under the size vrupscale's DLL takes for an eye texture
 std::wstring g_vrError;       // the last trouble shown
 
 void VrShowError(const std::wstring &e)
@@ -2581,6 +2592,7 @@ void OnToggle(int id)
     case IDC_SHARPHIST: g_s.fastHistory = w->on ? 0 : 1; Changed(true); break;
     case IDC_BILEDGES: g_s.bilinearEdges = w->on; ModelToUi(); Changed(true); break;
     case IDC_OFLOW: g_s.fsrFlow = w->on; Changed(true); break;
+    case IDC_DWARP: g_s.depthWarp = w->on; Changed(true); break;
     case IDC_GAZEFOLLOW: g_s.gazeFollow = w->on; ModelToUi(); Changed(true); break;   // (the area shows its value for this state)
     case IDC_GAZESHOW: g_s.gazeShow = w->on; Changed(true); break;
     case IDC_WITHVR: OnWithVrToggle(w->on); break;
@@ -3096,11 +3108,11 @@ int WriteStatusFile(const std::wstring &path, int waitMs)
         const VuSettings &c = st.current;
         snprintf(line, sizeof(line),
                  "enabled=%d\nmode=%s\nupscaleFactor=%.2f\nsharpHistory=%d\nbilinearEdges=%d\nsharpness=%.2f\ntint=%d\nhotkeys=%d\n"
-                 "maxWeight=%.2f\nlocalTrust=%.2f\nresidualTol=%.2f\ntemporalArea=%.2f\nsharpnessArea=%.2f\nfxaa=%d\nopticalFlow=%s\nexcluded=%d\n"
-                 "gpuMsPerSec=%.3f\n",
+                 "maxWeight=%.2f\nlocalTrust=%.2f\nresidualTol=%.2f\ntemporalArea=%.2f\nsharpnessArea=%.2f\nfxaa=%d\nopticalFlow=%s\n"
+                 "depthWarp=%d\nexcluded=%d\ngpuMsPerSec=%.3f\n",
                  c.enabled, Narrow(ModeLabel(c.mode)).c_str(), c.upscaleFactor, c.fastHistory ? 0 : 1, c.bilinearEdges, c.sharpness, c.tint,
                  c.hotkeys, c.maxWeight, c.localTrust, c.residualTol, c.temporalArea, c.sharpArea, c.fxaa, c.fsrFlow ? "fsr3" : "default",
-                 c.excludeCount, st.gpuMsPerSec);
+                 c.depthWarp ? 1 : 0, c.excludeCount, st.gpuMsPerSec);
         out += line;
         for (uint32_t k = 0; k < st.texCount && k < kVuMaxTex; ++k) {
             const VuTexInfo &t = st.tex[k];

@@ -103,6 +103,7 @@ void ConfigToSettings(const Config &c, VuSettings &s)
     s.fxaa = c.fxaa;
     s.translate = c.translate;
     s.fsrFlow = c.fsrFlow;
+    s.depthWarp = c.depthWarp;
     s.requireShared = c.requireShared;
     s.minWidth = c.minWidth;
     s.minHeight = c.minHeight;
@@ -141,6 +142,7 @@ void SettingsToConfig(const VuSettings &s, Config &c)
     c.fxaa = (s.fxaa == kFxaaBefore || s.fxaa == kFxaaAfter) ? s.fxaa : kFxaaOff;
     c.translate = s.translate != 0;
     c.fsrFlow = s.fsrFlow != 0;
+    c.depthWarp = s.depthWarp != 0;
     c.requireShared = s.requireShared != 0;
     c.minWidth = s.minWidth;
     c.minHeight = s.minHeight;
@@ -458,7 +460,7 @@ const FileField kFileFields[] = {
     VU_FIELD(gazeShow, 0.0f, "showGaze"), VU_FIELD(gazeOffset, 0.0002f, "offset"), VU_FIELD(eyeProj, 0.0002f, "projection"),
     VU_FIELD(gazeArea, 0.006f, "gazeArea"), VU_FIELD(sharpArea, 0.006f, "sharpnessArea"),
     VU_FIELD(gazeSharpArea, 0.006f, "gazeSharpnessArea"), VU_FIELD(fxaa, 0.0f, "fxaa"),
-    VU_FIELD(translate, 0.0f, "translate"), VU_FIELD(fsrFlow, 0.0f, "opticalFlow"),
+    VU_FIELD(translate, 0.0f, "translate"), VU_FIELD(fsrFlow, 0.0f, "opticalFlow"), VU_FIELD(depthWarp, 0.0f, "depthWarp"),
 };
 #undef VU_FIELD
 static_assert(offsetof(VuSettings, exclude) == offsetof(VuSettings, excludeCount) + 4, "excludeCount, then exclude");

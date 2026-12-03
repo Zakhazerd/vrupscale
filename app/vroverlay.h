@@ -4,7 +4,7 @@
 // open, again after it reopens, gone with it. Everything here runs on the window's thread and never
 // waits for OpenVR (a tick while another thread uses the connection does nothing).
 //
-// The page is drawn at 96 dpi, 1120 x 900 pixels: under the 1000 pixels a side vrupscale's DLL wants
+// The page is drawn at 96 dpi, 1120 x 930 pixels: under the 1000 pixels a side vrupscale's DLL wants
 // for an eye texture, so the compositor never upscales the app's own page. It goes to SteamVR as a
 // D3D11 texture on the headset's adapter.
 #pragma once

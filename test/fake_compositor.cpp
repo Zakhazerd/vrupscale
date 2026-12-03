@@ -853,15 +853,16 @@ int main(int argc, char **argv)
             PFN_Hotkey hotkey = dxgi ? (PFN_Hotkey)GetProcAddress(dxgi, "VrUpscaleDebugHotkey") : nullptr;
             CHECK(hotkey != nullptr, "shortcut test export present");
             if (hotkey) {
-                struct Before { float f; int32_t fast, bil, on, flow; };
+                struct Before { float f; int32_t fast, bil, on, flow, warp; };
                 auto press = [&](int idx) {   // until the status shows the change
                     const Before before = { st.current.upscaleFactor, st.current.fastHistory, st.current.bilinearEdges,
-                                            st.current.enabled, st.current.fsrFlow };
+                                            st.current.enabled, st.current.fsrFlow, st.current.depthWarp };
                     hotkey(idx);
                     WaitStatus(g, sh, st, [](const VuStatus &x, const void *p) {
                         const Before *b = (const Before *)p;
                         return fabsf(x.current.upscaleFactor - b->f) > 0.001f || x.current.fastHistory != b->fast ||
-                               x.current.bilinearEdges != b->bil || x.current.enabled != b->on || x.current.fsrFlow != b->flow;
+                               x.current.bilinearEdges != b->bil || x.current.enabled != b->on || x.current.fsrFlow != b->flow ||
+                               x.current.depthWarp != b->warp;
                     }, &before);
                 };
                 auto factorNow = [&]() { return st.current.upscaleFactor; };
@@ -928,6 +929,27 @@ int main(int argc, char **argv)
                     }
                     CHECK(flowApp[0] == 1 && flowApp[1] == 0, "FSR 3 optical flow from the app switches on and off (%d %d)", flowApp[0],
                           flowApp[1]);
+                }
+                // Depth warp: Ctrl+F12, published so the app's switch follows; and the app's switch
+                const int32_t warp0 = st.current.depthWarp;
+                press(11);
+                const int32_t warp1 = st.current.depthWarp;
+                press(11);
+                CHECK(warp0 == 0 && warp1 == 1 && st.current.depthWarp == 0,
+                      "Ctrl+F12 switches Depth warp on and off again, and the status shows it (off by default: %d %d %d)", warp0,
+                      warp1, st.current.depthWarp);
+                {
+                    int32_t warpApp[2] = {};
+                    for (int k = 0; k < 2; ++k) {
+                        s = st.current;
+                        s.depthWarp = 1 - k;
+                        seq = WriteSettings(sh, s);
+                        WaitStatus(g, sh, st, [](const VuStatus &x, const void *p) { return (int32_t)x.appliedSeq == *(const int32_t *)p; },
+                                   &seq);
+                        warpApp[k] = st.current.depthWarp;
+                    }
+                    CHECK(warpApp[0] == 1 && warpApp[1] == 0, "Depth warp from the app switches on and off (%d %d)", warpApp[0],
+                          warpApp[1]);
                 }
 
                 // A shortcut pressed twice in quick succession while the app saves the settings file in
