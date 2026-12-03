@@ -38,6 +38,8 @@
 // reports it) goes to the DLL as the app would send it; VRUPSCALE_TEST_POSE_LAG=1 sends it one frame late, and
 // VRUPSCALE_TEST_POSE_RACE=p a frame late with the chance p, each frame on its own (on time otherwise).
 // VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could.
+// VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
+// mask), or frames 8 to 15 (the avatar shader toggled off and on).
 // SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset writes the distortion
 // shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
 // how each way writes them), VRUPSCALE_TEST_CB_FALLBACK=1 makes the table's index stale (the shader's fallback entry is the
@@ -339,11 +341,22 @@ static PoseSeq MakePoseSequence(const World &Wd, int W, int H, int OW, int OH, i
         cur.anim += PoseEnvF("VRUPSCALE_TEST_ANIM", 0.0f);
         cur.walk += PoseEnvF("VRUPSCALE_TEST_WALK", 0.0f);
     }
+    // VRUPSCALE_TEST_NODEPTH: alpha 255 (no depth, as VRChat writes it where the avatar shader doesn't) over every frame
+    // (all), a band round the picture as the lens mask (edge), or frames 8 to 15 only (toggle: the shader off and on)
+    const std::string nd = EnvStr("VRUPSCALE_TEST_NODEPTH");
     for (int i = 0; i < frames; ++i)
         for (int e = 0; e < 2; ++e) {
             q.in[e].push_back(PoseRender(Wd, q.f[i], e, W, H, W, H, true));
             q.gt[e].push_back(PoseRender(Wd, q.f[i], e, W, H, OW, OH, false));
             if (g_poseJit == kJitCam) q.inJ[e].push_back(PoseRender(Wd, q.f[i], e, W, H, W, H, true, true));
+            const bool all = nd == "all" || (nd == "toggle" && i >= 8 && i < 16), edge = nd == "edge";
+            if (all || edge) {
+                Image &im = q.in[e].back();
+                const int bx = W * 12 / 100, by = H * 12 / 100;
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x)
+                        if (all || x < bx || y < by || x >= W - bx || y >= H - by) im.at(x, y)[3] = 1.0f;
+            }
         }
     return q;
 }

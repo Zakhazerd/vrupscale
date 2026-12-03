@@ -112,6 +112,7 @@ constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OU
                    SHAPE_DEPTH = 2048,                       // [temporal] depth=alpha: the depth variants, and the depth history
                    SHAPE_HMODEL = 4096,                      // the head model (headModel=turn / pose; depth=alpha has it too)
                    SHAPE_FRAMES = 8192;                      // [temporal] frames: the frames kept and gathered (with depth and poses)
+constexpr UINT kDStatsStride = 288;  // temporal.hlsl's DSTATS_STRIDE: per slice, 4 counts, 4 unused, 64 bins of the alpha
 constexpr UINT kCamsStride = 1104;   // temporal.hlsl's CAM_STRIDE: per slice, a header, 16 slots of 64 bytes and
 constexpr UINT kCamsStats = 1040;    // 64 bytes of counts for the log (CAM_STATS)
 constexpr UINT TF_TINT = 1, TF_FORCE = 2, TF_RESET = 4, TF_PROBE = 8, TF_PRIME = 16, TF_BILINEAR = 32, TF_MARGIN = 64,
@@ -174,6 +175,7 @@ public:
     OutSig sig;
     Tex cur[8], prev[8], pack[4], flow4, flowLoc, flow2, flowPrev, hist[2];   // cur/prev [0] unused
     Tex dhist[2];   // [temporal] depth=alpha: the depth each history pixel was made at (beside hist; made only then)
+    Buf dstats;     // ... and the fit's counts of the depth for the log (temporal.hlsl's DStats: kDStatsStride a slice)
     // [temporal] frames (made only then): the last `frames` input frames of each slice (colour as the passes read it,
     // alpha the depth), and per slice which slot is the newest and each slot's eye pose and validity
     Tex ring;
@@ -192,6 +194,12 @@ public:
     uint32_t baseNew = 0, baseCalls = 0, baseForced = 0;
     // [temporal] frames: slice 0's counts (RingAdvance in temporal.hlsl), read the same way
     Ref<ID3D11Buffer> camStaging;
+    // [temporal] depth=alpha: the depth's counts (DStats), read the same way; and whether the last frames had depth (the log
+    // says when that changes: -1 not known yet, 0 none, 1 some)
+    Ref<ID3D11Buffer> dstatsStaging;
+    bool dstatsPending = false, haveDstats = false, haveDstatsBase = false;
+    uint32_t dst[2 * 72] = {}, dstBase[2 * 72] = {}, dstSeen[2 * 4] = {};
+    int depthState = -1;
     bool camPending = false, haveCam = false, haveCamBase = false;
     uint32_t cam[16] = {}, camBase[16] = {};
     // [temporal] poseSource: the frames the compositor's draws of each eye showed, newest first (StreamNoteCompPose), and where
@@ -223,6 +231,7 @@ protected:
         hist[0].Drop();
         dhist[0].Drop();
         dhist[1].Drop();
+        dstats.Drop();
         ring.Drop();
         cams.Drop();
         slide.Drop();
@@ -234,6 +243,7 @@ protected:
         DeferRelease(staging.Detach());
         DeferRelease(debugStaging.Detach());
         DeferRelease(camStaging.Detach());
+        DeferRelease(dstatsStaging.Detach());
         InterlockedDecrement(&g_stats.liveStreams);
     }
 };
@@ -431,9 +441,12 @@ Stream *CreateStream(DevState *ds, const TexState *ts, UINT count, const OutSig 
          CreateRaw(dev, s->fp, 16, false, false) && CreateRaw(dev, s->state, kStateBytes, false, false) &&
          CreateRaw(dev, s->ctrl, 16, true, false) && CreateRaw(dev, s->args, A_COUNT * 12, false, true) &&
          CreateStaging(dev, s->staging) && CreateStaging(dev, s->debugStaging);
-    if (ok && g_cfg.depthAlpha)
+    if (ok && g_cfg.depthAlpha) {
         ok = CreateTex(dev, s->dhist[0], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b) &&
-             CreateTex(dev, s->dhist[1], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b);
+             CreateTex(dev, s->dhist[1], s->rw, s->rh, count, DXGI_FORMAT_R16_FLOAT, 2, b) &&
+             CreateRaw(dev, s->dstats, kDStatsStride * 2, false, false);
+        if (ok) CreateStaging(dev, s->dstatsStaging, kDStatsStride * 2);   // (without it: no line in the log)
+    }
     // [temporal] frames: needs the depth, and typed stores to the ring's format; without them, as without the setting
     if (ok && g_cfg.depthAlpha && g_cfg.frames >= 2 && UavStoreSupported(ds, DXGI_FORMAT_R8G8B8A8_UNORM)) {
         const UINT nf = (UINT)std::min(g_cfg.frames, 16);
@@ -1440,12 +1453,15 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
         // ... and the same asked cell by cell, for REFINE (before this frame takes the oldest one's slot)
         BindCS(ctx, { s->pack[1].srv.Get(), src, s->ring.srv.Get(), s->cams.srv.Get() }, { s->slide.uav.Get() });
         Indirect(SH_T_RINGCELL, A_REFINE);
-        BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), src }, { s->model.uav.Get(), s->cams.uav.Get() });
+        BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), src }, { s->model.uav.Get(), s->cams.uav.Get(), s->dstats.uav.Get() });
         Indirect(SH_T_GLOBAL_DF, A_GLOBAL);
         BindCS(ctx, { src, s->cams.srv.Get() }, { s->ring.uav.Get() });   // the frame itself into its slot (LUMA's groups)
         Indirect(SH_T_RING_X0 + x, A_LUMA);
     } else {
-        BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), depth ? src : nullptr }, { s->model.uav.Get() });
+        if (depth)   // (with the depth's counts for the log at u2)
+            BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), src }, { s->model.uav.Get(), nullptr, s->dstats.uav.Get() });
+        else
+            BindCS(ctx, { s->flowLoc.srv.Get(), s->ctrl.srv.Get(), nullptr }, { s->model.uav.Get() });
         Indirect(depth ? SH_T_GLOBAL_D : (hmodel ? SH_T_GLOBAL_H : SH_T_GLOBAL), A_GLOBAL);
     }
     if (overlap) Outer();
@@ -2021,6 +2037,34 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
             s->stagingPending = true;
             s->runsCopied = s->runs;
         }
+        if (s->dstats.buf && s->dstatsStaging) {   // [temporal] depth=alpha: the depth's counts
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (s->dstatsPending && SUCCEEDED(ctx->Map(s->dstatsStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+                memcpy(s->dst, m.pData, sizeof(s->dst));
+                ctx->Unmap(s->dstatsStaging.Get(), 0);
+                s->dstatsPending = false;
+                // the frames since the last read: with depth, without; a line when that changes
+                uint32_t with = 0, without = 0;
+                for (int z = 0; z < 2; ++z) {
+                    with += s->dst[z * 72 + 2] - s->dstSeen[z * 4 + 2];
+                    without += s->dst[z * 72 + 3] - s->dstSeen[z * 4 + 3];
+                    for (int k = 0; k < 4; ++k) s->dstSeen[z * 4 + k] = s->dst[z * 72 + k];
+                }
+                if (s->haveDstats && with + without > 0) {
+                    const int state = with >= without ? 1 : 0;
+                    if (state != s->depthState)
+                        LOGI("temporal: stream #%d: %s", s->id,
+                             state ? "depth in the alpha (depth=alpha works)"
+                                   : "no depth in the alpha (alpha 255 over almost all the area: as without depth=alpha)");
+                    s->depthState = state;
+                }
+                s->haveDstats = true;
+            }
+            if (!s->dstatsPending) {
+                ctx->CopyResource(s->dstatsStaging.Get(), s->dstats.buf.Get());
+                s->dstatsPending = true;
+            }
+        }
         if (s->frames && s->camStaging) {
             D3D11_MAPPED_SUBRESOURCE m;
             if (s->camPending && SUCCEEDED(ctx->Map(s->camStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
@@ -2066,13 +2110,40 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
             if (s->haveCamBase && d[0]) {
                 const double t = d[12] ? 1.0 / (256.0 * d[12]) : 0.0;
                 LOGI("stats:   frames (stream #%d): %.1f of %u kept beside each of %u new frames; dropped %u times (the fit %u, "
-                     "a slide %u), %u frames without poses. Poses against the picture's motion, px a frame over %u frames "
-                     "moving %.2f: as they come %.3f, if a frame late %.3f, if a frame early %.3f",
-                     s->id, (double)d[1] / d[0], s->frames - 1, d[0], d[2] + d[3], d[2], d[3], d[4], d[12], d[13] * t, d[5] * t,
-                     d[6] * t, d[7] * t);
+                     "a slide %u), %u frames without poses, %u without depth. Poses against the picture's motion, px a frame over "
+                     "%u frames moving %.2f: as they come %.3f, if a frame late %.3f, if a frame early %.3f",
+                     s->id, (double)d[1] / d[0], s->frames - 1, d[0], d[2] + d[3], d[2], d[3], d[4], d[15], d[12], d[13] * t,
+                     d[5] * t, d[6] * t, d[7] * t);
             }
             memcpy(s->camBase, s->cam, sizeof(s->camBase));
             s->haveCamBase = true;
+        }
+        if (s->haveDstats) {
+            // [temporal] depth=alpha, since the last line: how much of the area had depth (of the fit's points), in how
+            // many frames, and how far it was there (the median, and the nearest tenth)
+            uint32_t d[72] = {};
+            for (int z = 0; z < 2; ++z)
+                for (int k = 0; k < 72; ++k) d[k] += s->dst[z * 72 + k] - s->dstBase[z * 72 + k];
+            if (s->haveDstatsBase && d[2] + d[3] > 0) {
+                uint32_t nd = 0;
+                for (int k = 8; k < 72; ++k) nd += d[k];
+                double med = 0, near10 = 0;
+                if (nd) {   // (from the nearest: the bins of the largest alpha first)
+                    uint32_t cum = 0;
+                    for (int k = 71; k >= 8; --k) {
+                        const uint32_t before = cum;
+                        cum += d[k];
+                        const double a = ((k - 8) * 4 + 2) / 255.0, dist = g_cfg.depthScale / a;
+                        if (before < nd / 10 + 1 && cum >= nd / 10 + 1) near10 = dist;
+                        if (before < nd / 2 + 1 && cum >= nd / 2 + 1) med = dist;
+                    }
+                }
+                LOGI("stats:   depth (stream #%d): %.0f%% of the area had depth (the fit's points); %u frames with depth, %u "
+                     "without; there: median %.2f m, the nearest tenth under %.2f m (depthScale %.3f)",
+                     s->id, d[0] ? 100.0 * d[1] / d[0] : 0.0, d[2], d[3], med, near10, g_cfg.depthScale);
+            }
+            memcpy(s->dstBase, s->dst, sizeof(s->dstBase));
+            s->haveDstatsBase = true;
         }
     }
     ReleaseSRWLockShared(&g_streamLock);
