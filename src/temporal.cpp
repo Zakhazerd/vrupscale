@@ -1375,7 +1375,7 @@ int WarpInputs(Stream *s, const StreamLink *link, const CompPose *cp, LONGLONG n
     if (moved) *moved = -1.0f;
     p.warpInfo[0] = g_cfg.warpMin;
     p.warpInfo[1] = g_cfg.warpMax;
-    p.warpInfo[2] = 0.0f;
+    p.warpInfo[2] = g_cfg.warpClamp ? 1.0f : 0.0f;   // (WPLAN: over warpMax, the nearest points held at warpMax)
     p.warpInfo[3] = g_cfg.depthScale;
     p.warpFlags[0] = 0;
     if (link->count != 1 || s->side < 0 || s->side > 1) return 1;
@@ -1403,8 +1403,8 @@ int WarpInputs(Stream *s, const StreamLink *link, const CompPose *cp, LONGLONG n
     corr = (float)(wb * (hypot(dl[0], dl[1]) + tm * fabs(dl[2])) / std::max(1.0 - fabs(dl[2]) * w, 0.1) * ppt);
     if (corr < g_cfg.warpMin) return 6;
     // (only once WPLAN has found the nearest depth: until then the estimate takes depthScale metres for it, and a refresh
-    // planned is how WPLAN gets to look)
-    if (nearKnown && corr > 2.0f * g_cfg.warpMax) return 7;
+    // planned is how WPLAN gets to look; with warpClamp WPLAN warps such a refresh too)
+    if (nearKnown && corr > 2.0f * g_cfg.warpMax && !g_cfg.warpClamp) return 7;
     return 0;
 }
 
@@ -1718,7 +1718,7 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         if (r.gpuPose) {   // (POSE gives the movement to the run of the texture shown, and keeps the others from warping)
             p.warpInfo[0] = g_cfg.warpMin;
             p.warpInfo[1] = g_cfg.warpMax;
-            p.warpInfo[2] = 0.0f;
+            p.warpInfo[2] = g_cfg.warpClamp ? 1.0f : 0.0f;
             p.warpInfo[3] = g_cfg.depthScale;
             p.warpFlags[0] = 0;
             issue = warp;
@@ -2684,12 +2684,13 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
             // frames were rendered (at a frame's first showing that is SteamVR's re-prediction: about 0)
             const Stream::WarpCpu &c = s->wc;
             if (s->haveWarpBase && c.plans) {
-                uint32_t g[8] = {}, sum16 = 0, ahead = 0;
+                uint32_t g[8] = {}, sum16 = 0, ahead = 0, held = 0;
                 float big = 0.0f;
                 for (UINT z = 0; z < s->slices && z < 2; ++z) {
                     const uint32_t b = z * 32;   // (WARP_STRIDE in words)
                     for (int k = 0; k < 8; ++k) g[k] += s->warpRd[b + 4 + k] - s->warpBase[b + 4 + k];
                     ahead += s->warpRd[b + 16] - s->warpBase[b + 16];
+                    held += s->warpRd[b + 19] - s->warpBase[b + 19];   // (warpClamp: Warp + 76)
                     sum16 += s->warpRd[b + 13] - s->warpBase[b + 13];
                     float mx;
                     memcpy(&mx, &s->warpRd[b + 12], 4);
@@ -2706,12 +2707,13 @@ void TemporalLogStats(ID3D11DeviceContext *ctx, ID3D11Device *dev, double second
                      "table of frames; the CPU's estimate up to %.1f px); not: %u less than warpMin, %u far more than warpMax, %u no "
                      "poses read, %u another frame than the newest, %u the plane SteamVR's warp uses not known, %u moved more than "
                      "5 cm, %u the table on the GPU not read right lately, %u other. The GPU warped %u (mean %.2f px; the largest so "
-                     "far %.1f; %u of them while the stream had the next frame already), copied %u (%u another frame in the proxy, "
+                     "far %.1f; %u of them while the stream had the next frame already, %u with the nearest points held at warpMax), copied "
+                     "%u (%u another frame in the proxy, "
                      "%u a frame without depth, %u less than warpMin, %u more than warpMax, %u no movement, %u moved over 25 cm) and "
                      "wrote nothing for %u (another texture, the one shown not known). The eye's movement since the frame: %s; "
                      "nearest alpha %.3f",
                      s->id, c.plans, c.warped, c.gpu, c.corrMax, c.why[6], c.why[7], c.why[2], c.why[3], c.why[4], c.why[5], c.why[9],
-                     c.why[1], g[0], g[0] ? sum16 / 16.0 / g[0] : 0.0, big, ahead, g[1] + g[2] + g[4] + g[5] + g[6] + g[7], g[1], g[2],
+                     c.why[1], g[0], g[0] ? sum16 / 16.0 / g[0] : 0.0, big, ahead, held, g[1] + g[2] + g[4] + g[5] + g[6] + g[7], g[1], g[2],
                      g[6], g[7], g[4], g[5], g[3], moved, s->nearAlpha);
             }
             memcpy(s->warpBase, s->warpRd, sizeof(s->warpBase));

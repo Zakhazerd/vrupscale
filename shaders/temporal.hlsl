@@ -164,7 +164,7 @@ cbuffer TParams : register(b0)
     float4 EyePose0[3]; // FRAMES: slice 0's eye in the tracking space for this frame (rows: world from eye, the position in w)
     float4 EyePose1[3]; // ... slice 1's
     // [temporal] depthWarp (WPLAN, WARP; zero otherwise)
-    float4 WarpInfo;    // x warpMin, y warpMax (output px), z 0, w depthScale (m)
+    float4 WarpInfo;    // x warpMin, y warpMax (output px), z warpClamp (1: over warpMax, the nearest points held at it), w depthScale (m)
     uint4  WarpFlags;   // x: 1 << z slice z's movement given (WarpDelta); y..w 0
     float4 WarpDelta[2]; // per slice: xyz the eye's movement since the game rendered the frame on show (that frame's eye
                         // space, m: SteamVR's own poses for the draw); w the inverse depth (1/m) SteamVR's own warp puts every
@@ -2996,7 +2996,9 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 // SteamVR still shows the frame before: that one is warped with the newest frame's nearest depths and cells, WMAX and
 // WMASK, which are nearly its own; its depth and its picture are its own texture's and proxy's),
 // the movement must be given; then the most any pixel of the area moves by it; nothing is warped for less than WarpInfo.x
-// output px everywhere or more than WarpInfo.y anywhere. Whatever it decides, WARP then writes the warped picture (or copies
+// output px everywhere or more than WarpInfo.y anywhere (with warpClamp, WarpInfo.z, such a refresh is warped all the same:
+// every point nearer than where the correction reaches warpMax moves as if at that depth, by warpMax: short of its own
+// movement, but the right way). Whatever it decides, WARP then writes the warped picture (or copies
 // the proxy into it), except when the texture shown isn't known (WarpFlags.y 2: POSE couldn't read the table) and this run's
 // isn't the newest: then nothing (3).
 //
@@ -3019,7 +3021,8 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 // Warp, per slice at b = 128 z (bytes): b + 0 WPLAN's decision (0 warp, else why not) and the movement used (3 floats);
 //   b + 16 the count of each decision (8); b + 48 the largest correction warped (output px, float bits), b + 52 their sum
 //   (1/16 px); b + 56 the area's largest alpha and WPLAN's correction at this refresh (float bits); b + 64 refreshes warped
-//   whose proxy showed the frame before the stream's newest
+//   whose proxy showed the frame before the stream's newest; b + 72 the inverse depth (1/m, float bits) nearer than which
+//   points move as if there at this refresh (warpClamp; 0: none), b + 76 refreshes warped so
 
 // input px (pixel centres at +0.5) <-> tangents (x right, y up) in the eye's camera, as PoseMotion has them
 float2 WTan(float2 s, float4 pj)
@@ -3177,7 +3180,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                      // known (POSE: WarpFlags.y 2), so WARP writes nothing; 4 no movement given; 5 the eye moved more than
                      // 25 cm; 6 less than warpMin; 7 more than warpMax
     float3 delta = 0.0;
-    float corr = 0.0;
+    float corr = 0.0, wlim = 0.0;
     const uint3 lk = Link.Load3(0);
     const uint head = State.Load(12), kept = State.Load(8);                      // (DECIDE's ring of 4)
     const uint2 newest = State.Load2(16u + ((head + 3u) % 4u) * 8u), before = State.Load2(16u + ((head + 2u) % 4u) * 8u);
@@ -3205,8 +3208,22 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const float2 ppt = float2(Size4Out.zw) / float2(pj.y - pj.x, pj.w - pj.z);
             corr = wb * (length(delta.xy) + tm * abs(delta.z)) / max(1.0 - abs(delta.z) * w, 0.1) * max(ppt.x, ppt.y);
             why = corr < WarpInfo.x ? 6u : (corr > WarpInfo.y ? 7u : 0u);
+            // warpClamp: over warpMax, warped all the same, every point nearer than wlim moved as if at wlim, where the
+            // correction is warpMax (wb k / (1 - |dz| w) = warpMax with wb = w - wp), as long as the far side's own (wp) is
+            // within it
+            const float k = (length(delta.xy) + tm * abs(delta.z)) * max(ppt.x, ppt.y);
+            if (WarpInfo.z != 0.0 && why == 7u && wp * k / max(1.0 - abs(delta.z) * wp, 0.1) <= WarpInfo.y) {
+                const float wl = (WarpInfo.y + wp * k) / max(k + WarpInfo.y * abs(delta.z), 1e-6);
+                if (wl > wp && wl < w) {
+                    wlim = wl;
+                    corr = WarpInfo.y;
+                    why = 0u;
+                }
+            }
         }
     }
+    Warp.Store(b + 72u, asuint(wlim));
+    if (why == 0u && wlim > 0.0) Warp.Store(b + 76u, Warp.Load(b + 76u) + 1u);
     Warp.Store4(b, uint4(why, asuint(delta)));
     Warp.Store(b + 16u + why * 4u, Warp.Load(b + 16u + why * 4u) + 1u);
     if (why == 0u) {
@@ -3250,6 +3267,8 @@ static float3 gD;
 static float gWp;                     // the inverse depth SteamVR's own warp puts every point at (0: far)
 static float2 gOrg, gAreaHi, gBand;   // the area (content output px) and the fade's width on each side (0: none, the border)
 static uint gZ;
+static float gWlim;                   // points nearer than this inverse depth move as if at it (WPLAN, warpClamp; 0: none)
+float WClamp(float w) { return gWlim > 0.0 ? min(w, gWlim) : w; }
 
 // the alpha at input px s (nearest pixel), and how much of the head's movement moves it (0..1): the fade near the area's
 // edge, and whether its cell follows the head
@@ -3280,7 +3299,7 @@ float2 WAt(float2 s)
 }
 
 // the inverse depth a point moves by: the plane's where it doesn't move here (f 0), its own where it does
-float WEff(float2 af, float wScale) { return gWp + af.y * (af.x * wScale - gWp); }
+float WEff(float2 af, float wScale) { return gWp + af.y * (WClamp(af.x * wScale) - gWp); }
 
 // where the moved eye's warped picture has the point at tangents t of the frame, inverse depth w (after SteamVR's warp
 // at the plane gWp: the identity for w = gWp)
@@ -3357,6 +3376,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     gPj = gZ == 0 ? Proj0 : Proj1;
     gD = asfloat(plan.yzw);
     gWp = WarpDelta[gZ].w;
+    gWlim = asfloat(Warp.Load(gZ * WARP_STRIDE + 72u));
     gOrg = float2(UnpackOrg(Ctrl.Load(12)));
     gAreaHi = gOrg + float2(Region.zw);
     // the fade's width: the blend band, and at least twice the largest correction; none along the picture's own border
@@ -3384,7 +3404,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     float tileCorr = 0.0;
     const float wScale = 1.0 / max(WarpInfo.w, 1e-6);
     if (area) {   // the most this tile's points can move (as WPLAN's bound, over the tile's tangents)
-        const float w = asfloat(gsT) * wScale, wb = max(w - gWp, gWp);
+        const float w = WClamp(asfloat(gsT) * wScale), wb = max(w - gWp, gWp);
         const float2 ta = WTan(tile0 * ScaleInfo.zw, gPj), tb = WTan((tile0 + 16.0) * ScaleInfo.zw, gPj);
         const float tm = max(max(abs(ta.x), abs(tb.x)), max(abs(ta.y), abs(tb.y)));
         const float2 ppt = float2(Size4Out.zw) / float2(gPj.y - gPj.x, gPj.w - gPj.z);
@@ -3404,7 +3424,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     // with, the place stays: the steps left would load the same pixels and change nothing, so they are not taken. And the
     // second seed, where it starts with the depth the first started with, ends where the first did, and never wins: it
     // is left out. Most pixels of a plain surface are done with two looks at the depth instead of nine.)
-    const float wNear = asfloat(gsT) * wScale, wOwn = WEff(WAt(sq), wScale);
+    const float wNear = WClamp(asfloat(gsT) * wScale), wOwn = WEff(WAt(sq), wScale);
     [unroll] for (uint seed = 0; seed < 2; ++seed) {
         [branch] if (seed == 0 || wOwn != wNear) {
             float w = seed == 0 ? wNear : wOwn;
@@ -3440,7 +3460,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
         // to it lies beyond that thing's edge, the way a point's place in the frame goes as it nears (from far to the
         // nearest depth around): step there from this pixel's own place until the depth is clearly farther, at most as far
         // as the parallax reaches.
-        const float2 sFar = WPix(WInvT(tq, gWp), gPj), sNear = WPix(WInvT(tq, asfloat(gsT) * wScale), gPj);
+        const float2 sFar = WPix(WInvT(tq, gWp), gPj), sNear = WPix(WInvT(tq, WClamp(asfloat(gsT) * wScale)), gPj);
         const float2 span = sNear - sFar;
         const float len = length(span);
         if (len > 0.25) {

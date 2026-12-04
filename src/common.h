@@ -150,6 +150,9 @@ struct Config {
                                      // the background beside it; what moves on its own keeps its own movement's judder.
     float warpMin = 0.25f;           // warpMin: output px; a refresh whose correction is less everywhere is left alone
     float warpMax = 24.0f;           // warpMax: output px; a refresh that would need more anywhere is left alone too
+    bool warpClamp = false;          // warpClamp (file only): such a refresh is warped all the same, every point nearer than
+                                     // where the correction reaches warpMax moved as if at that depth (by warpMax: short of
+                                     // its own movement but the right way; 0 leaves the whole refresh as SteamVR shows it)
 
     // [eyes] eye tracking (Bigscreen Beyond 2e)
     bool gazeFollow = false;         // the temporal area follows the gaze
