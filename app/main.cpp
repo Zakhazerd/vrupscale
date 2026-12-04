@@ -1931,7 +1931,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
         title = g_s.gazeFollow ? L"Sharpness area, following your gaze" : L"Sharpness area";
         return L"The width and height of the part of each eye's picture that is sharpened, centred on the Temporal area (and "
                L"moving with it when it follows your gaze). It is never smaller than the Temporal area: at that size, only the "
-               L"area is sharpened, as before. Larger also sharpens the fast spatial upscale around the area, fading out at the "
+               L"area is sharpened. Larger also sharpens the fast spatial upscale around the area, fading out at the "
                L"edge, for a little GPU time; all sharpens everything.\n\nLike the area, it has two values, one for while "
                L"Follow gaze is on; both are all by default. Raising the Temporal area past it raises it too. Greyed out in Bilinear "
                L"mode, with Sharpness off, or when the Temporal area is all.";
@@ -1945,13 +1945,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
         return L"Function-key shortcuts that work while you are in VR: Ctrl+F1 on/off, F2 mode, F3 debug tint, F4 sharpness, "
                L"F5 next scaling preset, F6 Sharp history, F7 Bilinear edges, F8 calibrate the eye tracking, F9 FXAA (off, "
                L"before, after), F10 FSR 3 optical flow, F11 Translation, F12 Depth warp. The app's controls follow along and "
-               L"save the change.";
+               L"save the change. The shortcuts work whichever window is in front, so switch this off if another program needs "
+               L"those keys.";
     case IDC_FXAA:
         title = L"FXAA";
         return L"FXAA anti-aliasing, before the upscale (on the game's picture, so the upscale works from it) or after it (on "
-               L"the upscaled picture), in every mode. It smooths stair-stepped edges and costs some fine detail. In testing it "
-               L"made Temporal softer either way; it steadied a game without anti-aliasing of its own, most in FSR 1 mode. "
-               L"Default off. Ctrl+F9 in VR steps through off, before and after.";
+               L"the upscaled picture), in every mode. It smooths stair-stepped edges and costs some fine detail. Depending on "
+               L"your preferences, it may be useful for softer aliasing. Default off. Ctrl+F9 in VR steps through off, before "
+               L"and after.";
     case IDC_AREA:
         title = g_s.gazeFollow ? L"Temporal area, following your gaze" : L"Temporal area";
         return L"The width and height of the part of each eye's picture that gets the full treatment: history and motion "
@@ -1960,91 +1961,93 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"60% by default, centred (about a third of the pixels, the lens's sharp centre), and 40% while Follow gaze "
                L"is on, since the area then sits wherever you look. The slider shows and sets the one for the Follow gaze "
                L"switch's state. Changing it rebuilds the histories (a brief hitch). The Sharpness area is never smaller: "
-               L"raising this past it raises it too.";
+               L"raising this past it raises it too. Greyed out in Bilinear mode.";
     case IDC_HIST:
         title = L"History strength";
         return L"How much the earlier frames may count. Each output pixel mixes this frame with the history, and the "
                L"history may weigh as much as this many new samples landing right on the pixel. At 1, a pixel a new sample "
                L"lands on squarely is half new, half history; pixels between samples lean on history, which is where the "
                L"added detail comes from.\n\nHigher: steadier, but softer and more ghosting. Lower: sharper, quicker to "
-               L"react, more shimmer. Default 1.00; on the test scene steadiness peaks around 1.";
+               L"react, more shimmer. Default 1.00; on the test scene steadiness peaks around 1. Temporal mode only.";
     case IDC_MOVING:
         title = L"Moving objects";
         return L"How far history is trusted on things that move differently from your head: avatars, hands, near objects "
                L"while you walk. Their own motion is searched for and checked first.\n\n1: they get temporal smoothing too, "
                L"with a little smearing on fast movement. 0: they get the spatial upscale, with no smearing and no temporal "
-               L"gain there. Default 0.80.";
+               L"gain there. Default 0.80. Temporal mode only.";
     case IDC_TOL:
         title = L"Motion tolerance";
         return L"How wrong the motion may look before history is dropped. vrupscale compares this frame with the previous "
                L"one moved by the motion it found, relative to the local contrast: that comes out around 0.3 to 0.6 where the "
                L"motion is right and about 1.4 where it is not. History counts fully below half this value and not at all "
                L"at it.\n\nHigher: history survives doubtful motion (more ghosting). Lower: dropped sooner (shimmer comes "
-               L"back). Default 0.30.";
+               L"back). Default 0.30. Temporal mode only.";
     case IDC_SHARPHIST:
         title = L"Sharp history";
         return L"Resamples the history with a Lanczos-3 filter instead of Catmull-Rom. The history is resampled every frame, "
                L"and Catmull-Rom's slight softening adds up; Lanczos keeps more of the finest detail (on the test scene "
                L"+1.4 dB on patterns finer than the game renders), though in the headset it is hard to see. Costs GPU time: "
-               L"36 texture reads per pixel instead of 5. Default off. Ctrl+F6 in VR.";
+               L"36 texture reads per pixel instead of 5. Temporal mode only. Default off. Ctrl+F6 in VR.";
     case IDC_BILEDGES:
         title = L"Bilinear edges";
         return L"Outside the area (Temporal and FSR 1 mode), a plain bilinear upscale instead of Catmull-Rom: softer at the "
                L"edges, where the lenses blur the most anyway, and cheaper. The centre is untouched, and the blend band still hides the border. "
-               L"Greyed out when Temporal area is all (there are no edges). Default off. Ctrl+F7 in VR.";
+               L"Greyed out in Bilinear mode, or when the Temporal area is all (there are no edges). Default off. Ctrl+F7 in VR.";
     case IDC_OFLOW:
         title = L"FSR 3 optical flow";
         return L"Estimates the motion between frames with AMD FSR 3's optical flow instead of vrupscale's own. It may hold "
-               L"up better in fast head turns, and costs more GPU time. Switching it restarts the history. Default off. "
-               L"Ctrl+F10 in VR.";
+               L"up better in fast head turns, and costs more GPU time. Switching it restarts the history. Temporal mode only. "
+               L"Default off. Ctrl+F10 in VR.";
     case IDC_DWARP:
         title = L"Depth warp";
         return L"Between the game's frames SteamVR shows the last frame again, turned to where your head now points. Depth "
                L"warp also moves it by how far your head has moved, using the depth your avatar's depth shader writes, so "
-               L"near things stop stepping back and forth when you lean or sway. It needs that shader on your avatar, with "
-               L"depth switched on in the settings file. Turning or walking with the stick, and things that move on their "
-               L"own, stay as SteamVR shows them. Costs GPU time at every refresh. Default off. Ctrl+F12 in VR.";
+               L"near things stop stepping back and forth when you lean or sway. It needs that shader on your avatar, and "
+               L"[temporal] depth=alpha and headModel=pose in the settings file; without them the switch does nothing. "
+               L"Turning or walking with the stick, and things that move on their own, stay as SteamVR shows them. Costs GPU "
+               L"time at every refresh. Temporal mode only. Default off. Ctrl+F12 in VR.";
     case IDC_GAZEFOLLOW:
         title = L"Follow gaze";
         return L"Bigscreen Beyond 2e eye tracking: the area (temporal detail, or FSR 1) moves to where you look, so the "
                L"sharp part of the picture is wherever your eyes are. It moves once your gaze leaves a small zone around the "
                L"area's centre (2% of the width); in Temporal mode the strip it uncovers catches up within a few frames. "
                L"While following, the area has its own size, 40% by default (the Temporal area slider sets it). Needs "
-               L"Bigscreen's eye tracking client with its VRCFT output on.";
+               L"Bigscreen's eye tracking client with its VRCFT output on. Greyed out in Bilinear mode.";
     case IDC_GAZESHOW:
         title = L"Show gaze";
         return L"Draws a green ring in VR where vrupscale thinks you look. Use it to check the calibration: the ring should "
-               L"sit on whatever you look at.";
+               L"sit on whatever you look at. Greyed out in Bilinear mode.";
     case IDC_CALIBRATE:
         title = L"Calibrate";
         return L"A cross appears straight ahead in both eyes: look at its centre until it goes (about 3 seconds). The "
                L"tracker's reading then becomes the offset taken off every later reading, so that straight ahead lines up. "
-               L"If your gaze wandered it fails and keeps the old calibration. Needs Temporal or FSR 1 mode and live eye tracking. "
-               L"Ctrl+F8 in VR.";
+               L"If your gaze wandered it fails and keeps the old calibration. Needs SteamVR running, Upscaling on in Temporal "
+               L"or FSR 1 mode, and live eye tracking. Ctrl+F8 in VR.";
     case IDC_CALCLEAR:
         title = L"Clear calibration";
         return L"Removes the calibration offset: the tracker's own reading is used as it is.";
     case IDC_WITHVR:
         title = L"Start with SteamVR";
-        return L"SteamVR starts this app when it starts (minimized), and the app closes when SteamVR does, putting SteamVR's "
-               L"resolution back first. So VRChat's resolution is handled every time you play without opening the app.\n\n"
+        return L"SteamVR starts this app when it starts, without its window: the page is in SteamVR's dashboard, and "
+               L"running vrupscale.exe opens the window. The app closes when SteamVR does, putting SteamVR's resolution back "
+               L"first. So VRChat's resolution is handled every time you play without opening the app.\n\n"
                L"The app adds itself to SteamVR's startup overlay apps (SteamVR settings, Startup / Shutdown) the next time "
                L"SteamVR runs while it is open. Switching it off there switches it off here too. Default on.";
     case IDC_DEFAULTS:
         title = L"Restore defaults";
-        return L"Puts every setting back to its default. Your texture choices, the eye tracking calibration and SteamVR's "
-               L"field of view are kept.";
+        return L"Puts every setting back to its default, but keeps your texture choices, the eye tracking calibration, "
+               L"SteamVR's field of view, Start with SteamVR and your DeepL key.";
     case IDC_OPENFOLDER:
         title = L"Settings file";
         return L"Opens the folder with vrupscale.ini. Settings are saved there as you change them, and apply live.";
     case IDC_INSTALL:
         title = L"Install / Update";
         return L"Puts vrupscale (its dxgi.dll) into SteamVR's bin\\win64 folder, or updates it there. SteamVR must be "
-               L"closed. Another tool's dxgi.dll there is kept aside and put back by Uninstall.";
+               L"closed. If another tool's dxgi.dll is there, Install asks first, then sets it aside; Uninstall puts it back.";
     case IDC_UNINSTALL:
         title = L"Uninstall";
-        return L"Removes vrupscale from SteamVR, and puts back another tool's dxgi.dll if Install had to set one aside "
-               L"(after asking). SteamVR must be closed.";
+        return L"Removes vrupscale from SteamVR after you confirm, and puts back another tool's dxgi.dll if Install set one "
+               L"aside. Start with SteamVR goes off too, and your settings are kept. SteamVR must be closed.";
     case IDC_TICKALL:
         title = L"Tick all";
         return L"Ticks every texture size again, so whatever looks like an eye texture is upscaled. Unticked sizes stay "
