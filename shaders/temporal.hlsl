@@ -327,6 +327,9 @@ bool HasDepth(float a) { return a < NO_DEPTH; }
 #ifndef DEPTH_MIN
 #define DEPTH_MIN 5
 #endif
+#ifndef DEPTH_LIMIT   // ... and if over DEPTH_LIMIT percent of those with depth are at the avatar shader's limit (254: the
+#define DEPTH_LIMIT 95 // camera's depth texture missing, see GLOBAL)
+#endif
 
 #if HMODEL
 // The head model. A turn of the head moves a picture made through a wide projection by more at its
@@ -1247,7 +1250,11 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             rs[0] = v[8].y; rs[1] = v[8].z; rs[2] = v[8].w;
             cnt = v[9].x;
             if (it == 0) {   // does this frame have depth? Then the counts for the log
-                const bool noD = v[9].y < DEPTH_MIN * 0.01 * max(v[9].x, 1.0);
+                // (none either where nearly all its points with depth are at the avatar shader's limit, the histogram's top
+                // bin, alpha 252 to 254: the shader writes that everywhere when the camera's depth texture is missing, an
+                // avatar without its depth light, and Unity's default reads as about 0.23 m)
+                const bool atLimit = float(gsHist[63]) > DEPTH_LIMIT * 0.01 * max(v[9].y, 1.0);
+                const bool noD = v[9].y < DEPTH_MIN * 0.01 * max(v[9].x, 1.0) || atLimit;
                 gNoD = noD ? 1.0 : 0.0;
                 const uint sb = z * DSTATS_STRIDE;
                 DStats.Store4(sb, DStats.Load4(sb) + uint4(uint(v[9].x), uint(v[9].y), noD ? 0u : 1u, noD ? 1u : 0u));
