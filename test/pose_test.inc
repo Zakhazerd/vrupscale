@@ -37,6 +37,9 @@
 // The poses (VRUPSCALE_TEST_POSES=1): each frame's head pose (without the stick's turning, as SteamVR
 // reports it) goes to the DLL as the app would send it; VRUPSCALE_TEST_POSE_LAG=1 sends it one frame late, and
 // VRUPSCALE_TEST_POSE_RACE=p a frame late with the chance p, each frame on its own (on time otherwise).
+// VRUPSCALE_TEST_POSE_PAUSE=1 sends them as the app does since 2026-12-03: none while the DLL says the compositor's own
+// poses serve every run (VuPoseShare::paused); VRUPSCALE_TEST_CB_BREAK=n has the compositor's poses refused in B from frame
+// n on (its matrices written transposed), so that the DLL must ask for the app's again.
 // VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could;
 // =2 records those draws into the command list of the first eye draw (a texture drawn twice in one list).
 // VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
@@ -315,6 +318,8 @@ struct PoseResult {
     double binoSe = 0, binoSe0 = 0;   // the two eyes: squared difference of their errors, and the left eye's own squared error
     size_t binoN = 0;
     uint32_t hash = 2166136261u;      // of every picture drawn (FNV-1a): equal runs, equal hashes
+    int pausedFrames = 0;             // (VRUPSCALE_TEST_POSE_PAUSE: frames at which the DLL didn't need the app's poses,
+    double resumeMs = -1.0;           // and how long after the compositor's were refused it asked again; -1: it didn't)
     double BinoPsnr() const { return binoN ? (binoSe > 0 ? 10.0 * log10(double(binoN) / binoSe) : 99.0) : 0.0; }
     double BinoOwn() const { return binoN ? (binoSe0 > 0 ? 10.0 * log10(double(binoN) / binoSe0) : 99.0) : 0.0; }
 };
@@ -761,6 +766,11 @@ struct PoseRun {
     // the headset log) drawn over a whole target before each frame's eye draws: a stream that isn't an eye's
     ID3D11ShaderResourceView *backdrop = nullptr;
     mutable ViewWindow backdropWin;
+    // VRUPSCALE_TEST_POSE_PAUSE=1: the head poses are sent as an app since 2026-12-03 does, none while the DLL says the
+    // compositor's own serve (VuPoseShare::paused); VRUPSCALE_TEST_CB_BREAK=n: from B's frame n on the compositor's poses
+    // are refused (its matrices written transposed), so the DLL must ask for the app's again
+    bool pauseAware = false;
+    int breakAt = -1;
 };
 
 static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D11Texture2D *app, ID3D11ShaderResourceView *views[2],
@@ -772,11 +782,29 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
     static uint32_t frameNo = 0, compFrame = 0;
     std::vector<float> orc;
     Rng raceRng(777);   // (the same race in every run)
+    // (VRUPSCALE_TEST_POSE_PAUSE: the frames at which the DLL said the app's poses weren't needed, and when it asked again)
+    int pausedFrames = 0, firstPaused = -1, resumedAt = -1;
+    bool pausedAtBreak = false;
+    LARGE_INTEGER brokeQpc = {}, resumedQpc = {};
+    const bool breaks = run.tag == 'b' && run.breakAt >= 0;
     for (int i = 0; i < q.frames; ++i) {
+        if (breaks && i == run.breakAt) {   // (the compositor's poses refused from now on)
+            g_compTranspose = true;
+            QueryPerformanceCounter(&brokeQpc);
+            pausedAtBreak = run.pauseAware && run.ps && run.ps->paused != 0;
+        }
+        const bool paused = run.pauseAware && run.ps && run.ps->paused != 0;
+        if (paused) {
+            ++pausedFrames;
+            if (firstPaused < 0) firstPaused = i;
+        } else if (breaks && i >= run.breakAt && resumedAt < 0 && firstPaused >= 0) {
+            resumedAt = i;
+            QueryPerformanceCounter(&resumedQpc);
+        }
         // the app's poses: before the compositor draws the frame (on time), after it (a frame late: POSE_LAG=1), or one or the
-        // other at random per frame (VRUPSCALE_TEST_POSE_RACE)
+        // other at random per frame (VRUPSCALE_TEST_POSE_RACE); none while the DLL doesn't need them (POSE_PAUSE)
         const bool late = run.lag != 0 || (run.race > 0.0f && raceRng.U() < run.race);
-        if (!late) PoseSend(run.ps, q.f[i], ++frameNo);   // (the app saw the frame's pose before the compositor draws it)
+        if (!late && !paused) PoseSend(run.ps, q.f[i], ++frameNo);   // (the app saw the frame's pose before the compositor draws it)
         PoseGazeAt(i);   // (VRUPSCALE_TEST_GAZE)
         if (g_compMode) {   // [temporal] poseSource: SteamVR's own record of the frame, as its distortion shader reads it
             ++compFrame;
@@ -833,11 +861,24 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
             outs[e] = std::move(out);
         }
         if (i >= warm) PoseBinocular(q, i, cls[0][i], cls[1][i], outs[0], outs[1], res);
-        if (late) PoseSend(run.ps, q.f[i], ++frameNo);   // (only after: the compositor drew it with the frame before's)
+        if (late && !paused) PoseSend(run.ps, q.f[i], ++frameNo);   // (only after: the compositor drew it with the frame before's)
         if (i >= warm) PoseFlow(q, i, measure, res, run.jitFrames);
         Sleep(4);   // > dedupeMs: the next draw of a texture is a new compositor frame
     }
     if (g_forceFlow) g_forceFlow(0.0f, 0.0f, 0);
+    if (breaks) g_compTranspose = false;
+    if (run.pauseAware) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const double ms = resumedAt >= 0 ? (double)(resumedQpc.QuadPart - brokeQpc.QuadPart) * 1000.0 / (double)f.QuadPart : -1.0;
+        printf("         %c: the app's poses not needed (VuPoseShare::paused) at %d of %d frames, from frame %d%s", run.tag - 32,
+               pausedFrames, q.frames, firstPaused, breaks ? "" : "\n");
+        if (breaks)
+            printf("; the compositor's refused from frame %d (%s then), asked for again at frame %d (%.0f ms later)\n", run.breakAt,
+                   pausedAtBreak ? "not needed" : "needed already", resumedAt, ms);
+        res.pausedFrames = pausedFrames;
+        res.resumeMs = pausedAtBreak ? ms : -2.0;
+    }
     // [temporal] frames: what the DLL counted for each eye's stream (RingAdvance in temporal.hlsl)
     typedef int (*PFN_DebugFrames)(int, uint32_t *);
     static PFN_DebugFrames debugFrames = (PFN_DebugFrames)GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "VrUpscaleDebugFrames");
@@ -1073,6 +1114,11 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     run.window = atoi(EnvStr("VRUPSCALE_TEST_POSE_WINDOW"));
     if (run.window) printf("         SteamVR's VR View first: both eyes over a window before each frame's eye draws%s\n",
                            run.window == 2 ? ", in the first eye draw's command list" : "");
+    run.pauseAware = EnvStr("VRUPSCALE_TEST_POSE_PAUSE")[0] == '1' && ps != nullptr;
+    run.breakAt = EnvStr("VRUPSCALE_TEST_CB_BREAK")[0] ? atoi(EnvStr("VRUPSCALE_TEST_CB_BREAK")) : -1;
+    if (run.pauseAware)
+        printf("         head poses sent as the app does since 2026-12-03: none while the DLL says the compositor's serve%s\n",
+               run.breakAt >= 0 ? "; the compositor's refused in B from a frame on" : "");
     ID3D11Texture2D *backdropTex = nullptr;
     if (EnvStr("VRUPSCALE_TEST_BACKDROP")[0] == '1') {   // (the left eye's first frame, depth and all, in a texture of its own)
         std::vector<Image> one = { q.in[0][0] };
@@ -1129,6 +1175,18 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     WriteIni(ini);
     Pump(g);
     PoseResult rb = Variant('b', ovB);
+    if (run.pauseAware && !noRun) {
+        // the DLL says it doesn't need the app's poses while the compositor's own serve every run, and asks again soon
+        // after they stop (POSE's counts are read every half second where the table is read on the GPU)
+        if (g_compMode)
+            CHECK(rb.pausedFrames > 0, "pose scene: the app's poses not needed while the compositor's serve (%d frames of B)", rb.pausedFrames);
+        else
+            CHECK(rb.pausedFrames == 0, "pose scene: without the compositor's poses the app's are always needed (%d frames paused)",
+                  rb.pausedFrames);
+        if (g_compMode && run.breakAt >= 0)   // (-2: they were needed already when the compositor's were refused)
+            CHECK(rb.resumeMs >= 0.0 && rb.resumeMs < 1500.0, "pose scene: the app's poses asked for again %.0f ms after the "
+                  "compositor's were refused", rb.resumeMs);
+    }
     if (ps) UnmapViewOfFile(ps);
     if (psMap) CloseHandle(psMap);
     if (run.backdrop && !noRun) {

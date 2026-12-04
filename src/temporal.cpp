@@ -1685,7 +1685,7 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         if (src == 0) known = false;
         if (!gpu) {
             if (known || switched) s->poseSrc = src;
-            CompositorNoteRun(known ? src : 0, switched);
+            CompositorNoteRun(known ? src : 0, switched, n == 2 || s->side == 0 || s->side == 1);
         }
         for (UINT z = 0; z < n && known; ++z) {
             const int eye = n == 2 ? (int)(link->first + z) : s->side;

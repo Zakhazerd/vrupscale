@@ -238,7 +238,10 @@ typedef struct VuPoseShare {
     volatile int32_t seq;             // the app's seqlock over what follows
     uint32_t count;                   // poses written so far (one per game frame); the last kVuPoseRing are in the ring
                                       // (index = n % kVuPoseRing)
-    uint32_t reserved;
+    volatile uint32_t paused;         // set by the DLL (since 2026-12-03; 0 before, and from a DLL of before): 1 while the
+                                      // compositor's own poses serve every run ([temporal] poseSource), so that the app
+                                      // need not ask SteamVR for its records; it keeps its connection, and asks again as
+                                      // soon as this is 0. An app of before asks all the same. Not under the seqlock.
     float eyeToHead[2][12];           // each eye's pose in the head (IVRSystem::GetEyeToHeadTransform; left, right)
     VuPose ring[kVuPoseRing];
 } VuPoseShare;

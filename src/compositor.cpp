@@ -1199,6 +1199,20 @@ bool CompositorLatch(CompPose &cp)
     return true;
 }
 
+// The app's poses as the fallback ([temporal] poseSource auto): when an eye's run last had the compositor's own poses, and
+// when one last fell back to the app's or went without (on the CPU's table each run says, CompositorNoteRun; on the GPU's
+// POSE's counts, every half second, CompositorNoteGpu). While the compositor's have served every run for a while the app
+// need not ask SteamVR for its records (ControlTick: VuPoseShare::paused).
+static volatile LONGLONG g_servedQpc = 0, g_fellBackQpc = 0;
+
+static void NoteServed(bool served, bool fellBack)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    if (served) InterlockedExchange64(&g_servedQpc, t.QuadPart);
+    if (fellBack) InterlockedExchange64(&g_fellBackQpc, t.QuadPart);
+}
+
 bool CompositorNoteGpu(const uint32_t *v, uint32_t *prev)
 {
     // what changed since this device's last read (counts: words 0..21, from zero when its buffer was made; 22 is the most so
@@ -1214,6 +1228,9 @@ bool CompositorNoteGpu(const uint32_t *v, uint32_t *prev)
     // a warp may be planned on the table (temporal.cpp's StreamWarpPlan), as which texture is shown is known on the GPU
     const uint32_t shownOk = v[23] - prev[23], shownBad = v[35] - prev[35];
     const bool ok = shownOk > 0 && shownBad == 0 && d[7] == 0;
+    // (the app's poses as the fallback: runs posed from the compositor, and runs posed from the app or without poses;
+    // runs of an older texture of the eye's, which process nothing, are in neither)
+    if (g_wanted) NoteServed(d[2] > 0, d[3] + d[4] > 0);
     g_gpuAcc[23] += shownOk;
     g_gpuAcc[35] += shownBad;
     for (int i = 36; i < 40; ++i) g_gpuAcc[i] += v[i] - prev[i];   // (the index or the fallback; frames listed ahead)
@@ -1242,11 +1259,19 @@ void CompositorNoteNewFrame() { InterlockedIncrement(&g_newFrames); }
 
 void CompositorNoteWait() { InterlockedIncrement(&g_waits); }
 
-void CompositorNoteRun(int src, bool switched)
+void CompositorNoteRun(int src, bool switched, bool eye)
 {
     if (!g_wanted) return;
     InterlockedIncrement(src == 2 ? &g_runsComp : (src == 1 ? &g_runsApp : &g_runsNone));
     if (switched) InterlockedIncrement(&g_switches);
+    if (eye) NoteServed(src == 2, src != 2);
+}
+
+bool CompositorPosesServe(LONGLONG now)
+{
+    // (served within the last 1.5 s, three of POSE's counts; nothing fell back for 2 s)
+    const LONGLONG f = g_qpf.QuadPart, served = g_servedQpc, fell = g_fellBackQpc;
+    return g_wanted && served != 0 && now - served < f * 3 / 2 && (fell == 0 || now - fell > 2 * f);
 }
 
 void CompositorTick()

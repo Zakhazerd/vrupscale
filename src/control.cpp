@@ -543,6 +543,18 @@ void ControlTick()
     if (g_poses) {   // the app sends SteamVR's head poses only while they are of use
         const uint32_t want = g_cfg.headModel == 2 && g_cfg.enabled && g_cfg.mode == Mode::Temporal ? 1u : 0u;
         if (g_poses->wanted != want) g_poses->wanted = want;
+        // ... and need not ask SteamVR for them while the compositor's own serve every run (an app of before 2026-12-03
+        // asks all the same); it asks again as soon as a run falls back to them (CompositorPosesServe)
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const uint32_t paused = want && CompositorPosesServe(now.QuadPart) ? 1u : 0u;
+        if (g_poses->paused != paused) {
+            g_poses->paused = paused;
+            static LONG said = 0;
+            if (said < 20 && ++said)
+                LOGI("control: %s", paused ? "the compositor's own poses serve every run: the app need not ask SteamVR for its records"
+                                           : "a run falls back to the app's poses (or goes without): the app asks SteamVR for them again");
+        }
     }
     if (!g_sh) return;
     int32_t seq = g_sh->settingsSeq;

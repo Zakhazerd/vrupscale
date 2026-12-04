@@ -582,7 +582,11 @@ LONG CompositorGpuEpoch();        // moves on whenever the reader lets go of eve
 // it is the draw's other texture)
 void StreamNoteGpuTable(StreamLink *link, CompPose &cp, LONGLONG now);
 void CompositorNoteNewFrame();    // (for the stats line)
-void CompositorNoteRun(int src, bool switched);   // (a run's poses came from: 0 nowhere, 1 the app, 2 the compositor)
+// (a run's poses came from: 0 nowhere, 1 the app, 2 the compositor; eye: the run is of an eye's stream)
+void CompositorNoteRun(int src, bool switched, bool eye);
+// The compositor's own poses have served every eye's run lately (posed from the compositor within 1.5 s, nothing posed
+// from the app or without poses for 2 s): the app need not ask SteamVR for its records (control.cpp: VuPoseShare::paused)
+bool CompositorPosesServe(LONGLONG now);
 void CompositorTick();            // render thread: the settings (watching on / off)
 void CompositorLogStats(double seconds);
 // temporal.cpp: cp's frame into link's stream's record of its eyes' frames; fills cp.prev* (the frame before it)

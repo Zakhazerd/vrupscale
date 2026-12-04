@@ -125,8 +125,13 @@ DWORD WINAPI PoseThread(LPVOID)
                 FrameTiming t;
                 memset(&t, 0, sizeof(t));
                 t.size = sizeof(t);
-                if (comp && ((PFN_FrameTiming)comp[kCompFrameTiming])(&t, 0) && t.hmdPose.valid &&
-                    (!haveLast || memcmp(&t.hmdPose.m, &last, sizeof(last)) != 0)) {   // a new game frame
+                if (ps->paused) {
+                    // The DLL reads the compositor's own poses right (VuPoseShare::paused): SteamVR isn't asked meanwhile. The
+                    // connection stays, and asking starts again within this wait once the DLL needs the poses again.
+                    haveLast = false;
+                    pause = 20;
+                } else if (comp && ((PFN_FrameTiming)comp[kCompFrameTiming])(&t, 0) && t.hmdPose.valid &&
+                           (!haveLast || memcmp(&t.hmdPose.m, &last, sizeof(last)) != 0)) {   // a new game frame
                     last = t.hmdPose.m;
                     haveLast = true;
                     VuPose v;
@@ -211,6 +216,27 @@ int PoseFeedSelfTest(std::wstring &report)
     Sleep(1500);
     VuPoseShare a;
     memcpy(&a, (const void *)ps, sizeof(a));
+    // the DLL reads the compositor's own poses right (paused): nothing is asked of SteamVR meanwhile, the connection stays;
+    // then it needs them again: the next game frame's pose comes as soon as SteamVR has it
+    ps->paused = 1;
+    Sleep(100);   // (a pose already being written finishes)
+    const uint32_t pausedAt = ps->count;
+    const bool linkKept = PoseFeedWantsLink();
+    Sleep(600);
+    const uint32_t pausedEnd = ps->count;
+    LARGE_INTEGER pf, p0, p1;
+    QueryPerformanceFrequency(&pf);
+    QueryPerformanceCounter(&p0);
+    ps->paused = 0;
+    p1 = p0;
+    while (ps->count == pausedEnd) {
+        QueryPerformanceCounter(&p1);
+        if ((p1.QuadPart - p0.QuadPart) * 1000 > pf.QuadPart * 1000) break;
+        Sleep(1);
+    }
+    const double resumeMs = (double)(p1.QuadPart - p0.QuadPart) * 1000.0 / (double)pf.QuadPart;
+    const bool resumed = ps->count != pausedEnd;
+    Sleep(200);
     ps->wanted = 0;   // the DLL no longer asks: the thread stops writing
     Sleep(700);
     const uint32_t after = ps->count;
@@ -239,7 +265,11 @@ int PoseFeedSelfTest(std::wstring &report)
     Check(steps, Fmt(L"each pose the head's turn of one game frame on (1.35 degrees; off by %.4f at most)", worst));
     Check(times, Fmt(L"written as the frames came (%.0f to %.0f ms apart)", gapLo, gapHi));
     Check(frames, L"SteamVR's frame index with each");
-    Check(after == ps->count && after <= a.count + 2, Fmt(L"nothing more once the DLL stops asking (%u, then %u)", a.count, after));
+    Check(pausedEnd == pausedAt && linkKept, Fmt(L"nothing asked while the DLL says the compositor's poses serve (%u, then %u), "
+                                                 L"the connection kept", pausedAt, pausedEnd));
+    Check(resumed && resumeMs < 100.0, Fmt(L"asked again at once when the DLL needs them: a pose %.0f ms later (a game frame every %d ms)",
+                                           resumeMs, frameMs));
+    Check(after == ps->count && after <= pausedEnd + 10, Fmt(L"nothing more once the DLL stops asking (%u, then %u)", pausedEnd, after));
     UnmapViewOfFile(ps);
     CloseHandle(map);
     g_channelName = saved;
