@@ -15,7 +15,8 @@
 # ms", default "8 2500"; a game frame every FRAME_MS, default 45): the labels must stand still too,
 # placed with the pose each captured frame was rendered with. RECORDS=late: the stub hands out a
 # frame's record a frame late. POSE=guess|after|counted|before|compositor: [translate] poseFrame.
-# CB=map (default; update, offset, copy, ring): the compositor's own record of each frame is in its distortion
+# CB=map (default; update, offset, copy, ring, hidden: the table of frames copied from a buffer the DLL doesn't see
+# written, as in the headset, which it then reads back from the GPU for the captures): the compositor's own record of each frame is in its distortion
 # shader's constant buffers at the eye draws, the DLL reads it at each capture and the app places the
 # texts with it; CB=0: no such buffers, and the app finds the frames' poses among SteamVR's records.
 # CB_LATE=1 (the turning scene): the buffers are a frame off, which the app must find out.

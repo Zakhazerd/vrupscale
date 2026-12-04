@@ -38,8 +38,9 @@
 // picture, and the others sit in it where signs twice as far away would. The app must take the
 // signs' distances from the alpha.
 //
-// The compositor's own record of each frame (VRUPSCALE_TEST_TEXT_CB=map, the default; update, offset:
-// how the buffers are written, as temporal_tests.inc's CompBind says; 0: none): SteamVR's distortion
+// The compositor's own record of each frame (VRUPSCALE_TEST_TEXT_CB=map, the default; update, offset, copy, ring, hidden:
+// how the buffers are written, as temporal_tests.inc's CompBind says (hidden: the table of frames copied from a buffer
+// the DLL doesn't see written, as in the headset; the DLL reads the captures' poses back from the GPU); 0: none): SteamVR's distortion
 // shader's constant buffers are bound at the eye draws, holding the pose the frame shown was "rendered"
 // with: the stub's head (STUB_HEAD, and its swing in the turning scene) and eyes. The DLL reads them at
 // the draw a picture is taken at, and the app places that picture's texts with the pose.
@@ -236,7 +237,9 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
     const bool vrView = EnvStr("VRUPSCALE_TEST_TEXT_VRVIEW")[0] != '0';   // (0: without the VR View's draws)
     // the compositor's own record of each frame, in its distortion shader's constant buffers at the eye draws
     const std::string cbm = EnvStr("VRUPSCALE_TEST_TEXT_CB");
-    const int cbMode = cbm == "0" || cbm == "none" ? 0 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 : (cbm == "ring" ? 5 : 1))));
+    const int cbMode = cbm == "0" || cbm == "none" ? 0 : (cbm == "update" ? 2 : (cbm == "offset" ? 3 : (cbm == "copy" ? 4 :
+                       (cbm == "ring" ? 5 : (cbm == "hidden" ? 6 : 1)))));
+    if (cbMode == 6) LoadDebugExports();   // ("hidden": the DLL's hook that keeps the harness's write of the table from it)
     const bool cbLate = cbMode && EnvStr("VRUPSCALE_TEST_TEXT_CB_LATE")[0] == '1';
     const bool cbOk = cbMode && CompInit(g, cbMode);
     uint32_t cbFrame = 1000;
@@ -252,7 +255,8 @@ static void ServeText(Gfx &g, int seconds, bool sharedOk)
            unsteady ? ", the unsteady scene" : (turning ? ", the turning scene" : (depthAlpha ? ", depth in the alpha" : "")),
            !cbMode ? "" : (!cbOk ? ", the compositor's records: buffers not made" :
                            (cbMode == 1 ? ", the compositor's records: map" : (cbMode == 2 ? ", the compositor's records: update" :
-                           (cbMode == 3 ? ", the compositor's records: offset" : (cbMode == 4 ? ", the compositor's records: copy" : ", the compositor's records: ring"))))),
+                           (cbMode == 3 ? ", the compositor's records: offset" : (cbMode == 4 ? ", the compositor's records: copy" :
+                           (cbMode == 5 ? ", the compositor's records: ring" : ", the compositor's records: hidden (the table read on the GPU)")))))),
            cbLate ? ", a frame off" : "", cbOk && EnvStr("STUB_RAW")[0] ? ", in the raw space" : "");
     fflush(stdout);
     const DWORD start = GetTickCount();

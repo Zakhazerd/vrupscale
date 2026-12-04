@@ -15,6 +15,14 @@
 //     picture (VuCaptureEye::pose). The buffers are watched while Translation is on, also when
 //     [temporal] headModel isn't pose. A draw's buffers are known from the first read on, and what
 //     SteamVR writes into them from then on: the first eye of the first capture has no pose.
+//     Where SteamVR copies its table of frames from a buffer the CPU never sees written (seen in
+//     the headset, 2026-12-03), the table can't be read at the draw: the draw's own cb2 and cb3 (the
+//     table and the frame the shader picks) are copied on the draw's context into a buffer of ours,
+//     with the capture's round in a stamp written after them, and read back on the immediate
+//     context once the stamp says the copies ran (CaptureTick, from RenderTick: a refresh or two
+//     later). The capture goes to the app then, with the pose of the frame its picture shows (the
+//     texture's slot in the table), or after kPoseWaitMs without it. Our copies read SteamVR's
+//     buffers; nothing of SteamVR's is written.
 //   - Where that can't be read: a game hands the compositor another texture with every frame, so
 //     each eye's frames are counted by the changes of the texture drawn for it. A capture carries the
 //     count (VuCaptureEye::shown) and how long that frame had been on show (VuCapture::shownUs), and
@@ -57,6 +65,21 @@ LONGLONG g_sinceQpc = 0;       // the first draw since Translation was switched 
 const TexState *g_shownTex[2] = {};
 LONGLONG g_shownQpc[2] = {};
 uint32_t g_shownCount[2] = {};
+// Each eye's pose where the table of frames is read on the GPU (see the top): the draw's cb2 and cb3 copied into `table`,
+// the round into `stamp` after them, both copied into the staging buffers on the immediate context and read back there
+struct GpuPose {
+    ID3D11Device *dev = nullptr;   // key only
+    Ref<ID3D11Buffer> table, stamp, stTable, stStamp;
+    bool failed = false;           // (this device: no buffers; not tried again)
+    bool pending = false;          // copied at the draw, not read back yet
+    bool issued = false;           // the staging copies issued (since the last stamp that didn't match)
+    int entry = -1, side = -1;
+};
+GpuPose g_gp[2];
+bool g_posesWait = false;      // the capture is complete but for its poses on the GPU
+LONGLONG g_posesQpc = 0;       // since when
+bool g_roundGpu = false;       // the capture's pose came that way (for the log)
+constexpr int kPoseWaitMs = 100;
 
 void DropEye(EyeTex &e) { e = EyeTex(); }
 
@@ -101,24 +124,109 @@ ID3D11Texture2D *EnsureEye(int i, ID3D11Device *dev, UINT w, UINT h, DXGI_FORMAT
     return e.tex.Get();
 }
 
-void Publish()
+bool EnsureGpuPose(GpuPose &p, ID3D11Device *dev)
 {
-    g_open = false;
-    if (!g_round.eyes) return;
+    if (p.dev == dev) return !p.failed;
+    p = GpuPose();
+    p.dev = dev;
+    const D3D11_BUFFER_DESC t = { kCapTableBytes, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,
+                                  D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+    const D3D11_BUFFER_DESC s = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+    const D3D11_BUFFER_DESC st = { kCapTableBytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+    const D3D11_BUFFER_DESC ss = { 16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+    p.failed = FAILED(dev->CreateBuffer(&t, nullptr, p.table.Put())) || FAILED(dev->CreateBuffer(&s, nullptr, p.stamp.Put())) ||
+               FAILED(dev->CreateBuffer(&st, nullptr, p.stTable.Put())) || FAILED(dev->CreateBuffer(&ss, nullptr, p.stStamp.Put()));
+    return !p.failed;
+}
+
+void PublishNow()
+{
     // (said once each way: whether the pictures carry their frame's pose)
     const VuCaptureEye *posed = (g_round.eyes & 1) && g_round.eye[0].poseValid ? &g_round.eye[0] :
                                 ((g_round.eyes & 2) && g_round.eye[1].poseValid ? &g_round.eye[1] : nullptr);
     g_poseless = posed ? 0 : g_poseless + 1;
     if (posed && g_loggedPose != 1) {
         g_loggedPose = 1;
-        LOGI("translate: the pictures carry the pose their frame was rendered with, from the compositor's own record "
-             "(capture %u: SteamVR's frame %u)", g_round.round, posed->poseFrame);
+        LOGI("translate: the pictures carry the pose their frame was rendered with, from the compositor's own record%s "
+             "(capture %u: SteamVR's frame %u)", g_roundGpu ? ", read back from a copy of the draw's table of frames" : "",
+             g_round.round, posed->poseFrame);
     } else if (!posed && g_poseless == 12 && g_loggedPose != 2) {
         g_loggedPose = 2;
         LOGI("translate: the compositor's record of the frames isn't read (the 'compositor poses' lines say why): the app "
              "finds each picture's pose among SteamVR's frame records itself");
     }
     ControlPublishCapture(g_round);
+}
+
+void Publish()
+{
+    g_open = false;
+    if (!g_round.eyes) return;
+    if (g_gp[0].pending || g_gp[1].pending) {   // (its poses are on the GPU yet: CaptureTick sends it once they are read)
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        g_posesWait = true;
+        g_posesQpc = t.QuadPart;
+        return;
+    }
+    PublishNow();
+}
+
+// A capture waiting for its poses on the GPU: the staging copies issued, then read back once done (never waiting) and
+// checked by their stamp (the copies at the draw run when its command list does: a copy issued before that holds the
+// capture before's); out it goes when every eye's is read, or after kPoseWaitMs as it is.
+void ReadPoses(ID3D11DeviceContext *ctx, LONGLONG now)
+{
+    const bool late = now - g_posesQpc > g_qpf.QuadPart * kPoseWaitMs / 1000;
+    Ref<ID3D11Device> dev;
+    ctx->GetDevice(dev.Put());
+    for (int e = 0; e < 2; ++e) {
+        GpuPose &p = g_gp[e];
+        if (!p.pending) continue;
+        if (late || dev.Get() != p.dev) {
+            p.pending = false;
+            continue;
+        }
+        if (!p.issued) {
+            ctx->CopyResource(p.stTable.Get(), p.table.Get());
+            ctx->CopyResource(p.stStamp.Get(), p.stamp.Get());
+            p.issued = true;
+            continue;
+        }
+        D3D11_MAPPED_SUBRESOURCE m;
+        HRESULT hr = ctx->Map(p.stStamp.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
+        if (FAILED(hr)) {
+            p.pending = false;
+            continue;
+        }
+        uint32_t stamp = 0;
+        memcpy(&stamp, m.pData, sizeof(stamp));
+        ctx->Unmap(p.stStamp.Get(), 0);
+        if (stamp != g_round.round) {   // (copied before the draw's command list ran: again)
+            p.issued = false;
+            continue;
+        }
+        hr = ctx->Map(p.stTable.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
+        if (SUCCEEDED(hr)) {
+            VuCaptureEye &ce = g_round.eye[e];
+            uint32_t frame = 0;
+            float pose[12];
+            if (CompositorTableEntry((const uint8_t *)m.pData, p.entry, p.side, &frame, pose)) {
+                ce.poseValid = 1;
+                ce.poseFrame = frame;
+                memcpy(ce.pose, pose, sizeof(ce.pose));
+                g_roundGpu = true;
+            }
+            ctx->Unmap(p.stTable.Get(), 0);
+        }
+        p.pending = false;
+    }
+    if (!g_gp[0].pending && !g_gp[1].pending) {
+        g_posesWait = false;
+        PublishNow();
+    }
 }
 
 // Straight ahead in an eye's picture (0..1 from the top left), from the projection SteamVR reports
@@ -146,8 +254,9 @@ UINT Place(float t, UINT origin, UINT pic, UINT size)
 }
 
 // eyeDraw: the draw it is taken at shows that eye (its viewport says so), so the compositor's record read at it is
-// that eye's frame. Not so where a texture holding both eyes is taken by its slices at a draw that doesn't tell.
-void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int side, bool eyeDraw)
+// that eye's frame. Not so where a texture holding both eyes is taken by its slices at a draw that doesn't tell. entry:
+// the texture's slot in SteamVR's table of frames (-1 not known).
+void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int side, bool eyeDraw, int entry)
 {
     if (g_round.eyes & (1u << eye)) return;
     ID3D11Texture2D *proxy = ts->proxy.Get();
@@ -188,6 +297,16 @@ void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int si
             e.poseValid = 1;
             e.poseFrame = cp.frameId;
             memcpy(e.pose, cp.render, sizeof(e.pose));
+        } else if (cp.gpuTable && (side == 0 || side == 1)) {   // the table on the GPU: copied now, read back later
+            GpuPose &p = g_gp[eye];
+            if (dev && EnsureGpuPose(p, dev.Get()) && CompositorCopyDrawTable(ctx, ctx1.Get(), p.table.Get())) {
+                const uint32_t stamp[4] = { g_round.round, 0, 0, 0 };   // (after the copies: when it is there, so are they)
+                ctx->UpdateSubresource(p.stamp.Get(), 0, nullptr, stamp, 0, 0);
+                p.pending = true;
+                p.issued = false;
+                p.entry = entry;
+                p.side = side;
+            }
         }
     }
     g_round.eyes |= 1u << eye;
@@ -196,7 +315,7 @@ void TakeEye(ID3D11DeviceContext *ctx, TexState *ts, int eye, UINT slice, int si
 
 } // namespace
 
-void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG now)
+void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG now, int entry)
 {
     if (!g_cfg.translate || !ts || ts->failed) return;
     const LONGLONG f = g_qpf.QuadPart;
@@ -236,6 +355,11 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         if (g_lastQpc != 0 && (double)(now - g_lastQpc) < period * (double)f) return;
         // (the other eye only starts one if the first has not been drawn for a while: one eye alone)
         if (side >= 0 && eye != g_firstEye && firstSeen != 0 && now - firstSeen < f / 10) return;
+        if (g_posesWait) {   // (the one before still waits for its poses: it goes out without them)
+            g_gp[0].pending = g_gp[1].pending = false;
+            g_posesWait = false;
+            PublishNow();
+        }
         if (!g_loggedOn) {
             g_loggedOn = true;
             LOGI("translate: handing the app %d px of each eye's picture, %.1f times a second", g_cfg.captureSize,
@@ -250,6 +374,7 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         g_openQpc = g_lastQpc = now;
         g_round = VuCapture();
         g_round.round = ++g_rounds;
+        g_roundGpu = false;
         g_round.qpc = now;
         // how long the frame it shows had been on show (of the eye it starts with)
         const int e = both && side < 0 ? 0 : eye;
@@ -257,21 +382,25 @@ void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG no
         g_round.shownUs = us < 0 ? 0 : (int32_t)(us > 2000000000 ? 2000000000 : us) + 1;
     }
     if (both && side < 0) {
-        TakeEye(ctx, ts, 0, 0, 0, false);
-        TakeEye(ctx, ts, 1, 1, 1, false);
+        TakeEye(ctx, ts, 0, 0, 0, false, -1);
+        TakeEye(ctx, ts, 1, 1, 1, false, -1);
     } else {
-        TakeEye(ctx, ts, eye, both ? (UINT)eye : 0u, side, side >= 0);
+        TakeEye(ctx, ts, eye, both ? (UINT)eye : 0u, side, side >= 0, entry);
     }
     if (g_round.eyes == 3) Publish();
 }
 
-void CaptureTick(LONGLONG now)
+void CaptureTick(ID3D11DeviceContext *ctx, LONGLONG now)
 {
+    if (g_posesWait && ctx) ReadPoses(ctx, now);
     if (g_open && now - g_openQpc > g_qpf.QuadPart / 50) Publish();
     if (!g_cfg.translate && (g_eye[0].dev || g_eye[1].dev || g_loggedOn)) {
         g_open = false;
         DropEye(g_eye[0]);
         DropEye(g_eye[1]);
+        g_gp[0] = GpuPose();
+        g_gp[1] = GpuPose();
+        g_posesWait = false;
         g_lastQpc = 0;
         g_drawQpc[0] = g_drawQpc[1] = g_pause[0] = g_pause[1] = g_sinceQpc = 0;
         g_shownTex[0] = g_shownTex[1] = nullptr;   // (the counts go on: the app tells a new count from an old one by its going back)

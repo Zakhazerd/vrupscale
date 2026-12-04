@@ -1603,7 +1603,7 @@ void RenderTick(ID3D11DeviceContext *ctx)
     GazeTick();
     ConfigTick();
     CompositorTick();   // ([temporal] poseSource: watching SteamVR's constant buffers on or off with the settings)
-    CaptureTick(now.QuadPart);
+    CaptureTick(ctx, now.QuadPart);
     if (now.QuadPart - g_lastProbePoll > f / 20) {   // content rectangles (render size)
         g_lastProbePoll = now.QuadPart;
         Ref<ID3D11Device> dev;
@@ -2012,7 +2012,7 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
             // frames old or one not shown yet, and three "new frames" a draw). Which one: the entry read at the draw (the
             // CPU's table); where the table is read on the GPU, cb3's fallback (the frame on show, or at a frame's first
             // showing the one before it). Not known: as before.
-            int eyes = 0, first = -1, shown = -1;
+            int eyes = 0, first = -1, shown = -1, entry = -1;
             for (int i = 0; i < n; ++i)
                 if (cand[i].side >= 0) {
                     if (first < 0) first = i;
@@ -2026,9 +2026,12 @@ void OnBeforeDraw(ID3D11DeviceContext *ctx)
                 const uint32_t e = cp.valid ? (uint32_t)cp.entry : (cp.gpuTable ? cp.fallback : 3u);
                 for (int i = 0; i < n && shown < 0 && e < 3; ++i)
                     if (cand[i].side >= 0 && (cand[i].slots & (1u << e))) shown = i;
+                // (where the table is read on the GPU, the picture's frame is the one of the slot it is bound at)
+                if (shown >= 0 && !cp.valid && cp.gpuTable) entry = (int)e;
             }
             for (int i = 0; i < n; ++i)
-                if (shown < 0 || cand[i].side < 0 || i == shown) CaptureAtDraw(ctx, cand[i].ve->tex.Get(), cand[i].side, now);
+                if (shown < 0 || cand[i].side < 0 || i == shown)
+                    CaptureAtDraw(ctx, cand[i].ve->tex.Get(), cand[i].side, now, i == shown ? entry : -1);
         }
     } captureAfter = { ctx, cs->ctx1, cand, nc, now.QuadPart };
     // [temporal] depthWarp: when this function is done (the work issued or queued), a draw in the headset (the viewport one

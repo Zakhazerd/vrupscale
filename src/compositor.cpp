@@ -1130,6 +1130,48 @@ bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off)
     return true;
 }
 
+bool CompositorCopyDrawTable(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, ID3D11Buffer *dst)
+{
+    ID3D11Buffer *b[4] = {};
+    UINT first[4] = {}, num[4] = {};
+    if (ctx1) ctx1->VSGetConstantBuffers1(0, 4, b, first, num);
+    else ctx->VSGetConstantBuffers(0, 4, b);
+    bool ok = b[2] && b[3];
+    for (int k = 2; k <= 3 && ok; ++k) {
+        D3D11_BUFFER_DESC d = {};
+        b[k]->GetDesc(&d);
+        const UINT off = first[k] * 16, need = k == 2 ? kCb2Need : kCb3Need;
+        ok = off + need <= d.ByteWidth && (num[k] == 0 || num[k] * 16 >= need);
+        if (!ok) break;
+        const D3D11_BOX box = { off, 0, 0, off + need, 1, 1 };
+        ctx->CopySubresourceRegion(dst, 0, k == 2 ? 0u : kCapCb3At, 0, 0, b[k], 0, &box);
+    }
+    for (ID3D11Buffer *x : b)
+        if (x) x->Release();
+    return ok;
+}
+
+bool CompositorTableEntry(const uint8_t *bytes, int entry, int eye, uint32_t *frameId, float pose[12])
+{
+    static_assert(kCb2Need <= kCapCb3At && kCapCb3At + kCb3Need <= kCapTableBytes, "the capture's copy of cb2 and cb3");
+    if (eye < 0 || eye > 1) return false;
+    const uint8_t *c2 = bytes, *c3 = bytes + kCapCb3At;
+    const uint32_t index = U32(c2, 0), fallback = U32(c3, 384), target = U32(c3, 388);
+    if (index > 2 || fallback > 2) return false;
+    const uint32_t k = entry >= 0 && entry <= 2 ? (uint32_t)entry : (U32(c2, 16 + index * 928 + 8) != target ? fallback : index);
+    CompPose::Cand c;
+    int why = 0;
+    if (!DecodeEntry(c2, k, (uint32_t)eye, c, why, false)) return false;
+    float cur[16], current[12];
+    memcpy(cur, c3, sizeof(cur));
+    if (!Rigid(cur, current, nullptr)) return false;
+    const double dx = current[3] - c.render[3], dy = current[7] - c.render[7], dz = current[11] - c.render[11];
+    if (dx * dx + dy * dy + dz * dz > 0.25 * 0.25) return false;
+    *frameId = c.frameId;
+    memcpy(pose, c.render, sizeof(c.render));
+    return true;
+}
+
 LONG CompositorGpuEpoch() { return g_gpuEpoch; }
 
 bool CompositorLatchSeen() { return g_latchSeen != 0; }

@@ -311,7 +311,8 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
     // them (a game frame is on show for two draws here): each picture must be of the texture the draw shows, and the eye's
     // frames counted once each. With the table of frames read on the CPU ("map") the entry shown is known at the draw, and
     // the picture carries its frame's pose; read on the GPU ("hidden", as in the headset) the draw goes by cb3's
-    // fallback: the frame on show, or at a frame's first showing the one before it.
+    // fallback: the frame on show, or at a frame's first showing the one before it, and the picture carries that frame's
+    // pose, read back from a copy of the draw's table (so the capture reaches the app a refresh or two after the draw).
     for (int tb = 0; tb < 2; ++tb) {
         Ini("fsr", 1, 15.0f);
         ID3D11Texture2D *tex[3][2] = {};
@@ -333,6 +334,10 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
             last = c.round;
         }
         Image prevDrawn[2], curDrawn[2];
+        // What each of the last draws showed, and when: a capture is judged by the draw it was taken at (VuCapture::qpc).
+        // With the table on the GPU it reaches the app a refresh or two later, once its pose is read back.
+        struct Drawn { LONGLONG t = 0; Image now[2], before[2]; uint32_t id = 0; int fr = -1; };
+        Drawn hist[8];
         const DWORD t0 = GetTickCount();
         for (int i = 0; made && GetTickCount() - t0 < 1400; ++i) {
             const int fr = i / 2;
@@ -344,6 +349,8 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
                     prevDrawn[e] = curDrawn[e];
                 }
             }
+            LARGE_INTEGER drawQpc;
+            QueryPerformanceCounter(&drawQpc);
             g_compVsync += 2;
             const double a = 0.3 + 0.002 * fr, ca = cos(a), sa = sin(a);
             Image drawn[2];
@@ -359,6 +366,13 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
                 drawn[e] = DrawEye3(g, tgt, v3, e, id % 3);
                 curDrawn[e] = drawn[e];
             }
+            {
+                Drawn &h = hist[i % 8];
+                h.t = drawQpc.QuadPart;
+                h.id = id;
+                h.fr = fr;
+                for (int e = 0; e < 2; ++e) { h.now[e] = drawn[e]; h.before[e] = prevDrawn[e]; }
+            }
             VuCapture c = {};
             if (!ReadCapture(sh, c) || c.round == last) {
                 Sleep(4);
@@ -372,27 +386,34 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
                 Sleep(4);
                 continue;
             }
-            if (rounds >= 2 && second && sharedOk) {
-                bool isNow = true, isBefore = prevDrawn[0].w > 0;
+            const Drawn *at = nullptr;   // (the last draws begun before the capture was taken)
+            for (int k = 0; k < 8 && k <= i; ++k) {
+                const Drawn &h = hist[(i - k) % 8];
+                if (h.fr >= 0 && h.t <= c.qpc) { at = &h; break; }
+            }
+            if (rounds >= 2 && second && sharedOk && at) {
+                bool isNow = true, isBefore = at->before[0].w > 0;
                 for (int e = 0; e < 2; ++e) {
                     std::vector<uint8_t> px;
                     if (!rd.Read(c.eye[e], px)) { sharedOk = false; break; }
                     ++read;
-                    if (CaptureDiff(px, c.eye[e], drawn[e]) > 1) isNow = false;
-                    if (!(prevDrawn[e].w > 0 && CaptureDiff(px, c.eye[e], prevDrawn[e]) <= 1)) isBefore = false;
+                    if (CaptureDiff(px, c.eye[e], at->now[e]) > 1) isNow = false;
+                    if (!(at->before[e].w > 0 && CaptureDiff(px, c.eye[e], at->before[e]) <= 1)) isBefore = false;
                 }
                 if (isNow) ++right; else if (isBefore) ++before; else ++wrong;
-                if (c.eye[0].poseValid == 1 && c.eye[0].poseFrame == id && c.eye[1].poseValid == 1 && c.eye[1].poseFrame == id) ++posed;
+                // (the pose of the frame pictured: with the table on the GPU at a frame's first showing the one before)
+                const uint32_t want = isNow ? at->id : at->id - 1;
+                if (c.eye[0].poseValid == 1 && c.eye[0].poseFrame == want && c.eye[1].poseValid == 1 && c.eye[1].poseFrame == want) ++posed;
                 // (the eye's frames counted: as many more as the game made since the last capture, give or take the one
                 // the count trails by where the fallback tells)
                 if (lastFrame >= 0) {
-                    const int d = (int)(c.eye[0].shown - lastShown) - (fr - lastFrame);
+                    const int d = (int)(c.eye[0].shown - lastShown) - (at->fr - lastFrame);
                     ++steps;
                     if (d >= -1 && d <= 1) ++counted;
                 }
             }
             lastShown = c.eye[0].shown;
-            lastFrame = fr;
+            lastFrame = at ? at->fr : fr;
             Sleep(4);
         }
         const int judged = right + before + wrong;
@@ -404,9 +425,10 @@ static void RunCaptureTest(Gfx &g, const Sequence &mov, const char *iniBase, con
                       "its frame's pose (%d of %d the one shown, %d the frame before's, %d another's; %d with the pose)", right, judged,
                       before, wrong, posed);
             else   // (which of the two depends on when a capture falls due: at a frame's first showing the fallback is the frame before)
-                CHECK(made && judged >= 8 && right + before == judged,
+                CHECK(made && judged >= 8 && right + before == judged && posed == judged,
                       "three textures bound per eye draw, the table read on the GPU: each picture is of the texture shown or of the "
-                      "frame before's (%d of %d the one shown, %d the frame before's, %d another's)", right, judged, before, wrong);
+                      "frame before's, and carries that frame's pose, read back from a copy of the draw's table (%d of %d the one "
+                      "shown, %d the frame before's, %d another's; %d with the pose)", right, judged, before, wrong, posed);
             CHECK(steps >= 6 && counted >= steps - 1, "three textures bound per eye draw, %s: the eye's game frames are counted once "
                   "each (%d of %d captures in step)", tb == 0 ? "the CPU's table" : "the GPU's", counted, steps);
         }

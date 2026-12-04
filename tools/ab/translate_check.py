@@ -49,7 +49,7 @@ RECORDS, POSE = os.environ.get('RECORDS', ''), os.environ.get('POSE', '')
 # the compositor's own record of each frame in the scene (text_scene.inc, VRUPSCALE_TEST_TEXT_CB): how its buffers are
 # written ('' none), a frame off, in the stub's raw tracking space
 serving = ' '.join(l for l in out if 'serving text' in l)
-CB = (re.search(r"the compositor's records: (map|update|offset|copy|ring)", serving) or [None, ''])[1]
+CB = (re.search(r"the compositor's records: (map|update|offset|copy|ring|hidden)", serving) or [None, ''])[1]
 CB_LATE, RAW = 'a frame off' in serving, 'in the raw space' in serving
 OWN = "placed with the compositor's record"
 

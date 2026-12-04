@@ -515,9 +515,12 @@ void ControlTickFromWorker();        // the app channel when the render thread i
 // ---- capture.cpp (pictures of what the user sees, for the app's translation) ----------------
 // Called for every draw that samples an upscaled eye texture, after that draw's upscale work has
 // been issued or queued, on the context the draw is on (a copy on a deferred context runs when its
-// command list does). side: QJob::side. Caller holds g_workLock.
-void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG now);
-void CaptureTick(LONGLONG now);      // render tick: a capture that got one eye only goes out; cleanup when off
+// command list does). side: QJob::side; entry: the slot of SteamVR's table of frames the texture is
+// bound at for the shader (the frame it holds), -1 not known. Caller holds g_workLock.
+void CaptureAtDraw(ID3D11DeviceContext *ctx, TexState *ts, int side, LONGLONG now, int entry);
+// render tick (ctx: the immediate context): a capture that got one eye only goes out; a capture whose
+// poses are read back from the GPU goes out once they are; cleanup when off
+void CaptureTick(ID3D11DeviceContext *ctx, LONGLONG now);
 
 // ---- compositor.cpp (the compositor's own record of each frame it shows: [temporal] poseSource) -------------------
 // What SteamVR's distortion shader reads at an eye draw: the frame it shows, the pose and projection the game rendered it
@@ -568,6 +571,16 @@ bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, 
 // The buffer SteamVR copies its table of frames from, and where in it the table starts (held: *src is AddRef'd); false if
 // there is none on this device
 bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off);
+// Translation's captures where the table is read on the GPU (the draw's CompPose::gpuTable): the draw's own cb2 and cb3 as
+// its shader reads them, copied on ctx into dst (cb2 at 0, cb3 at kCapCb3At; dst at least kCapTableBytes): recorded into
+// the draw's command list where it is one, so done when the draw is. Only reading: copies of SteamVR's buffers into ours.
+// False if they aren't bound as the reader knows them.
+constexpr UINT kCapCb3At = 2816, kCapTableBytes = 3216;
+bool CompositorCopyDrawTable(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, ID3D11Buffer *dst);
+// ... and what such a copy says, read back: the frame of entry `entry` (the slot of the texture the picture was taken of;
+// < 0: the entry the shader shows, the index or cb3's fallback) and the pose of eye `eye` it was rendered with, checked
+// as at a draw (rigid, its inverse, an OpenVR projection that is the app's, the eye it is turned to within 25 cm)
+bool CompositorTableEntry(const uint8_t *bytes, int entry, int eye, uint32_t *frameId, float pose[12]);
 // When the command list a draw was recorded into is executed (the runs' work, on the immediate context right before it): cb3
 // as it is then, if it was written on the immediate context since the draw was recorded (late latching; see CompPose).
 // Changes cp's current, target, fallback and reprojectZ, and with the CPU's table the entry taken (frame, render pose,
