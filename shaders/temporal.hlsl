@@ -3307,9 +3307,16 @@ groupshared uint gsT;    // the tile's nearest depth within reach (the alpha, fl
 #ifndef WARP_FILL    // what a gap shows (see above): 1 the background beyond the nearer thing's edge, 0 the unwarped pixel
 #define WARP_FILL 1
 #endif
-#ifndef WARP_SAMPLE  // how the proxy is resampled at a moved point: 1 Catmull-Rom (5 bilinear taps), 2 Lanczos-3 (6 x 6, kept
-#define WARP_SAMPLE 1 // within the 2 x 2 round it), 0 the nearest pixel (tests)
+#ifndef WARP_SAMPLE  // how the proxy is resampled at a moved point: 1 Keys' cubic (5 bilinear taps, WARP_KEYS), 2 Lanczos-3 (6 x 6,
+#define WARP_SAMPLE 1 // kept within the 2 x 2 round it), 0 the nearest pixel (tests)
 #endif
+#ifndef WARP_KEYS    // Keys' cubic's a, in hundredths: -50 is Catmull-Rom, lower is sharper. A frame shown again is resampled here
+#define WARP_KEYS -75 // and its first showing not, so the softer the kernel, the larger the step between them. Measured 2026-12-03
+#endif               // (the warp scene, three textures, the table on the GPU, five head paths, B at refreshes shown again, against
+                     // Catmull-Rom): -75 whole +0.08 to +0.21 dB, steadiness +0.10 to +0.18, the worst 1 % of the room and
+                     // panels lower, of the edges and of what a lean uncovers higher when leaning (+0.4 and +1.3 to +1.6
+                     // levels: overshoot); Lanczos-3 +0.05 to +0.18, +0.07 to +0.17, the edges as before, at seven times the
+                     // loads. See CLAUDE.md, "Open: depth warp".
 
 static float4 gPj;
 static float3 gD;
@@ -3359,12 +3366,13 @@ float2 WFwdT(float2 t, float w)
 // ... and back: the tangents of the frame whose point (inverse depth w) shows at tq
 float2 WInvT(float2 tq, float w) { return tq * (1.0 + gD.z * w) * (1.0 - gD.z * gWp) + gD.xy * (w - gWp * (1.0 + gD.z * w)); }
 
-float4 WSampleCR(float2 o, uint slice)   // Catmull-Rom with 5 bilinear taps at proxy px o (centres at +0.5)
+float4 WSampleCR(float2 o, uint slice)   // Keys' cubic (WARP_KEYS) with 5 bilinear taps at proxy px o (centres at +0.5)
 {
+    const float a = WARP_KEYS * 0.01;
     const float2 inv = 1.0 / float2(DstRect.zw);
-    const float2 t = o - 0.5, tc = floor(t), f = t - tc;
-    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    const float2 t = o - 0.5, tc = floor(t), f = t - tc, g = 1.0 - f;
+    const float2 w0 = a * f * g * g, w3 = a * g * f * f;
+    const float2 w1 = ((a + 2.0) * f - (a + 3.0)) * f * f + 1.0, w2 = ((a + 2.0) * g - (a + 3.0)) * g * g + 1.0;
     const float2 w12 = w1 + w2;
     const float2 p0 = (tc - 0.5) * inv, p3 = (tc + 2.5) * inv, p12 = (tc + 0.5 + w2 / w12) * inv;
     float4 c = Proxy.SampleLevel(LinearClamp, float3(p12, slice), 0) * (w12.x * w12.y);
