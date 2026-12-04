@@ -3360,10 +3360,11 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     // the tile's nearest depth within reach of the largest correction (WMAX's 16 x 16 input px blocks)
     if (gi == 0) gsT = 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (area && gi < 25) {
+    // (lo..hi is at most 5 blocks a side for the default warpMax of 24 output px, at most 10 for the 64 it can be set to)
+    if (area && gi < 100) {
         const float reach = WarpInfo.y * ScaleInfo.z;
         const int2 lo = int2(floor((tile0 * ScaleInfo.zw - reach) / 16.0)), hi = int2(floor(((tile0 + 16.0) * ScaleInfo.zw + reach) / 16.0));
-        const int2 c = lo + int2(gi % 5u, gi / 5u);
+        const int2 c = lo + int2(gi % 10u, gi / 10u);
         if (all(c <= hi) && all(c >= 0) && all(c < int2(Size4Out.xy))) {
             uint was;
             InterlockedMax(gsT, asuint(WMax.Load(int4(c, gZ, 0))), was);
