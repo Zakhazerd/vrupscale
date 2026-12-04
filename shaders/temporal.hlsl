@@ -3392,18 +3392,34 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     const float2 tq = WTan(sq, gPj);
     float bestA = -1.0;
     float2 bestS = sq;
+    // (Each step takes the depth found at the place and the place that depth gives. Once a step finds the depth it came
+    // with, the place stays: the steps left would load the same pixels and change nothing, so they are not taken. And the
+    // second seed, where it starts with the depth the first started with, ends where the first did, and never wins: it
+    // is left out. Most pixels of a plain surface are done with two looks at the depth instead of nine.)
+    const float wNear = asfloat(gsT) * wScale, wOwn = WEff(WAt(sq), wScale);
     [unroll] for (uint seed = 0; seed < 2; ++seed) {
-        float w = seed == 0 ? asfloat(gsT) * wScale : WEff(WAt(sq), wScale);
-        float2 s = WPix(WInvT(tq, w), gPj);
-        [unroll] for (uint it = 0; it < WARP_ITERS; ++it) {
-            w = WEff(WAt(s), wScale);
-            s = WPix(WInvT(tq, w), gPj);
+        [branch] if (seed == 0 || wOwn != wNear) {
+            float w = seed == 0 ? wNear : wOwn;
+            float2 s = WPix(WInvT(tq, w), gPj);
+            float2 af = WAt(s);
+            bool still = false;
+            [unroll] for (uint it = 0; it < WARP_ITERS; ++it) {
+                [branch] if (!still) {
+                    const float wn = WEff(af, wScale);
+                    if (wn == w) {
+                        still = true;
+                    } else {
+                        w = wn;
+                        s = WPix(WInvT(tq, w), gPj);
+                        af = WAt(s);
+                    }
+                }
+            }
+            const float we = WEff(af, wScale);
+            const float res = length((WPix(WFwdT(WTan(s, gPj), we), gPj) - sq) * ScaleInfo.xy);   // output px
+            const bool inside = all(s >= 0.0) && all(s <= float2(Size01.xy));
+            if (inside && res < WARP_TOL * 0.01 && af.x > bestA) { bestA = af.x; bestS = s; }
         }
-        const float2 af = WAt(s);
-        const float we = WEff(af, wScale);
-        const float res = length((WPix(WFwdT(WTan(s, gPj), we), gPj) - sq) * ScaleInfo.xy);   // output px
-        const bool inside = all(s >= 0.0) && all(s <= float2(Size01.xy));
-        if (inside && res < WARP_TOL * 0.01 && af.x > bestA) { bestA = af.x; bestS = s; }
     }
     float4 c = here;   // (no point found: just uncovered; the unwarped pixel stays)
     if (bestA >= 0.0) {
