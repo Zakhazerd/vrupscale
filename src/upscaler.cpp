@@ -1610,6 +1610,7 @@ void RenderTick(ID3D11DeviceContext *ctx)
     ConfigTick();
     CompositorTick();   // ([temporal] poseSource: watching SteamVR's constant buffers on or off with the settings)
     CaptureTick(ctx, now.QuadPart);
+    CompositorCb1Tick(ctx, now.QuadPart);   // (depthWarp: cb1 read back from the GPU where nothing seen writes it)
     if (now.QuadPart - g_lastProbePoll > f / 20) {   // content rectangles (render size)
         g_lastProbePoll = now.QuadPart;
         Ref<ID3D11Device> dev;

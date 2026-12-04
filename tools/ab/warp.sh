@@ -12,12 +12,14 @@
 #   latches the headset's pose late; 2: an early version of it at the recording), CB_VR=1 (the table's ids as SteamVR's
 #   below the display's rate: a frame shown again is the fallback's); EARLY=1 (with TEXTURES=3: a game frame's pixels are
 #   in its texture a refresh before the table lists it and it is first shown; 2: the table lists it at that refresh too,
-#   for a later one: its index names it and the shader takes the fallback, the frame on show; EARLY_LEAD=n refreshes)
+#   for a later one: its index names it and the shader takes the fallback, the frame on show; EARLY_LEAD=n refreshes);
+#   CB_PLANE=d (m: SteamVR's warp at one plane, not turning only), CB1=init (cb1 made with its bytes and never written,
+#   one for both eyes, as SteamVR's: the DLL reads it from the GPU)
 # More, read by the harness itself (test/warp_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR, _SHARPNESS, _OBJZ,
 # _GAZE=1 (the temporal area follows a gaze that wanders over the picture).
 set -u
 . "$(dirname "$0")/common.sh"
-[ $# -ge 2 ] || { sed -n '2,17p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,19p' "$0"; exit 2; }
 D=$2
 ab_prepare "$1" "$D"
 export VRUPSCALE_TEST_ONLY=warp VRUPSCALE_TEST_MOVE="${MOVE:-0 0 0}" VRUPSCALE_TEST_SWAY=${SWAY:-0} VRUPSCALE_TEST_TURN=${TURN:-0} \
@@ -25,7 +27,8 @@ export VRUPSCALE_TEST_ONLY=warp VRUPSCALE_TEST_MOVE="${MOVE:-0 0 0}" VRUPSCALE_T
   VRUPSCALE_TEST_FPS=${FPS:-45} VRUPSCALE_TEST_REFRESHES=${REFRESHES:-60} VRUPSCALE_TEST_DEPTH_BITS=${DEPTH_BITS:-8} \
   VRUPSCALE_TEST_CB=${CB:-map} VRUPSCALE_TEST_NODEPTH=${NODEPTH:-} VRUPSCALE_TEST_W=${W:-640} VRUPSCALE_TEST_H=${H:-640} VRUPSCALE_TEST_FACTOR=${FACTOR:-1.3} \
   VRUPSCALE_TEST_TEXTURES=${TEXTURES:-1} VRUPSCALE_TEST_CB_LATCH=${CB_LATCH:-0} VRUPSCALE_TEST_CB_VR=${CB_VR:-0} \
-  VRUPSCALE_TEST_EARLY=${EARLY:-0} VRUPSCALE_TEST_EARLY_LEAD=${EARLY_LEAD:-1}
+  VRUPSCALE_TEST_EARLY=${EARLY:-0} VRUPSCALE_TEST_EARLY_LEAD=${EARLY_LEAD:-1} VRUPSCALE_TEST_CB1=${CB1:-}
+[ -n "${CB_PLANE:-}" ] && export VRUPSCALE_TEST_CB_PLANE=$CB_PLANE
 export VRUPSCALE_TEST_EXTRA="$(printf '%s' "${3:-depth=alpha|headModel=pose|sharpHistory=1}" | tr '|' '\n')"
 B=${4:-depthWarp=1}
 [ "$B" = none ] && B=" "   # (a space: set, and nothing)

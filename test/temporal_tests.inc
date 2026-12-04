@@ -336,6 +336,9 @@ static void EnsureEyeTarget(Gfx &g, EyeTarget &t, int w, int h)
 // VRUPSCALE_TEST_CB_TRANSPOSE=1: every matrix written transposed (the other convention), which the reader must refuse.
 // cb1 (FrameData_t: the display's inverse projection) is there too; VRUPSCALE_TEST_CB_PLANE=d (m) says SteamVR's warp puts
 // every point d m away (not turning only: g_flReprojectNDCZ), as [temporal] depthWarp must then know.
+// VRUPSCALE_TEST_CB1=init: cb1 as in the headset session (2026-12-04: 192 B, default, one buffer for both eyes, written by
+// nothing the DLL's hooks see): made once with its bytes as initial data and never written, so the DLL can only read it
+// from the GPU. Its projection is a symmetric one: only its near and far (0.1, 50, as the eyes' own) place the plane.
 struct CompEye {
     bool valid = false;
     uint32_t frameId = 0;
@@ -353,6 +356,7 @@ static ID3D11Buffer *g_compUp[4] = {};   // "copy" and "hidden": each buffer's u
 static void (*g_compHidden)(int) = nullptr;   // the DLL's VrUpscaleDebugHidden ("hidden": cb2's upload written past its detours)
 static uint32_t g_compRing = 0;
 static ID3D11Buffer *g_compCb1 = nullptr;   // cb1 (every mode but 3, written directly; mode 3 has it in its one buffer)
+static bool g_compCb1Init = false;          // VRUPSCALE_TEST_CB1=init: g_compCb1 made with its bytes, never written
 static double g_compPlane = 0.0;            // VRUPSCALE_TEST_CB_PLANE (m; 0: turning only)
 // VRUPSCALE_TEST_CB_LATCH (with "map", "copy" or "hidden", drawing through command lists): cb3 (g_matCurrent0, the target
 // vsync, the fallback) is latched late, as SteamVR's compositor latches the headset's pose (its own strings:
@@ -385,6 +389,7 @@ static void CompRelease()
     for (auto &b : g_compUp) SafeRelease(b);
     for (auto &b : g_compLatchBuf) SafeRelease(b);
     SafeRelease(g_compCb1);
+    g_compCb1Init = false;
     g_compMode = 0;
     g_compLatch = 0;
     g_compVr = false;
@@ -410,11 +415,13 @@ static bool CompInit(Gfx &g, int mode)
             if (FAILED(g.dev->CreateBuffer(&u, nullptr, &g_compUp[k]))) return false;
         }
     }
-    if (mode != 3) {
+    g_compCb1Init = mode != 3 && strcmp(EnvStr("VRUPSCALE_TEST_CB1"), "init") == 0;   // (made at the first eye draw, CompBind)
+    if (mode != 3 && !g_compCb1Init) {
         D3D11_BUFFER_DESC d = { 160, mode == 1 ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER,
                                 mode == 1 ? (UINT)D3D11_CPU_ACCESS_WRITE : 0u, 0, 0 };
         if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compCb1))) return false;
     }
+    if (g_compCb1Init) printf("         cb1 made with its bytes and never written, one for both eyes (as SteamVR's in the headset)\n");
     if (mode == 3) {   // one buffer: cb0 at constant 0 (32 constants), cb2 at 32 (176), cb3 at 208 (32)
         D3D11_BUFFER_DESC d = { 4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
         if (FAILED(g.dev->CreateBuffer(&d, nullptr, &g_compBuf[1]))) return false;
@@ -571,6 +578,19 @@ static void CompBind(Gfx &g, int eye)
         const float sb[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
         memcpy(cb1 + 64, sb, 16);
     }
+    if (g_compCb1Init && !g_compCb1) {   // (VRUPSCALE_TEST_CB1=init: made once with its bytes, one for both eyes, 192 B)
+        const double sym[4] = { -1.0, 1.0, -1.0, 1.0 };
+        float dp[16], ip[16];
+        uint8_t b1[192] = {};
+        CompProj(dp, sym, 0.1, 50.0);
+        if (CompInverse(dp, ip)) memcpy(b1, ip, 64);
+        const float sb[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+        memcpy(b1 + 64, sb, 16);
+        const D3D11_BUFFER_DESC d = { 192, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+        const D3D11_SUBRESOURCE_DATA sd = { b1, 0, 0 };
+        g.dev->CreateBuffer(&d, &sd, &g_compCb1);
+    }
+    const bool writeCb1 = !g_compCb1Init;   // (made with its bytes: never written)
     memcpy(cb0 + 288, &e32, 4);
     memcpy(cb0 + 296, &rotOnly, 4);
     CompRigid(m, ce.Rc, ce.pc, false);
@@ -617,18 +637,18 @@ static void CompBind(Gfx &g, int eye)
         Write(g_compBuf[0], cb0, sizeof(cb0), 0);
         Write(g_compBuf[2], g_compTable, sizeof(g_compTable), 0);
         if (!latch) Write(g_compBuf[3], cb3, sizeof(cb3), 0);   // (latched: this eye's own cb3, bound below)
-        Write(g_compCb1, cb1, sizeof(cb1), 0);
+        if (writeCb1) Write(g_compCb1, cb1, sizeof(cb1), 0);
     } else if (g_compMode == 2) {
         rc->UpdateSubresource(g_compBuf[0], 0, nullptr, cb0, 0, 0);
         rc->UpdateSubresource(g_compBuf[2], 0, nullptr, g_compTable, 0, 0);
         rc->UpdateSubresource(g_compBuf[3], 0, nullptr, cb3, 0, 0);
-        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
+        if (writeCb1) rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     } else if (g_compMode == 4) {   // the upload buffers, then a GPU copy of each into the buffer the draw binds
         Write(g_compUp[0], cb0, sizeof(cb0), 0);
         Write(g_compUp[2], g_compTable, sizeof(g_compTable), 0);
         if (!latch) Write(g_compUp[3], cb3, sizeof(cb3), 0);
         for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], k == 3 ? up3 : g_compUp[k]);
-        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);   // (cb1 directly: only depthWarp reads it)
+        if (writeCb1) rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);   // (cb1 directly: only depthWarp reads it)
     } else if (g_compMode == 6) {   // as "copy", but cb2's upload buffer is a default one written where the DLL doesn't see it
         Write(g_compUp[0], cb0, sizeof(cb0), 0);
         if (!latch) Write(g_compUp[3], cb3, sizeof(cb3), 0);
@@ -638,7 +658,7 @@ static void CompBind(Gfx &g, int eye)
         hc->UpdateSubresource(g_compUp[2], 0, nullptr, g_compTable, 0, 0);
         if (g_compHidden) g_compHidden(0);
         for (int k : { 0, 2, 3 }) rc->CopyResource(g_compBuf[k], k == 3 ? up3 : g_compUp[k]);
-        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
+        if (writeCb1) rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     } else if (g_compMode == 5) {   // all three into the next place of the one upload buffer, then copies from there
         const UINT o = (g_compRing++ % 3) * 4096, at[4] = { 0, 0, 512, 3328 }, len[4] = { 304, 0, 2800, 400 };
         std::vector<uint8_t> all(4096, 0);
@@ -650,7 +670,7 @@ static void CompBind(Gfx &g, int eye)
             const D3D11_BOX bx = { o + at[k], 0, 0, o + at[k] + len[k], 1, 1 };
             rc->CopySubresourceRegion(g_compBuf[k], 0, 0, 0, 0, g_compUp[1], 0, &bx);
         }
-        rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
+        if (writeCb1) rc->UpdateSubresource(g_compCb1, 0, nullptr, cb1, 0, 0);
     }
     if (g_compMode == 3) {
         std::vector<uint8_t> all(4096, 0);

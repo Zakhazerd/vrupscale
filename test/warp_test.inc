@@ -24,6 +24,8 @@
 //   head, like the user's body; nearer than 0.25 m its alpha is 254, as the shader's), VRUPSCALE_TEST_CB (map;
 //   update, offset, copy, ring as in pose.sh; none: no poses),
 //   VRUPSCALE_TEST_CB_PLANE (m: SteamVR's warp puts every point this far, not turning only; it is done so here too),
+//   VRUPSCALE_TEST_CB1=init (cb1 made with its bytes and never written, one for both eyes, as SteamVR's in the headset:
+//   the DLL can only read it from the GPU),
 //   VRUPSCALE_TEST_SHARPNESS (0.5), VRUPSCALE_TEST_OVERRIDES (a folder of <SHADER>.cso, tools/ab/variant.sh: B runs them in
 //   place of the DLL's own), VRUPSCALE_TEST_GAZE=1 (the temporal area follows a gaze that wanders over the picture, as in
 //   pose_test.inc).

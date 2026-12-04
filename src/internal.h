@@ -536,6 +536,9 @@ struct CompPose {
     float reprojectZ = 0;
     bool planeKnown = false;      // the inverse depth (1/m, along the display's axis) SteamVR's warp puts every point at:
     float planeW = 0;             // ~0 turning only (far); from cb1's g_matInvFoveProj and the z it uses
+    bool planeCb1 = false;        // cb1 read (from its writes, or back from the GPU): planeCoef holds g_matInvFoveProj's
+    float planeCoef[4] = {};      // [10] [11] [14] [15], which take an NDC z to the plane's depth (again at a late latch)
+    bool planeAsked = false;      // cb1 is written by nothing the hooks see and its read back from the GPU is under way
     float render[12] = {};        // world from the rendered eye (rows of 4, the position in the fourth place): matRendered0
     float current[12] = {};       // world from the eye it warps to: g_matCurrent0
     float proj[4] = {};           // tangents l, r, raw top, raw bottom (from matProj), as SteamVR reports them
@@ -607,6 +610,9 @@ void CompositorNoteRun(int src, bool switched, bool eye);
 // from the app or without poses for 2 s): the app need not ask SteamVR for its records (control.cpp: VuPoseShare::paused)
 bool CompositorPosesServe(LONGLONG now);
 void CompositorTick();            // render thread: the settings (watching on / off)
+// render tick (ctx: the immediate context): cb1 read back from the GPU where no hooked call writes it (a copy into a staging
+// buffer of ours, read a refresh or two later without waiting), for the plane SteamVR's warp uses
+void CompositorCb1Tick(ID3D11DeviceContext *ctx, LONGLONG now);
 void CompositorLogStats(double seconds);
 // temporal.cpp: cp's frame into link's stream's record of its eyes' frames; fills cp.prev* (the frame before it)
 void StreamNoteCompPose(StreamLink *link, CompPose &cp, LONGLONG now);

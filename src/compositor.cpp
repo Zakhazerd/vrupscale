@@ -22,10 +22,12 @@
 //   cb3 CompositorFrameInfoConstantBuffer_t: g_matCurrent0 0, g_nSceneTextureIndexFallback 384, g_nTargetVsyncId 388,
 //       g_flReprojectNDCZ 392
 //   cb1 FrameData_t: g_matInvFoveProj 0 (the display's inverse projection; read for [temporal] depthWarp: the depth of the
-//       plane SteamVR's warp puts every point at)
+//       plane SteamVR's warp puts every point at), g_vScaleBias 64. In the session of 2026-12-04 one 192 B buffer for both
+//       eyes that nothing the hooks see writes: then it is read back from the GPU (CompositorCb1Tick)
 // The shader takes entry g_nSceneTextureIndex, or the fallback when that entry's nPredictedVsyncId isn't g_nTargetVsyncId.
-// It maps the display's NDC at z = 0.99999 when rotation-only, else at g_flReprojectNDCZ, through g_matInvFoveProj (to the
-// display's eye space), g_matCurrent0 (to the tracking space), the entry's matInvRendered0 (to the rendered eye) and
+// It maps the display's NDC (2u - 1, 1 - 2v, z, 1) at z = 0.99999 when rotation-only, else at g_flReprojectNDCZ, through
+// g_matInvFoveProj (to the display's eye space, divided by w: for a projection the depth there goes by z alone, through
+// its [10] [11] [14] [15]), g_matCurrent0 (to the tracking space), the entry's matInvRendered0 (to the rendered eye) and
 // matProj. A matrix's four registers are
 // its rows in v' = v M (x reg0 + y reg1 + z reg2 + w reg3): an eye-to-world matrix holds the eye's axes in reg0..2 and its
 // position in reg3. Everything is checked before it is used (see Decode); what fails falls back to the app's poses.
@@ -78,6 +80,7 @@ struct Shadow {
     bool hot;                             // ... once there was one
     uint32_t spread;                      // a feeder: writes not read, its copies' bytes spreading over more than kFeedSpan
     LONGLONG lastUse;
+    uint32_t uses;                        // draws (and copies) it was found at since it is watched
 };
 Shadow g_sh[kCbWatch];
 SRWLOCK g_shLock = SRWLOCK_INIT;
@@ -145,6 +148,7 @@ void Drop(int i)
 }
 
 void RbStop();   // (the GPU readback, below)
+void C1Stop();   // (cb1 read back from the GPU, below)
 
 void ReleaseAll()
 {
@@ -155,6 +159,7 @@ void ReleaseAll()
     if (g_tableSrc) DeferRelease(g_tableSrc);
     g_tableSrc = nullptr;
     ReleaseSRWLockExclusive(&g_shLock);
+    C1Stop();
     InterlockedExchange(&g_goodEver, 0);
     InterlockedExchange(&g_failEver, 0);
     InterlockedExchange(&g_gpuEver, 0);
@@ -246,6 +251,7 @@ int Watch(ID3D11Buffer *b, LONGLONG now, bool feeder = false, int avoid = -1)
         g_sh[i].feeder = false;   // (a feeder the draws bind too: read whole at its writes from now on)
     }
     g_sh[i].lastUse = now;
+    if (g_sh[i].uses < 0xffffffffu) g_sh[i].uses++;
     return i;
 }
 
@@ -484,23 +490,144 @@ void RbNote(const uint8_t *pre, const uint8_t *post, const uint8_t *cb2, double 
 
 enum Reason { kNoBuffers = 0, kNotWritten, kCopied, kIndex, kEye, kRendered, kInverse, kProj, kProjApp, kCurrent, kFarApart };
 
+// ---- cb1 read back from the GPU (2026-12-04) ------------------------------------------------------------------------------
+// In the headset session of 2026-12-04 (SteamVR 2.19.6, motion smoothing off) the warp is at one plane (g_flReprojectNDCZ
+// 0.95009, not turning only), whose depth comes from cb1's g_matInvFoveProj; and cb1 (192 B, default, one buffer for both
+// eyes) is written by nothing the hooks see: made with its bytes, it seems, or written before it was found. Its bytes were
+// never known, and depthWarp planned nothing for 3 h 20 min. Where a draw's cb1 isn't known that way, it is read from the
+// GPU: on the immediate context (CompositorCb1Tick, from the render tick) the buffer is copied into a staging buffer of
+// ours, which is mapped without waiting (DO_NOT_WAIT) a refresh or two later; the draws after it take those bytes as cb1's.
+// A buffer the draws bind for the first time is read at once, one they keep using again every 5 s, in case SteamVR changes
+// it. Our copy only reads SteamVR's buffer; nothing of SteamVR's is written.
+constexpr UINT kC1Most = 1024;        // the largest cb1 read back (SteamVR's is 192 B)
+constexpr int kC1 = 4;                // cb1 buffers kept track of (SteamVR had one, for both eyes)
+struct C1Entry {
+    ID3D11Buffer *buf;                // SteamVR's cb1 (held)
+    ID3D11Buffer *stage;              // ours: staging, CPU read, buf's size
+    UINT size;                        // buf's size
+    bool busy, have, used, failed;    // a copy in flight; bytes read back; the draws took them since; given up
+    int reads;                        // read backs done
+    LONGLONG asked, issued, read;     // (QPC) first asked for by a draw, the copy in flight issued, the last read back
+    float z;                          // the NDC z the last draw that asked for it goes by (for the log)
+    uint8_t bytes[kC1Most];
+};
+SRWLOCK g_c1Lock = SRWLOCK_INIT;      // (taken inside g_shLock at the draws; alone at the tick)
+C1Entry g_c1[kC1];
+volatile LONG g_c1On = 0;             // an entry exists: the tick has something to do
+int g_c1Said = 0;                     // lines in the log about it so far (at most 12; under g_c1Lock)
+
+// The depth along the display's axis (m) of the display's NDC (0, 0, z, 1) through g_matInvFoveProj, from its [10] [11]
+// [14] [15] (c); -1 if it is none
+double PlaneDepth(const float c[4], double z)
+{
+    const double pz = z * c[0] + c[2], pw = z * c[1] + c[3];
+    return fabs(pw) > 1e-12 ? -pz / pw : -1.0;
+}
+
+void C1Release(C1Entry &e)   // (caller holds g_c1Lock)
+{
+    if (e.buf) DeferRelease(e.buf);
+    if (e.stage) DeferRelease(e.stage);
+    memset(&e, 0, sizeof(e));
+}
+
+void C1Stop()
+{
+    AcquireSRWLockExclusive(&g_c1Lock);
+    for (auto &e : g_c1) C1Release(e);
+    InterlockedExchange(&g_c1On, 0);
+    ReleaseSRWLockExclusive(&g_c1Lock);
+}
+
+// For a draw that binds cb1 b whose bytes aren't known from its writes: [off, off + 64) as read back from the GPU into dst
+// (1), asked for (2: the tick reads it back), or not to be had (0). z: the NDC z the draw's shader goes by (for the log).
+int C1Bytes(ID3D11Buffer *b, UINT off, UINT num, float z, uint8_t *dst)
+{
+    if (!b || (num && num * 16 < 64)) return 0;
+    AcquireSRWLockExclusive(&g_c1Lock);
+    int k = -1, freeK = -1, oldK = -1;
+    for (int i = 0; i < kC1 && k < 0; ++i) {
+        if (g_c1[i].buf == b) k = i;
+        else if (!g_c1[i].buf) freeK = freeK < 0 ? i : freeK;
+        else if (oldK < 0 || g_c1[i].asked < g_c1[oldK].asked) oldK = i;
+    }
+    if (k < 0) {   // a buffer not read yet: an entry of its own (the one asked for first given up if none is free)
+        k = freeK >= 0 ? freeK : oldK;
+        C1Entry &e = g_c1[k];
+        C1Release(e);
+        D3D11_BUFFER_DESC d = {};
+        b->GetDesc(&d);
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        b->AddRef();
+        e.buf = b;
+        e.size = d.ByteWidth;
+        e.asked = t.QuadPart;
+        e.failed = d.ByteWidth > kC1Most;
+        if (g_c1Said < 12) {
+            ++g_c1Said;
+            LOGI("compositor poses: cb1 %p (%u B, %s, cpu 0x%x) is written by nothing seen here: %s", (void *)b, d.ByteWidth,
+                 UsageName(d.Usage), d.CPUAccessFlags, e.failed ? "too large to be read back from the GPU (the plane SteamVR's warp uses stays unknown)"
+                                                               : "it is read back from the GPU (a copy into a buffer of ours) for the plane SteamVR's warp uses");
+        }
+        InterlockedExchange(&g_c1On, 1);
+    }
+    C1Entry &e = g_c1[k];
+    e.z = z;
+    int r = 0;
+    if (e.have && off + 64 <= e.size) {
+        memcpy(dst, e.bytes + off, 64);
+        e.used = true;
+        r = 1;
+    } else if (!e.have && !e.failed) {
+        r = 2;
+    }
+    ReleaseSRWLockExclusive(&g_c1Lock);
+    return r;
+}
+
+// out.planeKnown and out.planeW from out.planeCoef (cb1's) at the z the shader goes by: 0.99999 turning only, else
+// g_flReprojectNDCZ (out.rotationOnly, out.reprojectZ)
+void PlaneFrom(CompPose &out)
+{
+    const double depth = PlaneDepth(out.planeCoef, out.rotationOnly ? 0.99999 : (double)out.reprojectZ);
+    out.planeKnown = out.rotationOnly;
+    out.planeW = 0.0f;
+    if (depth > 0.01 && depth < 1e7) {
+        out.planeKnown = true;
+        out.planeW = (float)(1.0 / depth);
+    }
+}
+
 // The plane SteamVR's warp puts every point at: the display's NDC (0, 0, z) through g_matInvFoveProj, its depth along the
-// display's axis (turning only: far, whatever cb1 holds). out.rotationOnly and out.reprojectZ are set. Caller holds g_shLock.
+// display's axis (z: 0.99999 turning only, else g_flReprojectNDCZ; without cb1, turning only is taken as far). cb1's bytes
+// from its writes; or, once it is still without them at its fourth draw (a write before it was found isn't seen, the next
+// may be), read back from the GPU (C1Bytes). out.rotationOnly and out.reprojectZ are set. Caller holds g_shLock.
 void Plane(int s1, const UINT *first, const UINT *num, CompPose &out)
 {
     out.planeKnown = out.rotationOnly;
     out.planeW = 0.0f;
-    if (const uint8_t *c1 = Bytes(s1, first[1], num[1], 64)) {
-        float ip[16];
-        memcpy(ip, c1, 64);
-        const double z = out.rotationOnly ? 0.99999 : (double)out.reprojectZ;
-        const double pz = z * ip[10] + ip[14], pw = z * ip[11] + ip[15];
-        const double depth = fabs(pw) > 1e-12 ? -pz / pw : -1.0;
-        if (depth > 0.01 && depth < 1e7) {
-            out.planeKnown = true;
-            out.planeW = (float)(1.0 / depth);
+    out.planeCb1 = out.planeAsked = false;
+    const uint8_t *c1 = Bytes(s1, first[1], num[1], 64);
+    uint8_t gpu[64];
+    if (!c1 && s1 >= 0) {
+        if (g_sh[s1].uses < 4) {
+            out.planeAsked = true;   // (just found: its next write may yet be seen)
+        } else {
+            const int r = C1Bytes(g_sh[s1].buf, first[1] * 16, num[1], out.rotationOnly ? 0.99999f : out.reprojectZ, gpu);
+            if (r == 1) c1 = gpu;
+            out.planeAsked = r == 2;
         }
     }
+    if (!c1) return;
+    float ip[16];
+    memcpy(ip, c1, 64);
+    out.planeCoef[0] = ip[10];
+    out.planeCoef[1] = ip[11];
+    out.planeCoef[2] = ip[14];
+    out.planeCoef[3] = ip[15];
+    out.planeCb1 = true;
+    PlaneFrom(out);
 }
 
 // cb2 holds, where the draw reads its table, what a GPU copy took from another buffer that the CPU isn't seen writing (its
@@ -757,7 +884,8 @@ void SayPlane(const CompPose &out)
 {
     if (!out.rotationOnly && InterlockedExchange(&g_saidReason[15], 1) == 0)
         LOGI("compositor poses: SteamVR reprojects at NDC z %.5f, not turning only", out.reprojectZ);
-    if (g_cfg.depthWarp && !InterlockedExchange(&g_saidReason[14], 1))
+    // (while cb1 is being read back from the GPU, said once that is done)
+    if (g_cfg.depthWarp && !out.planeAsked && !InterlockedExchange(&g_saidReason[14], 1))
         LOGI("compositor poses: for depthWarp, SteamVR's warp puts every point %s", !out.planeKnown ? "at a depth not known (no cb1)"
              : (out.planeW > 1e-3f ? "at one depth: the warp moves points by their inverse depth beyond it" : "far (turning only)"));
     if (g_cfg.depthWarp && out.planeKnown && out.planeW > 1e-3f && !InterlockedExchange(&g_saidReason[13], 1))
@@ -1014,6 +1142,79 @@ void CompositorReadback(ID3D11DeviceContext *ctx, bool after)
     ReleaseSRWLockExclusive(&g_rbLock);
 }
 
+void CompositorCb1Tick(ID3D11DeviceContext *ctx, LONGLONG now)
+{
+    if (!g_c1On || !ctx || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    const LONGLONG f = g_qpf.QuadPart;
+    ID3D11Device *dev = nullptr;
+    AcquireSRWLockExclusive(&g_c1Lock);
+    for (auto &e : g_c1) {
+        // a copy in flight, or one to issue: the buffer's first, or again every 5 s while the draws keep taking its bytes
+        if (!e.buf || e.failed || (!e.busy && e.have && !(e.used && now - e.read > 5 * f))) continue;
+        if (!dev) ctx->GetDevice(&dev);
+        ID3D11Device *bd = nullptr;   // (only on the buffer's own device)
+        e.buf->GetDevice(&bd);
+        const bool same = bd && bd == dev;
+        if (bd) bd->Release();
+        const char *fail = nullptr;
+        char why[64] = "";
+        if (!same) {
+            if (!e.have && !e.busy && now - e.asked > 5 * f) fail = "no render tick on its device in 5 s";
+        } else if (e.busy) {   // done? (never waiting)
+            D3D11_MAPPED_SUBRESOURCE mp = {};
+            const HRESULT hr = ctx->Map(e.stage, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp);
+            if (hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+                e.busy = false;
+                if (FAILED(hr)) {
+                    snprintf(why, sizeof(why), "its staging copy didn't map (0x%08lx)", (unsigned long)hr);
+                    fail = why;
+                } else {
+                    const bool first = !e.have, changed = e.have && memcmp(e.bytes, mp.pData, e.size) != 0;
+                    memcpy(e.bytes, mp.pData, e.size);
+                    ctx->Unmap(e.stage, 0);
+                    e.have = true;
+                    e.used = false;
+                    e.read = now;
+                    e.reads++;
+                    if ((first || changed) && g_c1Said < 12) {
+                        ++g_c1Said;
+                        float m[16], sb[4] = {};
+                        memcpy(m, e.bytes, 64);
+                        if (e.size >= 80) memcpy(sb, e.bytes + 64, 16);
+                        const float c[4] = { m[10], m[11], m[14], m[15] };
+                        LOGI("compositor poses: cb1 %p %s from the GPU (%u B, %.1f ms after the copy): g_matInvFoveProj %.5g %.5g %.5g %.5g | "
+                             "%.5g %.5g %.5g %.5g | %.5g %.5g %.5g %.5g | %.5g %.5g %.5g %.5g, g_vScaleBias %.4g %.4g %.4g %.4g; at NDC z "
+                             "%.5f SteamVR's warp puts every point %.3f m along the display's axis",
+                             (void *)e.buf, first ? "read back" : "changed, read back again", e.size,
+                             double(now - e.issued) * 1000.0 / double(f), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9],
+                             m[10], m[11], m[12], m[13], m[14], m[15], sb[0], sb[1], sb[2], sb[3], e.z, PlaneDepth(c, e.z));
+                    }
+                }
+            }
+        } else {   // a copy into a staging buffer of ours, on the immediate context
+            if (!e.stage) {
+                const D3D11_BUFFER_DESC sd = { e.size, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+                if (FAILED(dev->CreateBuffer(&sd, nullptr, &e.stage))) fail = "no staging buffer";
+            }
+            if (e.stage) {
+                ctx->CopyResource(e.stage, e.buf);
+                e.busy = true;
+                e.issued = now;
+            }
+        }
+        if (fail) {
+            e.failed = true;
+            e.busy = false;
+            if (g_c1Said < 12) {
+                ++g_c1Said;
+                LOGI("compositor poses: cb1 %p isn't read back from the GPU (%s): the plane SteamVR's warp uses stays unknown", (void *)e.buf, fail);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_c1Lock);
+    if (dev) dev->Release();
+}
+
 bool CompositorPoseAtDraw(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, int side, CompPose &out)
 {
     out = CompPose();
@@ -1213,7 +1414,8 @@ bool CompositorLatch(CompPose &cp)
                     now.valid = false;
                     bad = true;
                 }
-                // (the plane SteamVR's warp uses goes by reprojectZ; turning only, as everywhere seen so far, it stays)
+                // (the plane SteamVR's warp uses goes by reprojectZ as latched: at one plane, as in the session of 2026-12-04)
+                if (now.planeCb1) PlaneFrom(now);
                 now.cb3Seq = s.seq;
                 now.latched = true;
                 was = cp;
