@@ -3050,6 +3050,14 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 // finest textures unwarped, 5 dB worse there; the gap filled with the unwarped pixel, 1.5 dB worse over the whole picture
 // and 9 dB on what is uncovered; Lanczos-3, WARP_SAMPLE 2, 0.2 dB better than Catmull-Rom at seven times the loads.)
 #define WARP_STRIDE 128u
+// The avatar shader's clamp: it writes at most 254 (depthScale / distance, 0.25 m and nearer at depthScale 0.25). A point
+// there has a bound, not a depth: in VR the user's own hands and body, which move along with the head (WMASK left some of
+// such a thing's cells to the warp: a periodic texture lets REFINE take the head model there). Like a point without
+// depth (255) it stays as SteamVR shows it, and WMAX leaves it out, so that it neither moves nor makes a refresh "over
+// warpMax". (Measured 2026-12-03: a thing at 0.2 m moving along with the head, the owner's settings with the warp, warpClamp on,
+// a game at 25 fps, leaning 25 cm/s, five head paths: see CLAUDE.md, "Open: depth warp".)
+#define WARP_BOUND (253.5 / 255.0)
+bool WarpMoves(float a) { return HasDepth(a) && a < WARP_BOUND; }   // (a depth the warp can move a point by)
 // Warp, per slice at b = 128 z (bytes): b + 0 WPLAN's decision (0 warp, else why not) and the movement used (3 floats);
 //   b + 16 the count of each decision (8); b + 48 the largest correction warped (output px, float bits), b + 52 their sum
 //   (1/16 px); b + 56 the area's largest alpha and WPLAN's correction at this refresh (float bits); b + 64 refreshes warped
@@ -3081,7 +3089,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
     [unroll] for (uint j = 0; j < 4; ++j) {
         const uint2 p = min(p0 + uint2(j & 1u, j >> 1), Size01.xy - 1u);
         const float aj = Src.Load(int4(min(p + SrcRect.xy, SrcRect.zw - 1u), z + Misc.x, 0)).a;
-        a = max(a, HasDepth(aj) ? aj : 0.0);   // (255: no depth there)
+        a = max(a, WarpMoves(aj) ? aj : 0.0);   // (255: no depth there; 254: the shader's clamp, WARP_BOUND)
     }
     gsA[gi] = a;
     GroupMemoryBarrierWithGroupSync();
@@ -3320,7 +3328,7 @@ float2 WAt(float2 s)
     const float2 o = s * ScaleInfo.xy;   // content output px
     const float2 dl = (o - gOrg) / max(gBand, 1e-3), dh = (gAreaHi - o) / max(gBand, 1e-3);
     float f = saturate(min(min(gBand.x > 0.0 ? dl.x : 9.0, gBand.x > 0.0 ? dh.x : 9.0), min(gBand.y > 0.0 ? dl.y : 9.0, gBand.y > 0.0 ? dh.y : 9.0)));
-    if (any(o < gOrg) || any(o > gAreaHi) || !HasDepth(a)) f = 0.0;
+    if (any(o < gOrg) || any(o > gAreaHi) || !WarpMoves(a)) f = 0.0;   // (no depth, or only a bound: WARP_BOUND)
 #if WARP_MASK == 3
     if (f > 0.0) f *= float(uint(WMask.Load(int4(clamp(c / 4, 0, int2(Size23.xy) - 1), gZ, 0))) & 1u);   // (bit 0, WMASK)
 #elif WARP_MASK == 1
