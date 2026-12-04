@@ -1977,17 +1977,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"gain there. Default 0.80. Temporal mode only.";
     case IDC_TOL:
         title = L"Motion tolerance";
-        return L"How wrong the motion may look before history is dropped. vrupscale compares this frame with the previous "
-               L"one moved by the motion it found, relative to the local contrast: that comes out around 0.3 to 0.6 where the "
-               L"motion is right and about 1.4 where it is not. History counts fully below half this value and not at all "
-               L"at it.\n\nHigher: history survives doubtful motion (more ghosting). Lower: dropped sooner (shimmer comes "
-               L"back). Default 0.30. Temporal mode only.";
+        return L"How wrong the motion may look before history is dropped. vrupscale moves the previous frame by the motion "
+               L"it found and compares it with this one.\n\nHigher: history survives doubtful motion (more ghosting). Lower: "
+               L"history is dropped sooner (shimmer comes back). Default 0.30. Temporal mode only.";
     case IDC_SHARPHIST:
         title = L"Sharp history";
         return L"Resamples the history with a Lanczos-3 filter instead of Catmull-Rom. The history is resampled every frame, "
-               L"and Catmull-Rom's slight softening adds up; Lanczos keeps more of the finest detail (on the test scene "
-               L"+1.4 dB on patterns finer than the game renders), though in the headset it is hard to see. Costs GPU time: "
-               L"36 texture reads per pixel instead of 5. Temporal mode only. Default off. Ctrl+F6 in VR.";
+               L"and Catmull-Rom's slight softening adds up; Lanczos keeps more of the finest detail, though in the headset "
+               L"it is hard to see. Costs more GPU time. Temporal mode only. Default off. Ctrl+F6 in VR.";
     case IDC_BILEDGES:
         title = L"Bilinear edges";
         return L"Outside the area (Temporal and FSR 1 mode), a plain bilinear upscale instead of Catmull-Rom: softer at the "
@@ -2040,6 +2037,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
     case IDC_OPENFOLDER:
         title = L"Settings file";
         return L"Opens the folder with vrupscale.ini. Settings are saved there as you change them, and apply live.";
+    case IDC_BROWSE:
+        title = L"Choose folder…";
+        return L"Sets SteamVR's folder by hand, for when vrupscale doesn't find it: the folder with "
+               L"bin\\win64\\vrcompositor.exe in it. Install and Uninstall work on that folder, and vrupscale remembers it.";
+    case IDC_OPENLOG:
+        title = L"Open log";
+        return L"Opens vrupscale.log, where the upscaler writes what it does in SteamVR: the textures it found, the settings "
+               L"it uses and any problems. Useful when something goes wrong.";
     case IDC_INSTALL:
         title = L"Install / Update";
         return L"Puts vrupscale (its dxgi.dll) into SteamVR's bin\\win64 folder, or updates it there. SteamVR must be "
