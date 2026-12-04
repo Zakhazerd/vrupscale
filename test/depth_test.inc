@@ -10,6 +10,7 @@
 //   revealed  points hidden behind something nearer in any of the last 4 frames (disocclusion)
 //   object    the moving object (its own motion, which depth says nothing about)
 //   steadiness  far and near: how much a point's error changes from one frame to the next
+// VRUPSCALE_TEST_SEED: the head's path (777): one path repeats exactly, the spread over several is the noise floor.
 
 struct DepthResult {
     Acc farL, nearL, edges, revealed, obj, all, flicker;
@@ -159,7 +160,8 @@ static void RunDepthTest(Gfx &g, const World &world, const char *iniBase, const 
     g_depthScene = true;
     g_depthW = (float)W;
     g_depthH = (float)H;
-    Sequence q = MakeSequence(world, W, H, OW, OH, frames, true, 777);
+    const uint32_t seed = EnvStr("VRUPSCALE_TEST_SEED")[0] ? (uint32_t)strtoul(EnvStr("VRUPSCALE_TEST_SEED"), nullptr, 10) : 777u;
+    Sequence q = MakeSequence(world, W, H, OW, OH, frames, true, seed);
     printf("[depth: %dx%d -> %dx%d, %d frames, 2 eyes; head movement x%s, turn x%s]\n", W, H, OW, OH, frames,
            EnvStr("VRUPSCALE_TEST_PARALLAX")[0] ? EnvStr("VRUPSCALE_TEST_PARALLAX") : "1",
            EnvStr("VRUPSCALE_TEST_MOTION")[0] ? EnvStr("VRUPSCALE_TEST_MOTION") : "1");

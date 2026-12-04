@@ -2003,6 +2003,19 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
     const float wPix = sD[(n.y - i0.y) * TILE + (n.x - i0.x)];   // this pixel's depth: the nearest input pixel's
     // (none there, or none this frame: no motion by depth, no history dropped by depth, nothing gathered by it)
     const bool dKnown = HasDepth(wPix) && asfloat(Model.Load(z * 64 + 56)) != 0.0;
+    // Its motion goes by the nearest surface among the 3 x 3 input pixels round it (FSR 2's dilated depth): where surfaces at
+    // different distances meet, the nearer one's, which is what moves the edge. The history's depth check, the depth
+    // history and the kept frames stay with the pixel's own. (Measured 2026-12-03, pose scene, five head paths: edges +0.67
+    // dB, whole +0.13 with frames=8, +0.10 without; with the owner's settings edges +0.12, whole +0.02. The history checked
+    // by the dilated depth as well lost 0.09 at edges with those settings; the kept frames by it changed nothing.)
+    float wMot = HasDepth(wPix) ? wPix : 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            const float dv = sD[(n.y - i0.y + dy) * TILE + (n.x - i0.x + dx)];
+            if (HasDepth(dv)) wMot = max(wMot, dv);
+        }
+    if (!(wMot > 0.0)) wMot = wPix;
+    const bool mKnown = HasDepth(wMot) && asfloat(Model.Load(z * 64 + 56)) != 0.0;
 #endif
 
     if (!first) {
@@ -2010,7 +2023,7 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
 #if DEPTH
         {
             const int2 cn = clamp(int2(floor((u + 0.5) * 0.25)), 0, int2(Size23.xy) - 1);
-            if (dKnown && Flow2.Load(int4(cn, z, 0)).w > 0.5) fl.xy = HeadModel(Model, u, wPix, z);
+            if (mKnown && Flow2.Load(int4(cn, z, 0)).w > 0.5) fl.xy = HeadModel(Model, u, wMot, z);
         }
 #endif
 #if ORACLE & 3

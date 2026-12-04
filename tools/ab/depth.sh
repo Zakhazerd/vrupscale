@@ -4,7 +4,7 @@
 # well as turning, inverse depth in the eye texture's alpha) through FSR 1, temporal, and temporal with
 # [temporal] depth=alpha; prints the table per region (far, near, edges, revealed, object, steadiness).
 #   PARALLAX=1 (sideways head movement scale: 5 is about walking); MOTION=1 (turning scale);
-#   W=400 H=440 FACTOR=1.3 FRAMES=24
+#   W=400 H=440 FACTOR=1.3 FRAMES=24; VRUPSCALE_TEST_SEED (the head's path, 777) is read by the harness itself
 set -u
 . "$(dirname "$0")/common.sh"
 [ $# -ge 2 ] || { sed -n '2,7p' "$0"; exit 2; }
