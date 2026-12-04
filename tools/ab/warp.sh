@@ -7,13 +7,13 @@
 #   MOVE="x y z" (cm/s), SWAY (cm, 0.5 Hz), TURN (deg/s), STICK (deg/s), WALK (cm/s), OBJV (cm/s), all as on a 2740 px
 #   headset; HZ=75 FPS=45 REFRESHES=60 DEPTH_BITS=8 CB=map (update, offset, copy, ring, hidden: the table of frames read
 #   on the GPU; none: no poses); NODEPTH=all|edge|toggle (alpha 255, no depth: every frame, a band round the picture, game
-#   frames 8 to 15); TEXTURES=3 (an eye's last three frames bound at t0..t2, as SteamVR binds them); W=640 H=640 FACTOR=1.3;
+#   frames 8 to 15; near: 254 everywhere); TEXTURES=3 (an eye's last three frames at t0..t2); W=640 H=640 FACTOR=1.3;
 #   with VRUPSCALE_TEST_DEFERRED=1: CB_LATCH=1 (cb3 written on the immediate context after the draw is recorded, as SteamVR
 #   latches the headset's pose late; 2: an early version of it at the recording), CB_VR=1 (the table's ids as SteamVR's
 #   below the display's rate: a frame shown again is the fallback's); EARLY=1 (with TEXTURES=3: a game frame's pixels are
 #   in its texture a refresh before the table lists it and it is first shown; 2: the table lists it at that refresh too,
 #   for a later one: its index names it and the shader takes the fallback, the frame on show; EARLY_LEAD=n refreshes)
-# More, read by the harness itself (test/warp_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR, _SHARPNESS.
+# More, read by the harness itself (test/warp_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR, _SHARPNESS, _OBJZ.
 set -u
 . "$(dirname "$0")/common.sh"
 [ $# -ge 2 ] || { sed -n '2,16p' "$0"; exit 2; }

@@ -40,7 +40,8 @@
 // VRUPSCALE_TEST_POSE_WINDOW=1 draws both eyes over a window before each frame's eye draws, as SteamVR's VR View could;
 // =2 records those draws into the command list of the first eye draw (a texture drawn twice in one list).
 // VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
-// mask), or frames 8 to 15 (the avatar shader toggled off and on).
+// mask), or frames 8 to 15 (the avatar shader toggled off and on); =near puts 254 everywhere (the avatar shader where the
+// camera's depth texture is missing).
 // SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset|copy|ring|hidden writes the distortion
 // shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
 // how each way writes them; hidden: the table of frames copied from a buffer the DLL doesn't see written, between command
@@ -124,7 +125,21 @@ static const PQuad kPoseQuads[] = {
 };
 static const int kPoseQuadCount = (int)(sizeof(kPoseQuads) / sizeof(kPoseQuads[0]));
 static const int kPoseObjId = 5;
-static const double kPoseObjZ = -1.25, kPoseObjW = 0.35, kPoseObjY0 = -0.2, kPoseObjY1 = 0.15, kPoseObjV = 0.012;   // m, m per frame
+static const double kPoseObjV = 0.012;   // m per frame
+// The object's plane and size (m). The warp scene's VRUPSCALE_TEST_OBJZ (distance, m; 1.25) puts it nearer or farther, its
+// size and place scaled with it so that it covers the same part of the picture (PoseObjAt): with OBJV the head's own
+// speed it then moves along with the head, as the user's body or hands can, at a distance down to the avatar shader's
+// 0.25 m (and nearer: the shader writes 254 there, as PoseRender does).
+static double kPoseObjZ = -1.25, kPoseObjW = 0.35, kPoseObjY0 = -0.2, kPoseObjY1 = 0.15;
+static double PoseObjAt(double dist)   // (the scale for the object's left edge at the start: -0.9 m at 1.25 m)
+{
+    const double s = dist / 1.25;
+    kPoseObjZ = -dist;
+    kPoseObjW = 0.35 * s;
+    kPoseObjY0 = -0.2 * s;
+    kPoseObjY1 = 0.15 * s;
+    return s;
+}
 
 enum { kJitNone = 0, kJitRot, kJitProj, kJitCam };
 static int g_poseJit = kJitNone;   // VRUPSCALE_TEST_JITTER_MODE (see the top of the file)
@@ -267,7 +282,7 @@ static Image PoseRender(const World &Wd, const PoseFrame &f, int eye, int W, int
             p[0] = r / 16; p[1] = g / 16; p[2] = b / 16; p[3] = 1.0f;
             if (depth) {
                 const PHit hit = PoseCast(c.p, RMul(c.r, PoseDirC(c, eye, W, H, (x + 0.5) * scale, (y + 0.5) * scale)), f.objX);
-                p[3] = (float)std::min(1.0, kPoseDepthC / std::max(hit.t, 1e-3));
+                p[3] = (float)std::min(254.0 / 255.0, kPoseDepthC / std::max(hit.t, 1e-3));   // (at most 254, as the avatar shader)
             }
         }
     });
@@ -354,13 +369,13 @@ static PoseSeq MakePoseSequence(const World &Wd, int W, int H, int OW, int OH, i
             q.in[e].push_back(PoseRender(Wd, q.f[i], e, W, H, W, H, true));
             q.gt[e].push_back(PoseRender(Wd, q.f[i], e, W, H, OW, OH, false));
             if (g_poseJit == kJitCam) q.inJ[e].push_back(PoseRender(Wd, q.f[i], e, W, H, W, H, true, true));
-            const bool all = nd == "all" || (nd == "toggle" && i >= 8 && i < 16), edge = nd == "edge";
-            if (all || edge) {
+            const bool all = nd == "all" || (nd == "toggle" && i >= 8 && i < 16), edge = nd == "edge", nearAll = nd == "near";
+            if (all || edge || nearAll) {   // (near: 254 everywhere, as the avatar shader writes where the depth texture is missing)
                 Image &im = q.in[e].back();
                 const int bx = W * 12 / 100, by = H * 12 / 100;
                 for (int y = 0; y < H; ++y)
                     for (int x = 0; x < W; ++x)
-                        if (all || x < bx || y < by || x >= W - bx || y >= H - by) im.at(x, y)[3] = 1.0f;
+                        if (all || nearAll || x < bx || y < by || x >= W - bx || y >= H - by) im.at(x, y)[3] = nearAll ? 254.0f / 255.0f : 1.0f;
             }
         }
     return q;

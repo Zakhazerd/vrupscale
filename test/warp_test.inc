@@ -18,7 +18,10 @@
 //   with the stick), VRUPSCALE_TEST_WALK (cm/s walked forward with the stick), VRUPSCALE_TEST_OBJV (the object, cm/s; 0),
 //   VRUPSCALE_TEST_REFRESHES (60; the first 15 are not measured), VRUPSCALE_TEST_SEED (the tremor's path),
 //   VRUPSCALE_TEST_DEPTH_BITS (8: the alpha's bits; fewer: coarser depth), VRUPSCALE_TEST_NODEPTH (all, edge or toggle:
-//   alpha 255, no depth, in every frame, in a band round the picture, or in game frames 8 to 15), VRUPSCALE_TEST_CB (map;
+//   alpha 255, no depth, in every frame, in a band round the picture, or in game frames 8 to 15; near: 254 everywhere, as
+//   the avatar shader writes where the camera's depth texture is missing), VRUPSCALE_TEST_OBJZ (the object's distance, m;
+//   1.25: it covers the same part of the picture at any distance, and with OBJV the head's speed it moves along with the
+//   head, like the user's body; nearer than 0.25 m its alpha is 254, as the shader's), VRUPSCALE_TEST_CB (map;
 //   update, offset, copy, ring as in pose.sh; none: no poses),
 //   VRUPSCALE_TEST_CB_PLANE (m: SteamVR's warp puts every point this far, not turning only; it is done so here too),
 //   VRUPSCALE_TEST_SHARPNESS (0.5), VRUPSCALE_TEST_OVERRIDES (a folder of <SHADER>.cso, tools/ab/variant.sh: B runs them in
@@ -95,7 +98,9 @@ static WarpSeq MakeWarpSequence(const World &Wd, int W, int H, int OW, int OH, i
                  stick = PoseEnvF("VRUPSCALE_TEST_STICK", 0.0f) * kDeg, sway = PoseEnvF("VRUPSCALE_TEST_SWAY", 0.0f) * 0.01 * q.kS,
                  walk = PoseEnvF("VRUPSCALE_TEST_WALK", 0.0f) * 0.01 * q.kS, objv = PoseEnvF("VRUPSCALE_TEST_OBJV", 0.0f) * 0.01 * q.kS;
     Rng rng(seed);
-    PoseFrame cur = { 0.0, -0.05, 0.0, { 0.0, 0.0, 0.0 }, 0.0, -0.9 };
+    // VRUPSCALE_TEST_OBJZ: the object at another distance, covering the same part of the picture (pose_test.inc)
+    const double objS = PoseObjAt(PoseEnvF("VRUPSCALE_TEST_OBJZ", 1.25f));
+    PoseFrame cur = { 0.0, -0.05, 0.0, { 0.0, 0.0, 0.0 }, 0.0, -0.9 * objS };
     for (int r = 0; r < R; ++r) {
         PoseFrame f = cur;
         f.head.x += sway * sin(6.2831853 * 0.5 * r * dt);
@@ -132,12 +137,13 @@ static WarpSeq MakeWarpSequence(const World &Wd, int W, int H, int OW, int OH, i
                 const float lv = (float)((1 << bits) - 1);
                 for (size_t i = 3; i < im.px.size(); i += 4) im.px[i] = roundf(roundf(im.px[i] * lv) / lv * 255.0f) / 255.0f;
             }
-            const bool all = nd == "all" || (nd == "toggle" && k >= 8 && k < 16), edge = nd == "edge";
-            if (all || edge) {   // VRUPSCALE_TEST_NODEPTH: alpha 255 (no depth) everywhere, or in a band round the picture
+            const bool all = nd == "all" || (nd == "toggle" && k >= 8 && k < 16), edge = nd == "edge", nearAll = nd == "near";
+            if (all || edge || nearAll) {   // VRUPSCALE_TEST_NODEPTH: alpha 255 (no depth) everywhere, or in a band round the picture;
+                                         // near: 254 everywhere, as the avatar shader writes where the depth texture is missing
                 const int bx = W * 12 / 100, by = H * 12 / 100;
                 for (int y = 0; y < H; ++y)
                     for (int x = 0; x < W; ++x)
-                        if (all || x < bx || y < by || x >= W - bx || y >= H - by) im.at(x, y)[3] = 1.0f;
+                        if (all || nearAll || x < bx || y < by || x >= W - bx || y >= H - by) im.at(x, y)[3] = nearAll ? 254.0f / 255.0f : 1.0f;
             }
             q.in[e].push_back(std::move(im));
         }

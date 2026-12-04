@@ -13,7 +13,7 @@
 #   latches the headset's pose late (2: an early version of it at the recording), CB_VR=1 the table's ids as SteamVR's
 #   below the display's rate),
 #   WINDOW=1 (SteamVR's VR View first: both eyes over a window before the eye draws; 2: in the first eye draw's
-#   command list), NODEPTH=all|edge|toggle (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15);
+#   command list), NODEPTH=all|edge|toggle (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15; near: 254 everywhere);
 #   W=640 H=640 FACTOR=1.3 FRAMES=24; UPSCALE="fxaa=after|sharpness=1" ([upscale] lines for A and B), UPSCALE2 (more for B)
 # More, read by the harness itself (test/pose_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR,
 # _SHARPNESS, _IPD, _JITTER (with _JITTER_N, _JITTER_MODE), _DUMP, _IDEAL (the reference), _EXPORT / _EVAL / _NORUN
