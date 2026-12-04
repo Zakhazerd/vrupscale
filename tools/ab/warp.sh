@@ -13,10 +13,11 @@
 #   below the display's rate: a frame shown again is the fallback's); EARLY=1 (with TEXTURES=3: a game frame's pixels are
 #   in its texture a refresh before the table lists it and it is first shown; 2: the table lists it at that refresh too,
 #   for a later one: its index names it and the shader takes the fallback, the frame on show; EARLY_LEAD=n refreshes)
-# More, read by the harness itself (test/warp_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR, _SHARPNESS, _OBJZ.
+# More, read by the harness itself (test/warp_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR, _SHARPNESS, _OBJZ,
+# _GAZE=1 (the temporal area follows a gaze that wanders over the picture).
 set -u
 . "$(dirname "$0")/common.sh"
-[ $# -ge 2 ] || { sed -n '2,16p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,17p' "$0"; exit 2; }
 D=$2
 ab_prepare "$1" "$D"
 export VRUPSCALE_TEST_ONLY=warp VRUPSCALE_TEST_MOVE="${MOVE:-0 0 0}" VRUPSCALE_TEST_SWAY=${SWAY:-0} VRUPSCALE_TEST_TURN=${TURN:-0} \

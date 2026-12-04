@@ -20,10 +20,11 @@
 #   whole target before each frame: with frames in B's settings, it must keep none)
 # More, read by the harness itself (test/pose_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR,
 # _SHARPNESS, _IPD, _JITTER (with _JITTER_N, _JITTER_MODE), _DUMP, _IDEAL (the reference), _EXPORT / _EVAL / _NORUN
-# (other upscalers), _OVERRIDES / _ORACLE (variants of the DLL's shaders and the truth: tools/ab/oracle.sh).
+# (other upscalers), _OVERRIDES / _ORACLE (variants of the DLL's shaders and the truth: tools/ab/oracle.sh),
+# _GAZE=1 (the temporal area follows a gaze that wanders over the picture).
 set -u
 . "$(dirname "$0")/common.sh"
-[ $# -ge 2 ] || { sed -n '2,23p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,24p' "$0"; exit 2; }
 D=$2
 ab_prepare "$1" "$D"
 export VRUPSCALE_TEST_ONLY=pose VRUPSCALE_TEST_TURN=${TURN:-0.5} VRUPSCALE_TEST_PARALLAX=${PARALLAX:-0.3} \

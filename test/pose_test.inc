@@ -42,6 +42,8 @@
 // VRUPSCALE_TEST_NODEPTH=all|edge|toggle puts alpha 255 (no depth) into every frame, a band round the picture (the lens
 // mask), or frames 8 to 15 (the avatar shader toggled off and on); =near puts 254 everywhere (the avatar shader where the
 // camera's depth texture is missing).
+// VRUPSCALE_TEST_GAZE=1 has the temporal area follow a gaze that wanders over the picture ([eyes] followGaze=1): the region
+// and the work area move from frame to frame (PoseGazeStart).
 // SteamVR's own record of each frame ([temporal] poseSource): VRUPSCALE_TEST_CB=map|update|offset|copy|ring|hidden writes the distortion
 // shader's constant buffers with the true eye poses and binds them at the eye draws (temporal_tests.inc's CompBind says
 // how each way writes them; hidden: the table of frames copied from a buffer the DLL doesn't see written, between command
@@ -673,6 +675,36 @@ static PoseResult RunPoseIdeal(const PoseSeq &q, int warm, const PoseIdealOpt &o
 }
 
 // The head poses, as the app sends them (control_shared.h): the mapping beside this process's test channel
+// VRUPSCALE_TEST_GAZE=1 (the pose and warp scenes): the temporal area follows a gaze that wanders over the picture, so
+// that the region and the work area move from frame to frame ([eyes] followGaze=1, with gazeArea's default). Bigscreen's
+// shared gaze data's stand-in under this process's own name (GazeMapName), written before every frame; the DLL looks for
+// it once a second, so it is there 1.3 s before the first run. A path of its own per frame number: two runs of one scene
+// see the same gaze.
+static bool g_poseGaze = false;
+static HANDLE g_poseGazeMap = nullptr;
+
+static const char *PoseGazeIni() { return g_poseGaze ? "followGaze=1\n" : ""; }
+
+static void PoseGazeStart(Gfx &g)
+{
+    g_poseGaze = EnvStr("VRUPSCALE_TEST_GAZE")[0] == '1';
+    if (!g_poseGaze || g_fakeGaze) return;
+    const std::wstring name = GazeMapName();
+    g_poseGazeMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(FakeGaze), name.c_str());
+    const bool taken = g_poseGazeMap && GetLastError() == ERROR_ALREADY_EXISTS;
+    g_fakeGaze = g_poseGazeMap && !taken ? (volatile FakeGaze *)MapViewOfFile(g_poseGazeMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(FakeGaze)) : nullptr;
+    CHECK(g_fakeGaze != nullptr, "the gaze stand-in made (the temporal area follows a wandering gaze)");
+    if (!g_fakeGaze) { g_poseGaze = false; return; }
+    for (int t = 0; t < 1300; t += 50) { WriteGaze(0, 0); Pump(g); Sleep(50); }
+    printf("         the temporal area follows a gaze that wanders over the picture (followGaze=1)\n");
+}
+
+// the gaze at frame (or refresh) i: tangents on a slow figure over the middle of the picture
+static void PoseGazeAt(int i)
+{
+    if (g_poseGaze) WriteGaze(0.35f * sinf(0.23f * (float)i), 0.25f * sinf(0.17f * (float)i + 1.0f));
+}
+
 static VuPoseShare *PoseOpenShare(HANDLE *map)
 {
     wchar_t name[160];
@@ -745,6 +777,7 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
         // other at random per frame (VRUPSCALE_TEST_POSE_RACE)
         const bool late = run.lag != 0 || (run.race > 0.0f && raceRng.U() < run.race);
         if (!late) PoseSend(run.ps, q.f[i], ++frameNo);   // (the app saw the frame's pose before the compositor draws it)
+        PoseGazeAt(i);   // (VRUPSCALE_TEST_GAZE)
         if (g_compMode) {   // [temporal] poseSource: SteamVR's own record of the frame, as its distortion shader reads it
             ++compFrame;
             g_compVsync += 2;
@@ -1027,9 +1060,10 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
                    g_compTranspose ? ", every matrix transposed (the reader must refuse them)" : "");
         }
     }
+    PoseGazeStart(g);   // (VRUPSCALE_TEST_GAZE)
     char eyes[256];
-    snprintf(eyes, sizeof(eyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n", kPoseProj[0][0], kPoseProj[0][1],
-             kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3]);
+    snprintf(eyes, sizeof(eyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n%s", kPoseProj[0][0], kPoseProj[0][1],
+             kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3], PoseGazeIni());
     char ini[4096];
     const int warm = 8;
     const bool noRun = EnvStr("VRUPSCALE_TEST_NORUN")[0] == '1';

@@ -25,7 +25,8 @@
 //   update, offset, copy, ring as in pose.sh; none: no poses),
 //   VRUPSCALE_TEST_CB_PLANE (m: SteamVR's warp puts every point this far, not turning only; it is done so here too),
 //   VRUPSCALE_TEST_SHARPNESS (0.5), VRUPSCALE_TEST_OVERRIDES (a folder of <SHADER>.cso, tools/ab/variant.sh: B runs them in
-//   place of the DLL's own).
+//   place of the DLL's own), VRUPSCALE_TEST_GAZE=1 (the temporal area follows a gaze that wanders over the picture, as in
+//   pose_test.inc).
 //
 // Measured over the display pixels whose point SteamVR's turn finds in the frame on show (the rest is the picture's own
 // border), per region at the display pose: room, panels (the near things), edges (2 px round a change of surface),
@@ -369,6 +370,7 @@ static WarpResult RunWarpSequence(Gfx &g, EyeTarget &tgt, const WarpSeq &q, ID3D
     const int lead = std::max(1, atoi(EnvStr("VRUPSCALE_TEST_EARLY_LEAD")));
     for (int r = 0; r < q.R; ++r) {
         if (g_warpHook) g_warpHook(r);
+        PoseGazeAt(r);   // (VRUPSCALE_TEST_GAZE)
         const int k = q.frameOf[r];
         const uint32_t fid = frameBase + k + 1;   // (the table's frame id: its entry fid % 3)
         if (!early || r == 0) {
@@ -497,9 +499,10 @@ static void RunWarpTest(Gfx &g, const World &world, const char *iniBase, const c
     if (mode && three && EnvStr("VRUPSCALE_TEST_EARLY")[0] == '2') g_compVr = true;   // (a frame's ids once: when it is listed)
     if (g_compPlane > 0.0) printf("         SteamVR's warp puts every point %.2f m away (not turning only)\n", g_compPlane);
     PFN_DebugWarp dw = (PFN_DebugWarp)GetProcAddress(GetModuleHandleA("dxgi.dll"), "VrUpscaleDebugWarp");
+    PoseGazeStart(g);   // (VRUPSCALE_TEST_GAZE)
     char eyes[256];
-    snprintf(eyes, sizeof(eyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n", kPoseProj[0][0], kPoseProj[0][1],
-             kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3]);
+    snprintf(eyes, sizeof(eyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n%s", kPoseProj[0][0], kPoseProj[0][1],
+             kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3], PoseGazeIni());
     char ini[4096];
     // (the extras before the defaults: Windows' ini reading takes a key's first line, so B's own come first)
     // VRUPSCALE_TEST_UPSCALE: [upscale] lines for A and B (fxaa=after, sharpness=1 ...), VRUPSCALE_TEST_UPSCALE2: more for B

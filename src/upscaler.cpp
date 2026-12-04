@@ -1667,7 +1667,8 @@ void ApplyConfig(const Config &nc, const char *source)
                         old.maxStreams != nc.maxStreams || old.linkPools != nc.linkPools || old.linkGapMs != nc.linkGapMs ||
                         RegionArea(old) != RegionArea(nc) || old.detectContent != nc.detectContent ||
                         old.depthAlpha != nc.depthAlpha ||   // (depth=alpha: its streams keep a depth history)
-                        old.frames != nc.frames;             // (frames: and the frames themselves)
+                        old.frames != nc.frames ||           // (frames: and the frames themselves,
+                        (nc.frames >= 2 && old.workMargin != nc.workMargin);   // the work area of each: EnsureRing)
     AcquireSRWLockExclusive(&g_cfgLock);
     g_cfg = nc;
     g_cfg.active = old.active;   // read once at startup

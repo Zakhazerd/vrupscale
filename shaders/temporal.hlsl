@@ -182,8 +182,10 @@ cbuffer TParams : register(b0)
 // [temporal] frames: Cams, per slice CAM_STRIDE bytes: the newest slot (uint), how far the oldest kept frame's
 // picture lies from where the poses put it (x, y: float, input px; RINGCHK), 4 bytes unused, then 16 slots of 64
 // bytes: the frame's eye pose (3 rows as EyePose*) and (1 = usable, 0, the part of the picture kept: its first pixel
-// x | y << 16, one past its last likewise). The frame itself is in Ring, slice * PoseInfo.z + slot. Then 64 bytes of
-// counts for the log (CAM_STATS, see RingAdvance).
+// x | y << 16, one past its last likewise). The frame itself is in Ring, slice * PoseInfo.z + slot, that part of it
+// only, from the ring's texel (0, 0) on: the ring is as large as the work area can be (the region and workMargin round
+// it), not as the picture (a reader takes input px p of a slot at p less the slot's first pixel).
+// Then 64 bytes of counts for the log (CAM_STATS, see RingAdvance).
 #define CAM_STRIDE 1104u
 #define CAM_SLOT(z, k) ((z) * CAM_STRIDE + 16u + (k) * 64u)
 #define CAM_STATS(z) ((z) * CAM_STRIDE + 1040u)
@@ -2100,14 +2102,15 @@ void Accumulate(int2 q, int2 i0, uint z, bool first, int2 org, int2 prevOrg)
                 if (any(sp < lo + 0.5) || any(sp >= hi - 0.5)) continue;
                 const uint slice = z * nk + k;
                 const float want = PoseInfo.y / -xc.z;
-                if (abs(Ring.Load(int4(int2(floor(sp)), slice, 0)).a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
+                const int2 klo = int2(UnpackOrg(info.z));   // (the ring holds the kept part from its first pixel on)
+                if (abs(Ring.Load(int4(int2(floor(sp)) - klo, slice, 0)).a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
                 ++gN;
                 const int2 b0 = int2(floor(sp - 0.5));
                 [unroll] for (int j = 0; j < 4; ++j) {   // the 2 x 2 pixels round the place
                     const int2 pi = b0 + int2(j & 1, j >> 1);
                     const float2 dd = (float2(pi) + 0.5 - sp) * ScaleInfo.xy;
                     const float w = exp(-dot(dd, dd) * inv2s2);
-                    gSum += w * Ring.Load(int4(pi, slice, 0)).rgb;
+                    gSum += w * Ring.Load(int4(pi - klo, slice, 0)).rgb;
                     gW += w;
                 }
             }
@@ -2778,7 +2781,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const float2 sp = float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * float2(Size01.xy);
             if (any(sp < klo + 3.0) || any(sp >= khi - 3.0)) continue;
             const float want = PoseInfo.y / -xc.z;
-            if (abs(Ring.Load(int4(int2(floor(sp)), slice, 0)).a - want) > 1.5 / 255.0 + 0.02 * want) continue;
+            const int2 ko = int2(klo);   // (the ring holds the kept part from its first pixel on)
+            if (abs(Ring.Load(int4(int2(floor(sp)) - ko, slice, 0)).a - want) > 1.5 / 255.0 + 0.02 * want) continue;
             // 3 x 3 round the point: this frame's luma and gradient, that frame's luma at the matching places
             float L[5][5];
             [unroll] for (int y = 0; y < 5; ++y)
@@ -2788,7 +2792,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const float2 rf = rp - float2(r0);
             float R[4][4];
             [unroll] for (int y2 = 0; y2 < 4; ++y2)
-                [unroll] for (int x2 = 0; x2 < 4; ++x2) R[y2][x2] = Luma(Ring.Load(int4(r0 + int2(x2 - 1, y2 - 1), slice, 0)).rgb);
+                [unroll] for (int x2 = 0; x2 < 4; ++x2) R[y2][x2] = Luma(Ring.Load(int4(r0 + int2(x2 - 1, y2 - 1) - ko, slice, 0)).rgb);
             float4 pa = float4(0.0, 0.0, 0.0, 1.0);
             float2 pb = 0.0;
             [unroll] for (int wy = 0; wy < 3; ++wy)
@@ -2865,6 +2869,20 @@ RWTexture2DArray<uint>  Slide : register(u0);     // x, y as two half floats (a 
 #define FR_SMOOTH 35 // its own way, so one estimate is noisy; a slide is there in every frame
 #endif
 
+// The ring's slot sl at input px x (pixel centres at + 0.5), bilinear from its four texels with the weights in fp32; the
+// slot holds its frame's kept part from its first pixel klo on. (Not the sampler's: its 8-bit weights come out otherwise
+// for the same texel in a texture of another size, so the ring couldn't be the work area's size and give the same.)
+float4 RingBilin(float2 x, int2 klo, uint sl)
+{
+    const float2 t = x - 0.5;
+    const float2 fl = floor(t);
+    const float2 f = t - fl;
+    const int2 i = int2(fl) - klo;
+    const float4 a = Ring.Load(int4(i, sl, 0)), b = Ring.Load(int4(i + int2(1, 0), sl, 0));
+    const float4 c = Ring.Load(int4(i + int2(0, 1), sl, 0)), d = Ring.Load(int4(i + int2(1, 1), sl, 0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
@@ -2898,7 +2916,7 @@ void main(uint3 tid : SV_DispatchThreadID)
         const float4 e0 = z == 0 ? EyePose0[0] : EyePose1[0], e1 = z == 0 ? EyePose0[1] : EyePose1[1],
                      e2 = z == 0 ? EyePose0[2] : EyePose1[2];
         const float2 sz = float2(Size01.xy), isz = 1.0 / sz;
-        const float slice = float(z * n + old);
+        const uint slice = z * n + old;
         const int2 l0 = int2(cell) * 4 - 2;                     // the window's first L1 pixel
         float3 G = 0.0;
         float2 b = 0.0;
@@ -2921,10 +2939,9 @@ void main(uint3 tid : SV_DispatchThreadID)
                 const float2 tp = xc.xy / -xc.z;
                 const float2 sp = float2((tp.x - pj.x) / (pj.y - pj.x), (pj.w - tp.y) / (pj.w - pj.z)) * sz + prev;
                 if (any(sp < klo + 2.5) || any(sp >= khi - 2.5)) continue;
-                const float4 rv = 0.25 * (Ring.SampleLevel(LinearClamp, float3((sp + float2(-0.75, -0.75)) * isz, slice), 0) +
-                                          Ring.SampleLevel(LinearClamp, float3((sp + float2(0.75, -0.75)) * isz, slice), 0) +
-                                          Ring.SampleLevel(LinearClamp, float3((sp + float2(-0.75, 0.75)) * isz, slice), 0) +
-                                          Ring.SampleLevel(LinearClamp, float3((sp + float2(0.75, 0.75)) * isz, slice), 0));
+                const int2 ko = int2(klo);
+                const float4 rv = 0.25 * (RingBilin(sp + float2(-0.75, -0.75), ko, slice) + RingBilin(sp + float2(0.75, -0.75), ko, slice) +
+                                          RingBilin(sp + float2(-0.75, 0.75), ko, slice) + RingBilin(sp + float2(0.75, 0.75), ko, slice));
                 const float want = PoseInfo.y / -xc.z;
                 if (abs(rv.a - want) > 1.5 / 255.0 + 0.02 * want) continue;   // (something else was seen there)
                 const float3 pk = Pack1.Load(int4(l, z, 0)).xyz;
@@ -2953,7 +2970,8 @@ void main(uint3 tid : SV_DispatchThreadID)
 
 // [temporal] frames: this frame into its slot of the ring (GLOBAL chose the slot and noted the frame's eye pose
 // there): the colour as the passes read it, the alpha (the inverse depth) as it is. LUMA's groups, 16 x 16 input
-// pixels each over the work area: frames are found again only there.
+// pixels each over the work area: frames are found again only there. The slot holds that part from its first pixel
+// (lo, as RingAdvance notes it) on.
 Texture2DArray<float4>   Src : register(t0);
 ByteAddressBuffer        Cams : register(t1);
 RWTexture2DArray<float4> Ring : register(u0);
@@ -2963,12 +2981,13 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 {
     const uint z = gid.z;
     const uint slice = z * uint(PoseInfo.z) + Cams.Load(z * CAM_STRIDE);
-    const uint2 p0 = (WorkLo(1) / 8u + gid.xy) * 16u + gt.xy * 2u;
+    const uint2 lo = (WorkLo(1) / 8u) * 16u;
+    const uint2 p0 = lo + gid.xy * 16u + gt.xy * 2u;
     [unroll] for (uint j = 0; j < 4; ++j) {
         const uint2 p = p0 + uint2(j & 1u, j >> 1);
         if (any(p >= Size01.xy)) continue;
         const float4 v = Src.Load(int4(min(p + SrcRect.xy, SrcRect.zw - 1u), z + Misc.x, 0));
-        Ring[uint3(p, slice)] = float4(saturate(InX(v.rgb)), v.a);
+        Ring[uint3(p - lo, slice)] = float4(saturate(InX(v.rgb)), v.a);
     }
 }
 

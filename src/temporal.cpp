@@ -1289,6 +1289,17 @@ ID3D11Buffer *IssuePose(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun 
 // frame would be dropped at once, and in the session of 2026-12-03 six 1024 x 1024 streams of SteamVR's own backdrop
 // each held a ring of 8 frames. Needs the depth history and typed stores to the ring's format; without them, or without
 // the memory, frames is off for the stream (as without the setting). True: the stream keeps frames.
+// The most input px a frame's part in the ring can span along one axis: the work area (FillRegionParams: the region's
+// footprint in whole L4 px, workMargin round it), which RING copies; never more than the picture. region: the region's
+// side (output px), out, in: the output's and the input's side, l4: the L4 level's.
+UINT WorkSpan(UINT region, UINT out, UINT in, UINT l4)
+{
+    const int m4 = (g_cfg.workMargin + 15) / 16;
+    // (ceil(x1 / 16) - floor(x0 / 16) is at most ceil((x1 - x0) / 16) + 1; one more for the rounding of x0 and x1)
+    const UINT cells = (UINT)ceil((double)region * in / out / 16.0) + 2u + 2u * (UINT)m4;
+    return std::min(in, 16u * std::min(cells, l4));
+}
+
 bool EnsureRing(DevState *ds, Stream *s, bool eye)
 {
     if (s->frames) return true;
@@ -1297,15 +1308,18 @@ bool EnsureRing(DevState *ds, Stream *s, bool eye)
         return false;
     ID3D11Device *dev = ds->dev.Get();
     const UINT nf = (UINT)std::min(g_cfg.frames, 16), count = s->slices;
+    // the work area only (the region and workMargin round it), wherever the region is: a frame is found again only there
+    // (temporal.hlsl's RING; a change of workMargin makes the streams anew while frames is on)
+    const UINT rw = WorkSpan(s->rw, s->outW, s->lw[0], s->lw[4]), rh = WorkSpan(s->rh, s->outH, s->lh[0], s->lh[4]);
     size_t b = 0;
-    if (CreateTex(dev, s->ring, s->lw[0], s->lh[0], count * nf, DXGI_FORMAT_R8G8B8A8_UNORM, 4, b) &&
+    if (CreateTex(dev, s->ring, rw, rh, count * nf, DXGI_FORMAT_R8G8B8A8_UNORM, 4, b) &&
         CreateRaw(dev, s->cams, kCamsStride * count, true, false) &&
         CreateTex(dev, s->slide, s->lw[3], s->lh[3], count, DXGI_FORMAT_R32_UINT, 4, b)) {
         s->frames = nf;
         s->bytes += b + kCamsStride * count;
         CreateStaging(dev, s->camStaging, 64);   // (without it: no line in the log)
-        LOGI("temporal: stream #%d keeps its last %u frames: %ux%u x%u, %.0f MB (the stream %.0f MB in all)", s->id, nf, s->lw[0],
-             s->lh[0], count * nf, b / (1024.0 * 1024.0), s->bytes / (1024.0 * 1024.0));
+        LOGI("temporal: stream #%d keeps its last %u frames: the work area's %ux%u of the %ux%u picture, x%u, %.0f MB (the stream "
+             "%.0f MB in all)", s->id, nf, rw, rh, s->lw[0], s->lh[0], count * nf, b / (1024.0 * 1024.0), s->bytes / (1024.0 * 1024.0));
         return true;
     }
     s->ring.Drop();
