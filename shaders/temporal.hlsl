@@ -3081,6 +3081,9 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 #ifndef WARP_KEEP    // 1: a cell is left alone only if it would be in this frame and was in the last one too (aliasing makes a
 #define WARP_KEEP 1  // fine texture's motion look off in one frame and not the next; a thing moving along with the head stays so)
 #endif               // (leaning: 31.93 dB with it, 31.22 without; WARP_OWN 100 and WARP_VOTE 4 add under 0.1 and cost the stick 0.26)
+#ifndef WARP_TRUST   // 2: a local motion that REFINE gave no confidence at all (its fit over the Motion tolerance, or its checks
+#define WARP_TRUST 2 // doubting it with the head model no surer) counts only where it says the cell moves along with the head
+#endif               // (|f - r| within half the parallax t); elsewhere the cell goes by the head model. 0: as it is
 Texture2DArray<float4>   Flow2 : register(t0);
 ByteAddressBuffer        Model : register(t1);
 Texture2DArray<float4>   Src : register(t2);     // its alpha: inverse depth
@@ -3113,7 +3116,13 @@ float WWorld(int2 id, uint z, bool fd)
     const float2 r = PoseMotion(c0, 0.0, z);
     const float2 t = (PoseInfo.x != 0.0 && WarpStep[z].w != 0.0) ? WPoseMove(c0, wd, z) - r
                                                                  : HeadModel(Model, c0, wd, z) - HeadModel(Model, c0, 0.0, z);
-    return length(f.xy - r - t) <= length(f.xy - r) + WARP_OWN * 0.01 ? 1.0 : 0.0;
+#if WARP_TRUST == 2
+    const bool doubted = f.w < 0.5 && f.z <= 0.0 && length(f.xy - r) > 0.5 * length(t) + WARP_OWN * 0.01;
+    const float2 fm = doubted ? HeadModel(Model, c0, wd, z) : f.xy;
+#else
+    const float2 fm = f.xy;
+#endif
+    return length(fm - r - t) <= length(fm - r) + WARP_OWN * 0.01 ? 1.0 : 0.0;
 }
 
 [numthreads(8, 8, 1)]
