@@ -1313,8 +1313,13 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
             const bool shown = j.slots != 0 && e < 3 && (j.slots & (1u << e)) != 0;
             if (shown == (pass == 0)) order[no++] = i;
         }
+    // (Which run of a batch timed pass by pass is timed: each in turn. The first is the texture shown, with the table of
+    // frames on the GPU cb3's fallback, at a frame's first showing the frame before's: timing always the first timed only
+    // runs that found nothing new.)
+    const int timedAt = (qs && passDue && no > 0) ? (int)(ds->passPick++ % (uint32_t)no) : -1;
     for (int oi = 0; oi < no; ++oi) {
         const int i = order[oi];
+        ds->passWant = oi == timedAt;
         StreamRun r;
         PrepareStream(ds, tj[i].link, tj[i].ve, now, r, (tj[i].cp.valid || tj[i].cp.gpuTable) ? &tj[i].cp : nullptr, tj[i].warp,
                       tj[i].slots);
@@ -1326,6 +1331,7 @@ void RunJobs(CtxState *cs, SJob *spatial, int ns, TJob *tj, int nt, LONGLONG now
         if (r.gpuPose) saved.Take(ds);   // ([temporal] poseSource: POSE runs on the context before the replay too)
         RunStream(ctx, ds, r, replay, now);
     }
+    ds->passWant = false;
     ds->activeBatch = -1;
 
     if (qs) {

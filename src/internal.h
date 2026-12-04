@@ -241,6 +241,8 @@ struct DevState {
     DWORD gpuEmaTick = 0;
     PassQueries pq[8];
     LONGLONG passTimedQpc = 0;     // when a run's passes were last timed (at most 20 runs a second are)
+    uint32_t passPick = 0;         // ... which of a timed batch's runs is timed: each in turn (RunJobs)
+    bool passWant = false;         // ... the run being issued is that one
     int activeBatch = -1;          // the QuerySet timing the batch being recorded now (-1: none)
     // content check of the spatial path: fingerprint and the indirect args it leaves (used at once)
     Ref<ID3D11Buffer> gateFp, gateArgs;

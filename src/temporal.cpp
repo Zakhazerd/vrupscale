@@ -2191,7 +2191,7 @@ void RunStream(ID3D11DeviceContext *ctx, DevState *ds, StreamRun &r, bool replay
         // of runs, at most 20 a second: each timed run adds a timestamp per pass group and a readback
         // to SteamVR's frame, and the averages need no more.
         PassQueries *pq = nullptr;
-        if (ds->activeBatch >= 0 && ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+        if (ds->activeBatch >= 0 && ds->passWant && ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
             now - ds->passTimedQpc >= g_qpf.QuadPart / 20) {
             pq = AcquirePassQueries(ds, ctx);
             if (pq) ds->passTimedQpc = now;
