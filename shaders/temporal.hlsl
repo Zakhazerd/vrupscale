@@ -3541,7 +3541,7 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 // the warped picture), 60 runs of another texture (no WPLAN, no WARP), 64 the texture shown not known (its entry not read
 // right), 68 the eye moved over 5 cm since the frame shown (not warped), 72 the eye's movement since the frame at first
 // showings (um, summed), 76 their count, 80 shown again (um), 84 their count, 88 the most (um); 92 runs whose entry shown was
-// read right (rigid, its inverse, an OpenVR projection: the warp is planned on that, CompositorGpuTableOk), 140 those whose
+// read right (rigid, its inverse, an OpenVR projection: the warp is planned on that, temporal.cpp's PoseTableOk), 140 those whose
 // wasn't; the last entry read right: 96 its frame id, 100 entry, 104 the entry shown, 108 g_nSceneTextureIndex, 112 the eye's
 // position (3 floats), 124 the projection's tangents (4 floats); how the shader comes to the entry shown: 144 runs at which
 // it is the table's index (its predicted vsync is the target), 148 the fallback, 152 of those: another entry than the index
@@ -3661,7 +3661,7 @@ void main()
         }
     }
     const bool ok = why == 0u && !older;
-    // the entry the shader shows, read right as an entry (the warp's plan goes by that: CompositorGpuTableOk)
+    // the entry the shader shows, read right as an entry (the warp's plan goes by that: temporal.cpp's PoseTableOk)
     const uint shown = layout ? (Table.Load(16u + index * 928u + 8u) != target ? fallback : index) : 0u;
     const uint sb = 16u + shown * 928u + 32u + eye * 448u;
     float4 rs[3];

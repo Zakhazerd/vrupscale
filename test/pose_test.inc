@@ -1178,3 +1178,48 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     CompRelease();
     g_compEye[0].valid = g_compEye[1].valid = false;
 }
+
+// VRUPSCALE_TEST_DEV2=1 (after RunPoseTest on the harness's device, with the DLL's stats lines every second): the scene once
+// more on a device made anew, as a compositor that makes its device again. The DLL makes all its state for that device
+// anew, POSE's buffers among them, whose counts start from zero; the first device's stay as they were. What the DLL logs of
+// POSE's counts must then be counts, not differences taken across the two devices' buffers (until 2026-12-03 one device's
+// last counts were taken from the other's: about 4.29e9 runs in a stats line, and the verdict on the table, on which the
+// depth warp is planned, from those).
+static void RunPoseSecondDevice(Gfx &g, const World &world, const char *iniBase, const char *reqShared, int W, int H, float F,
+                                UINT misc, const char *extra, const char *outDir)
+{
+    printf("[pose: once more on a device made anew]\n");
+    Gfx g2;
+    if (!InitGfx(g2) || !g2.dev) {
+        CHECK(false, "pose scene: a second device made");
+        return;
+    }
+    g2.rc = g2.ctx;
+    if (g.deferred) {
+        g2.deferred = SUCCEEDED(g2.dev->CreateDeferredContext(0, &g2.rc)) && g2.rc;
+        if (!g2.deferred) g2.rc = g2.ctx;
+    }
+    RunPoseTest(g2, world, iniBase, reqShared, W, H, F, misc, extra, outDir);
+    Sleep(1200);   // (a stats line after the last run)
+    Pump(g2);
+    // every number in the log's "compositor poses on the GPU" lines (counts of runs, frames, entries: thousands at most here)
+    const char *logPath = EnvStr("VRUPSCALE_LOG");
+    FILE *f = logPath[0] ? fopen(logPath, "rb") : nullptr;
+    unsigned lines = 0;
+    double most = 0.0;
+    if (f) {
+        char line[4096];
+        while (fgets(line, sizeof(line), f)) {
+            const char *at = strstr(line, "compositor poses on the GPU: ");
+            if (!at) continue;
+            ++lines;
+            for (const char *p = at; *p; ++p)
+                if (*p >= '0' && *p <= '9' && (p == at || !(p[-1] >= '0' && p[-1] <= '9') && p[-1] != '.')) most = std::max(most, strtod(p, nullptr));
+        }
+        fclose(f);
+    }
+    CHECK(f != nullptr && lines > 0 && most < 1e7, "pose scene on a device made anew: POSE's counts in the DLL's stats lines are counts "
+          "(%u lines, the largest number %.0f)", lines, most);
+    ClearAll(g2);
+    if (g2.rc && g2.rc != g2.ctx) g2.rc->Release();
+}

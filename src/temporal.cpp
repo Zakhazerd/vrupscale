@@ -1295,6 +1295,14 @@ ID3D11Buffer *IssuePose(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun 
     return dest;
 }
 
+// POSE's counts of this device, as last read back (TemporalPollPoses, every half second): the table of frames was read right
+// lately, so a warp may be planned on it. Not from before the reader last let go of everything (CompositorGpuEpoch), nor
+// another device's: each device's counts are its own.
+bool PoseTableOk(const DevState *ds)
+{
+    return ds->poseTableOk && ds->poseTableOkEpoch == CompositorGpuEpoch();
+}
+
 bool WarpWanted(const Stream *s)
 {
     return g_cfg.depthWarp && g_cfg.depthAlpha && g_cfg.headModel == 2 && g_cfg.poseSource != 2 && g_cfg.depthScale > 0.0f &&
@@ -1465,7 +1473,7 @@ bool StreamWarpPlan(DevState *ds, StreamLink *link, TexState *ts, LONGLONG now, 
         int why = 0;
         if (link->count != 1 || s->side < 0 || s->side > 1 || cp->eye != s->side || !(pj[1] > pj[0]) || pj[2] == pj[3]) why = 1;
         else if (!cp->planeKnown) why = 4;
-        else if (!CompositorGpuTableOk()) why = 9;   // (not read right lately: no warped picture shown on it)
+        else if (!PoseTableOk(ds)) why = 9;   // (not read right lately on this device: no warped picture shown on it)
         c.plans++;
         c.why[why]++;
         s->planWarp = why == 0;
@@ -2584,14 +2592,16 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
 void TemporalPollPoses(DevState *ds, ID3D11DeviceContext *ctx)
 {
     if (!ds || !ds->poseOk || !ds->poseStatsStaging) return;
-    if (ds->poseStatsPending) {   // (POSE's counts, cumulative: CompositorNoteGpu takes what changed)
+    if (ds->poseStatsPending) {   // (POSE's counts, cumulative: CompositorNoteGpu takes what changed since this device's last)
         D3D11_MAPPED_SUBRESOURCE m;
         if (SUCCEEDED(ctx->Map(ds->poseStatsStaging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
             uint32_t v[kPoseStatsBytes / 4];
             memcpy(v, m.pData, sizeof(v));
             ctx->Unmap(ds->poseStatsStaging.Get(), 0);
             ds->poseStatsPending = false;
-            CompositorNoteGpu(v);
+            static_assert(sizeof(v) == sizeof(ds->poseStatsPrev), "POSE's counts: 40 words");
+            ds->poseTableOkEpoch = CompositorGpuEpoch();
+            ds->poseTableOk = CompositorNoteGpu(v, ds->poseStatsPrev);
         }
     }
     if (!ds->poseStatsPending) {

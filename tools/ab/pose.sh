@@ -14,13 +14,15 @@
 #   below the display's rate),
 #   WINDOW=1 (SteamVR's VR View first: both eyes over a window before the eye draws; 2: in the first eye draw's
 #   command list), NODEPTH=all|edge|toggle (alpha 255, no depth: every frame, a band round the picture, frames 8 to 15; near: 254 everywhere);
-#   W=640 H=640 FACTOR=1.3 FRAMES=24; UPSCALE="fxaa=after|sharpness=1" ([upscale] lines for A and B), UPSCALE2 (more for B)
+#   W=640 H=640 FACTOR=1.3 FRAMES=24; UPSCALE="fxaa=after|sharpness=1" ([upscale] lines for A and B), UPSCALE2 (more for B);
+#   DEV2=1 (the DLL's stats lines every second, then the whole scene once more on a device made anew: POSE's counts in
+#   the stats lines must be counts, each device's own)
 # More, read by the harness itself (test/pose_test.inc's header lists them): VRUPSCALE_TEST_SEED, _TREMOR,
 # _SHARPNESS, _IPD, _JITTER (with _JITTER_N, _JITTER_MODE), _DUMP, _IDEAL (the reference), _EXPORT / _EVAL / _NORUN
 # (other upscalers), _OVERRIDES / _ORACLE (variants of the DLL's shaders and the truth: tools/ab/oracle.sh).
 set -u
 . "$(dirname "$0")/common.sh"
-[ $# -ge 2 ] || { sed -n '2,20p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,22p' "$0"; exit 2; }
 D=$2
 ab_prepare "$1" "$D"
 export VRUPSCALE_TEST_ONLY=pose VRUPSCALE_TEST_TURN=${TURN:-0.5} VRUPSCALE_TEST_PARALLAX=${PARALLAX:-0.3} \
@@ -29,7 +31,8 @@ export VRUPSCALE_TEST_ONLY=pose VRUPSCALE_TEST_TURN=${TURN:-0.5} VRUPSCALE_TEST_
   VRUPSCALE_TEST_CB_FALLBACK=${CB_FALLBACK:-0} VRUPSCALE_TEST_CB_TRANSPOSE=${CB_TRANSPOSE:-0} \
   VRUPSCALE_TEST_CB_LATCH=${CB_LATCH:-0} VRUPSCALE_TEST_CB_VR=${CB_VR:-0} \
   VRUPSCALE_TEST_POSE_WINDOW=${WINDOW:-0} VRUPSCALE_TEST_NODEPTH=${NODEPTH:-} VRUPSCALE_TEST_W=${W:-640} \
-  VRUPSCALE_TEST_H=${H:-640} VRUPSCALE_TEST_FACTOR=${FACTOR:-1.3} VRUPSCALE_TEST_FRAMES=${FRAMES:-24}
+  VRUPSCALE_TEST_H=${H:-640} VRUPSCALE_TEST_FACTOR=${FACTOR:-1.3} VRUPSCALE_TEST_FRAMES=${FRAMES:-24} \
+  VRUPSCALE_TEST_DEV2=${DEV2:-0}
 export VRUPSCALE_TEST_EXTRA="$(printf '%s' "${3:-}" | tr '|' '\n')"
 B=${4:-depth=alpha}
 [ "$B" = none ] && B=" "   # (a space: set, and nothing)

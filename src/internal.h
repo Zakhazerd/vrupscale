@@ -259,6 +259,11 @@ struct DevState {
     Ref<ID3D11UnorderedAccessView> poseImgUAV, poseStatsUAV;
     bool poseOk = false, poseFailed = false, poseStatsPending = false;
     bool poseTableCopied = false;  // ... in the batch of work being issued (RunJobs: one copy serves all its runs)
+    // ... this device's counts as last read (each device's buffer counts from zero: what changed is taken against its own),
+    // and whether they said the table was read right lately, in which of the reader's terms (CompositorGpuEpoch)
+    uint32_t poseStatsPrev[40] = {};
+    bool poseTableOk = false;
+    LONG poseTableOkEpoch = 0;
     bool ok = false;
     struct FmtOk { DXGI_FORMAT f; bool ok; };
     std::vector<FmtOk> uavFmts;
@@ -568,8 +573,11 @@ bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off);
 // projection: the caller notes the frame again, StreamNoteCompPose). True if cp changed.
 bool CompositorLatch(CompPose &cp);
 bool CompositorLatchSeen();       // cb3 was latched late lately: what a draw reads of it at its recording isn't final
-bool CompositorGpuTableOk();      // POSE's last counts: the table read right lately (a warp can be planned on it)
-void CompositorNoteGpu(const uint32_t *stats);   // POSE's counts (cumulative, PStats in temporal.hlsl: 36 words)
+// POSE's counts of one device (cumulative from zero as its buffer was made; PStats in temporal.hlsl: 40 words) against that
+// device's last read (prev, updated): what changed goes into the log's sums. True if they say the table was read right
+// lately (a warp can be planned on it: temporal.cpp's PoseTableOk).
+bool CompositorNoteGpu(const uint32_t *stats, uint32_t *prev);
+LONG CompositorGpuEpoch();        // moves on whenever the reader lets go of everything (a device's verdict from before is void)
 // temporal.cpp: an eye draw of link's stream whose table is read on the GPU (as StreamNoteCompPose; clears cp.gpuTable when
 // it is the draw's other texture)
 void StreamNoteGpuTable(StreamLink *link, CompPose &cp, LONGLONG now);

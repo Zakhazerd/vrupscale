@@ -2905,7 +2905,13 @@ static void RunTemporalTests(Gfx &g, const char *outDir, const char *reqShared, 
         return;
     }
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "pose") == 0) {   // the 3D scene with head poses (tools/ab/pose.sh)
-        RunPoseTest(g, world, tIniBase, reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
+        // VRUPSCALE_TEST_DEV2=1: the DLL's stats lines every second, and then the scene once more on a device made anew
+        // (RunPoseSecondDevice)
+        const bool dev2 = EnvStr("VRUPSCALE_TEST_DEV2")[0] == '1';
+        std::string base = tIniBase;
+        if (dev2) base.replace(base.find("statsIntervalSec=0"), 18, "statsIntervalSec=1");
+        RunPoseTest(g, world, base.c_str(), reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
+        if (dev2) RunPoseSecondDevice(g, world, base.c_str(), reqShared, W, H, F, sharedOk ? D3D11_RESOURCE_MISC_SHARED : 0, extra, outDir);
         return;
     }
     if (strcmp(EnvStr("VRUPSCALE_TEST_ONLY"), "warp") == 0) {   // the pose scene at every refresh (tools/ab/warp.sh)

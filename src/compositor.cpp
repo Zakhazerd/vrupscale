@@ -115,12 +115,13 @@ volatile LONG g_latched = 0, g_latchKept = 0, g_latchBad = 0, g_latchSeen = 0, g
 ID3D11Buffer *g_tableSrc = nullptr;
 UINT g_tableOff = 0;
 volatile LONG g_gpuDraws = 0, g_gpuEver = 0, g_saidGpu = 0;
-// POSE's counts (CompositorNoteGpu, on the render thread): the last read, what changed since the last stats line, and
-// whether the table was read right lately (a warp is planned only then)
+// POSE's counts (CompositorNoteGpu, on the render thread): what changed since the last stats line, summed over the devices
+// (each device's last read is its own: DevState::poseStatsPrev). g_gpuEpoch moves on whenever the reader lets go of
+// everything, which voids a device's verdict on the table from before (temporal.cpp's PoseTableOk).
 constexpr int kGpuWords = 40;
-uint32_t g_gpuPrev[kGpuWords] = {}, g_gpuAcc[kGpuWords] = {};
+uint32_t g_gpuAcc[kGpuWords] = {};
 bool g_gpuSaidRead = false, g_gpuSaidWhy[8] = {};
-volatile LONG g_gpuOk = 0;
+volatile LONG g_gpuEpoch = 1;
 
 int FindSlot(ID3D11Resource *r)
 {
@@ -155,7 +156,7 @@ void ReleaseAll()
     InterlockedExchange(&g_goodEver, 0);
     InterlockedExchange(&g_failEver, 0);
     InterlockedExchange(&g_gpuEver, 0);
-    InterlockedExchange(&g_gpuOk, 0);
+    InterlockedIncrement(&g_gpuEpoch);   // (no warp planned on the table until POSE's counts say it reads right again)
     InterlockedExchange(&g_latchSeen, 0);
     InterlockedExchange(&g_latchQuiet, 0);
     RbStop();
@@ -1127,7 +1128,7 @@ bool CompositorGpuTable(ID3D11Device *dev, ID3D11Buffer **src, UINT *off)
     return true;
 }
 
-bool CompositorGpuTableOk() { return g_gpuOk != 0; }
+LONG CompositorGpuEpoch() { return g_gpuEpoch; }
 
 bool CompositorLatchSeen() { return g_latchSeen != 0; }
 
@@ -1198,24 +1199,26 @@ bool CompositorLatch(CompPose &cp)
     return true;
 }
 
-void CompositorNoteGpu(const uint32_t *v)
+bool CompositorNoteGpu(const uint32_t *v, uint32_t *prev)
 {
-    // what changed since the last read (counts: words 0..21, from zero when the buffer was made; 22 is the most so far; 24..
-    // the last entry read right)
+    // what changed since this device's last read (counts: words 0..21, from zero when its buffer was made; 22 is the most so
+    // far; 24.. the last entry read right). Fewer runs than at the last read: the counts are another buffer's (made anew),
+    // from zero.
+    if (v[0] < prev[0]) memset(prev, 0, kGpuWords * sizeof(uint32_t));
     uint32_t d[22] = {};
     for (int i = 0; i < 22; ++i) {
-        d[i] = v[i] - g_gpuPrev[i];
+        d[i] = v[i] - prev[i];
         g_gpuAcc[i] += d[i];
     }
     // the entry the shader shows read right lately (words 23 and 35: right, not), and the table's index and fallback in range:
     // a warp may be planned on the table (temporal.cpp's StreamWarpPlan), as which texture is shown is known on the GPU
-    const uint32_t shownOk = v[23] - g_gpuPrev[23], shownBad = v[35] - g_gpuPrev[35];
-    InterlockedExchange(&g_gpuOk, shownOk > 0 && shownBad == 0 && d[7] == 0 ? 1 : 0);
+    const uint32_t shownOk = v[23] - prev[23], shownBad = v[35] - prev[35];
+    const bool ok = shownOk > 0 && shownBad == 0 && d[7] == 0;
     g_gpuAcc[23] += shownOk;
     g_gpuAcc[35] += shownBad;
-    for (int i = 36; i < 40; ++i) g_gpuAcc[i] += v[i] - g_gpuPrev[i];   // (the index or the fallback; frames listed ahead)
-    memcpy(g_gpuPrev, v, sizeof(g_gpuPrev));
-    g_gpuAcc[22] = v[22];
+    for (int i = 36; i < 40; ++i) g_gpuAcc[i] += v[i] - prev[i];   // (the index or the fallback; frames listed ahead)
+    memcpy(prev, v, kGpuWords * sizeof(uint32_t));
+    if (v[22] > g_gpuAcc[22]) g_gpuAcc[22] = v[22];
     if (!g_gpuSaidRead && d[1] > 0) {
         g_gpuSaidRead = true;
         float pos[3], t[4];
@@ -1232,6 +1235,7 @@ void CompositorNoteGpu(const uint32_t *v)
             g_gpuSaidWhy[k] = true;
             LOGI("compositor poses: on the GPU, %u entries not read: %s (the app's poses, or none, for those runs)", d[7 + k], kWhy[k]);
         }
+    return ok;
 }
 
 void CompositorNoteNewFrame() { InterlockedIncrement(&g_newFrames); }
