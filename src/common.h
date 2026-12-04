@@ -143,6 +143,11 @@ struct Config {
     int poseSource = 0;              // poseSource: where headModel=pose and frames get each game frame's pose from: 0 auto (the
                                      // compositor's own record where it reads right, else the app's), 1 compositor (only it),
                                      // 2 app (the app's records of SteamVR's frame timing, as before; the reader off)
+    bool shownOnly = false;          // shownOnly (an experiment, file only): where SteamVR's table of frames is read on the GPU,
+                                     // the run of an eye's texture that SteamVR doesn't show at that refresh (it binds the
+                                     // eye's last three) does nothing at all, not even the check for a new frame: a new frame
+                                     // there is found when the texture is shown. The log says whether its counts would make
+                                     // this safe ("stats:   shownOnly: ...").
     bool depthWarp = false;          // depthWarp (an experiment): with depth=alpha, headModel=pose and the compositor's own
                                      // poses, at every refresh the frame on show is moved by the eye's movement since the
                                      // game rendered it, each pixel by its depth, so that SteamVR's turn-only warp after it

@@ -738,7 +738,7 @@ static Image DrawEye(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *view, int e
 
 // As DrawEye, but as SteamVR's compositor binds an eye's frames: the last three at t0..t2 (views[k] at tk: the frame of the
 // table's entry k) and the one shown (`shown`) sampled (VRUPSCALE_TEST_TEXTURES=3 in the warp scene)
-static Image DrawEye3(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *const views[3], int eye, UINT shown)
+static Image DrawEye3(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *const views[3], int eye, UINT shown, bool readback = true)
 {
     ID3D11DeviceContext *rc = g.rc;
     float cbData[8] = { (float)t.w, (float)t.h, (float)(eye * t.w), 0.0f, 0.0f, 0.0f, 1.0f, 1.0f };
@@ -765,6 +765,7 @@ static Image DrawEye3(Gfx &g, EyeTarget &t, ID3D11ShaderResourceView *const view
     CompLatchWrite(g);   // (VRUPSCALE_TEST_CB_LATCH: cb3 written now, after the recording)
     Submit(g);
     Image im;
+    if (!readback) return im;
     D3D11_BOX box = { (UINT)(eye * t.w), 0, 0, (UINT)(eye * t.w + t.w), (UINT)t.h, 1 };
     g.ctx->CopySubresourceRegion(t.staging, 0, 0, 0, 0, t.rt, 0, &box);
     D3D11_MAPPED_SUBRESOURCE m;
@@ -3394,6 +3395,21 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     ID3D11Texture2D *app = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, firstImgs, misc);
     ID3D11ShaderResourceView *views[2] = { MakeView(g, app, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0),
                                            MakeView(g, app, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1) };
+    // VRUPSCALE_TEST_PERF_TEXTURES=3: as SteamVR binds an eye's frames, the last three in three textures at t0..t2 of every eye
+    // draw and the one shown sampled; each frame goes into the next (its entry, frame id % 3), so that every eye draw has a
+    // new frame in one texture and two runs that find nothing new. VRUPSCALE_TEST_PERF_CB=map|hidden: SteamVR's buffers at
+    // the eye draws (hidden: the table of frames read on the GPU), the eye shown where the frame was rendered unless
+    // VRUPSCALE_TEST_PERF_WARP says otherwise.
+    const bool perf3 = EnvStr("VRUPSCALE_TEST_PERF_TEXTURES")[0] == '3';
+    const std::string perfCb = EnvStr("VRUPSCALE_TEST_PERF_CB");
+    const int perfCbMode = perfCb == "hidden" ? 6 : ((perfCb == "map" || perfWarpMm > 0.0) ? 1 : 0);
+    ID3D11Texture2D *app3[3] = {};
+    ID3D11ShaderResourceView *views3[3][2] = {};
+    for (int k = 0; k < 3 && perf3; ++k) {
+        app3[k] = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, firstImgs, misc);
+        for (int e = 0; e < 2; ++e) views3[k][e] = MakeView(g, app3[k], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, e);
+    }
+    if (perf3) printf("         three textures per eye, bound at t0..t2 at every eye draw, a new frame in the next one each time\n");
     EyeTarget tgt;
     EnsureEyeTarget(g, tgt, OW, OH);
 
@@ -3483,8 +3499,9 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     // poseSource), the eye shown this far to the right of where each frame was rendered, so that [temporal] depthWarp
     // works at every frame
     char perfEyes[256] = "";
-    if (perfWarpMm > 0.0) {
-        CHECK(CompInit(g, 1), "performance: the compositor's constant buffers made (the eye %.1f mm from the frame's)", perfWarpMm);
+    if (perfCbMode) {
+        CHECK(CompInit(g, perfCbMode), "performance: the compositor's constant buffers made (%s; the eye %.1f mm from the frame's)",
+              perfCbMode == 6 ? "the table of frames read on the GPU" : "read on the CPU", perfWarpMm);
         snprintf(perfEyes, sizeof(perfEyes), "[eyes]\nprojection=%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n", kPoseProj[0][0],
                  kPoseProj[0][1], kPoseProj[0][2], kPoseProj[0][3], kPoseProj[1][0], kPoseProj[1][1], kPoseProj[1][2], kPoseProj[1][3]);
     }
@@ -3520,7 +3537,9 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
             }
             // new app frame: GPU copy + one unique 16x16 block per eye (with the poses: the same picture every frame, as
             // the same pose says, so that every kept frame counts for every pixel: what frames costs at most)
-            g.ctx->CopyResource(app, src[perfPoses ? 0 : f % distinct]);
+            const uint32_t fid3 = perfFrameId + 1;   // (VRUPSCALE_TEST_PERF_TEXTURES=3: this frame's id, both eyes; its texture)
+            ID3D11Texture2D *target = perf3 ? app3[fid3 % 3] : app;
+            g.ctx->CopyResource(target, src[perfPoses ? 0 : f % distinct]);
             for (UINT e = 0; e < 2; ++e) {
                 // mid-grey values that change every frame, over 16x16 pixels: the frame fingerprint
                 // samples one pixel per 8x8 block
@@ -3528,7 +3547,7 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
                 uint32_t px[256];
                 for (auto &p : px) p = 0xff000000u | (200u << 16) | ((128u + ((v >> 7) & 127u)) << 8) | (128u + (v & 127u));
                 D3D11_BOX box = { 0, 0, 0, 16, 16, 1 };
-                g.ctx->UpdateSubresource(app, D3D11CalcSubresource(0, e, 1), &box, px, 64, 0);
+                g.ctx->UpdateSubresource(target, D3D11CalcSubresource(0, e, 1), &box, px, 64, 0);
             }
             const bool timeIt = measuring && !perPass;   // the per-pass run has its own (DLL-side) queries
             if (timeIt) { g.ctx->Begin(djf[mi]); g.ctx->End(ts[size_t(mi) * 2]); }
@@ -3542,14 +3561,14 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
                     Sleep(0);
                 }
                 lastDraw[e] = t;
-                if (perfWarpMm > 0.0) {   // (a new frame each time: rendered at perfPose, shown perfWarpMm to the right)
+                if (perfCbMode) {   // (a new frame each time: rendered at perfPose, shown perfWarpMm to the right)
                     CompEye &ce = g_compEye[e];
                     R3 hr;
                     P3 p;
                     hr = HeadRot(perfPose);
                     p = P3Add(perfPose.head, RMul(hr, { e ? 0.032 : -0.032, 0.0, 0.0 }));
                     ce.valid = true;
-                    ce.frameId = ++perfFrameId;
+                    ce.frameId = perf3 ? fid3 : ++perfFrameId;
                     memcpy(ce.R, hr.m, sizeof(ce.R));
                     memcpy(ce.Rc, hr.m, sizeof(ce.Rc));
                     const P3 pc = P3Add(p, RMul(hr, { perfWarpMm * 0.001, 0.0, 0.0 }));
@@ -3558,8 +3577,14 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
                     for (int j = 0; j < 4; ++j) ce.proj[j] = kPoseProj[e][j];
                     g_compVsync += 2;
                 }
-                DrawEye(g, tgt, views[e], e, nullptr, false);
+                if (perf3) {
+                    ID3D11ShaderResourceView *const v3[3] = { views3[0][e], views3[1][e], views3[2][e] };
+                    DrawEye3(g, tgt, v3, e, fid3 % 3, false);
+                } else {
+                    DrawEye(g, tgt, views[e], e, nullptr, false);
+                }
             }
+            if (perf3) perfFrameId = fid3;
             if (timeIt) { g.ctx->End(ts[size_t(mi) * 2 + 1]); g.ctx->End(djf[mi]); }
             if (measuring) ++mi;
             g.ctx->End(fence[f % 3]);
@@ -3645,8 +3670,9 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
     SafeRelease(loadRtv); SafeRelease(loadTex);
     ClearAll(g);
     SafeRelease(views[0]); SafeRelease(views[1]); SafeRelease(app);
+    for (int k = 0; k < 3; ++k) { SafeRelease(views3[k][0]); SafeRelease(views3[k][1]); SafeRelease(app3[k]); }
     for (auto &t2 : src) SafeRelease(t2);
-    if (perfWarpMm > 0.0) { CompRelease(); g_compEye[0].valid = g_compEye[1].valid = false; }
+    if (perfCbMode) { CompRelease(); g_compEye[0].valid = g_compEye[1].valid = false; }
     tgt.Release();
     Settle(g);
 }

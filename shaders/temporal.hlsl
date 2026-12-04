@@ -3531,6 +3531,12 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 // isn't the target). The draws in the headset sample the stream's warped picture for all three slots, so only the run of the
 // texture shown makes it: with the eye's movement since that frame was rendered (WarpDelta); the others' WPLAN and WARP are
 // not run at all (WArgs zeroed). With a table that fails its checks, WarpFlags.y 2: WPLAN leaves it to the newest's run.
+//   [temporal] shownOnly (CI_SHOWNONLY, an experiment): the run of a texture SteamVR doesn't show at this refresh does
+// nothing at all: FP and DECIDE are dispatched indirectly (FpArgs) and zeroed here, with every pass's dispatch after them
+// (Args) and what DECIDE would tell the CPU of a frame it has already (Ctrl). A new frame in such a texture is found when the
+// texture is shown: its run is then the shown one. Only where the entry shown is read right, the run's slots are known, the
+// stream has a frame and nothing is to be repainted, reset or primed. Counted whether or not it is on (PStats 160..168), so
+// that the log can say whether it would be safe.
 #define CI_ON      1u    // (set for every run POSE is issued for)
 #define CI_FRAMES  2u    // [temporal] frames: the movement too (PoseR*.w), and the frame's eye pose (EyePose*)
 #define CI_WARP    4u    // [temporal] depthWarp: the movement for WMASK (WarpStep)
@@ -3538,6 +3544,8 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 #define CI_APPSRC  16u   // the CPU's own poses in TIn are the app's (where known: PoseInfo.x); else it has none
 #define CI_PLANE   32u   // the depth SteamVR's warp puts every point at is known (CompPlane.x)
 #define CI_WARPRUN 64u   // this refresh is planned warped: the run's WPLAN and WARP are issued (WArgs)
+#define CI_SHOWNONLY 128u   // [temporal] shownOnly: FpArgs, Args, Ctrl and State bound; a run of a texture not shown does nothing
+#define POSE_ARGS 40u    // DECIDE's dispatch entries (A_COUNT in temporal.cpp)
 // TParams' byte offsets (C++: static_asserts in internal.h)
 #define TPO_POSEINFO  336u
 #define TPO_POSER0    352u
@@ -3565,7 +3573,8 @@ void main(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_Grou
 // position (3 floats), 124 the projection's tangents (4 floats); how the shader comes to the entry shown: 144 runs at which
 // it is the table's index (its predicted vsync is the target), 148 the fallback, 152 of those: another entry than the index
 // (the index's frame is for a later refresh); 156 new frames found in the run of a texture not shown at that refresh (in the
-// table before the refresh that shows them)
+// table before the refresh that shows them); [temporal] shownOnly: 160 runs of a texture known not to be shown at that
+// refresh (what it skips, counted whether or not it is on), 164 of them skipped, 168 runs whose slots weren't known
 // PState (per stream, 128 bytes): 0 the newest frame's id, 4 1 if there is one, 8 the frame before's id, 12 1 if there is
 // one, 16 the newest's eye pose (3 rows: world from eye, the position in w), 64 the one before's, 112 where the last run's
 // poses came from (int: -1 nothing yet, 0 none, 1 the app, 2 the compositor), 116 the frame the last run shown showed, 120 1
@@ -3576,6 +3585,12 @@ RWByteAddressBuffer PState : register(u0);
 RWByteAddressBuffer TOut : register(u1);
 RWByteAddressBuffer PStats : register(u2);
 RWByteAddressBuffer WArgs : register(u3);   // ([temporal] depthWarp: the stream's WPLAN and WARP dispatch sizes)
+// ([temporal] shownOnly: FP's and DECIDE's dispatch size, the dispatch sizes DECIDE writes for every pass after it, what it
+// tells the later passes and the CPU (Ctrl), and its state, read here)
+RWByteAddressBuffer FpArgs : register(u4);
+RWByteAddressBuffer Args : register(u5);
+RWByteAddressBuffer Ctrl : register(u6);
+RWByteAddressBuffer State : register(u7);
 
 float4 PLoad(uint at) { return asfloat(Table.Load4(at)); }
 
@@ -3687,6 +3702,12 @@ void main()
     float4 tshown;
     const bool shownOk = layout && PRigid(sb + 128u, rs) && PInverse(sb + 128u, sb + 256u) && PProj(sb, pj, tshown) == 0u;
     const bool viaIndex = layout && shown == index && Table.Load(16u + index * 928u + 8u) == target;
+    // [temporal] shownOnly: a texture SteamVR doesn't show at this refresh needs nothing now; a new frame in it is found when
+    // it is shown. Not while its proxy is to be repainted (TF_FORCE: never written, or the settings changed), the stream
+    // starts anew (TF_RESET) or the content probe is primed (TF_PRIME), nor before the stream's first frame.
+    const uint misc = TIn.Load(116u);   // (Misc.y)
+    const bool notShown = shownOk && slots != 0u && !(slots & (1u << shown)) && (misc & (TF_FORCE | TF_RESET | TF_PRIME)) == 0u;
+    const bool skip = notShown && (flags & CI_SHOWNONLY) != 0u && State.Load(4u) != 0u;
 
     // the frame before this one
     float4 f0[3], f1[3], prev[3];
@@ -3705,6 +3726,10 @@ void main()
             newer = true;
         }
     }
+    // (a run that does nothing leaves the record alone: the frame its texture holds is recorded by the run that processes
+    // it, at the refresh that shows it. Advanced here, frames listed a refresh before they are shown were processed with
+    // the poses gone wrong: the motion's fit at its 64 px limit, the warp at those refreshes as good as none.)
+    if (skip) newer = false;
     if (newer) {
         h = uint4(ownId, 1u, h.x, h.y);
         [unroll] for (uint k4 = 0; k4 < 3; ++k4) {
@@ -3752,6 +3777,20 @@ void main()
                 TOut.Store(TPO_POSER0 + r2 * 16u + 12u, 0u);
                 TOut.Store(TPO_POSER1 + r2 * 16u + 12u, 0u);
             }
+    }
+
+    // [temporal] shownOnly (see above): the run does nothing
+    if (skip) {
+        FpArgs.Store3(0u, uint3(0u, 0u, 0u));
+        for (uint a = 0u; a < POSE_ARGS; ++a) Args.Store3(a * 12u, uint3(0u, 0u, 0u));
+        // (what DECIDE says of a frame it has had already: not the first, not new, the history's origin both ways; the CPU
+        // reads it for the timing of a run, the passes after FP for where the region is)
+        const uint org = State.Load(60u);
+        Ctrl.Store4(0u, uint4(0u, 0u, org, org));
+        // (and counts the run as DECIDE counts every run: the CPU compares that count with the runs it issued, to find
+        // command lists the driver didn't run)
+        State.Store(52u, State.Load(52u) + 1u);
+        PCount(164u, 1u);
     }
 
     // [temporal] depthWarp: only the run of the texture shown makes the warped picture
@@ -3804,6 +3843,8 @@ void main()
     if (layout) PCount(viaIndex ? 144u : 148u, 1u);
     if (layout && !viaIndex && fallback != index) PCount(152u, 1u);
     if (newer && layout && slots != 0u && !(slots & (1u << shown))) PCount(156u, 1u);
+    if (notShown) PCount(160u, 1u);
+    if (slots == 0u) PCount(168u, 1u);
     if (ok) {   // the last entry read right, for the log
         PStats.Store4(96u, uint4(ownId, own, shown, index));
         PStats.Store3(112u, asuint(float3(ren[0].w, ren[1].w, ren[2].w)));

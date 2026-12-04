@@ -118,8 +118,10 @@ volatile LONG g_gpuDraws = 0, g_gpuEver = 0, g_saidGpu = 0;
 // POSE's counts (CompositorNoteGpu, on the render thread): what changed since the last stats line, summed over the devices
 // (each device's last read is its own: DevState::poseStatsPrev). g_gpuEpoch moves on whenever the reader lets go of
 // everything, which voids a device's verdict on the table from before (temporal.cpp's PoseTableOk).
-constexpr int kGpuWords = 40;
+constexpr int kGpuWords = 44;
 uint32_t g_gpuAcc[kGpuWords] = {};
+// [temporal] shownOnly's verdict: a stream held a new frame until the wait ran out, since the start (CompositorNoteHoldRanOut)
+volatile LONG g_holdRanOut = 0;
 bool g_gpuSaidRead = false, g_gpuSaidWhy[8] = {};
 volatile LONG g_gpuEpoch = 1;
 
@@ -1233,7 +1235,8 @@ bool CompositorNoteGpu(const uint32_t *v, uint32_t *prev)
     if (g_wanted) NoteServed(d[2] > 0, d[3] + d[4] > 0);
     g_gpuAcc[23] += shownOk;
     g_gpuAcc[35] += shownBad;
-    for (int i = 36; i < 40; ++i) g_gpuAcc[i] += v[i] - prev[i];   // (the index or the fallback; frames listed ahead)
+    // (the index or the fallback; frames listed ahead; shownOnly: runs of a texture not shown, skipped, slots not known)
+    for (int i = 36; i < kGpuWords; ++i) g_gpuAcc[i] += v[i] - prev[i];
     memcpy(prev, v, kGpuWords * sizeof(uint32_t));
     if (v[22] > g_gpuAcc[22]) g_gpuAcc[22] = v[22];
     if (!g_gpuSaidRead && d[1] > 0) {
@@ -1256,6 +1259,8 @@ bool CompositorNoteGpu(const uint32_t *v, uint32_t *prev)
 }
 
 void CompositorNoteNewFrame() { InterlockedIncrement(&g_newFrames); }
+
+void CompositorNoteHoldRanOut() { InterlockedExchange(&g_holdRanOut, 1); }
 
 void CompositorNoteWait() { InterlockedIncrement(&g_waits); }
 
@@ -1318,6 +1323,21 @@ void CompositorLogStats(double seconds)
              a[0], a[13], a[1], a[7] + a[8] + a[9] + a[10] + a[11] + a[12], a[6], a[2], a[3], a[4], a[5], a[23], a[35], a[14], a[15],
              a[16], a[17], a[19] ? a[18] / 1000.0 / a[19] : 0.0, a[21] ? a[20] / 1000.0 / a[21] : 0.0, a[22] / 1000.0, a[36], a[37],
              a[38], a[39]);
+    if (a[0]) {
+        // [temporal] shownOnly (an experiment, off by default): the runs it skips, and whether these counts say it can be on:
+        // it is right only where POSE knows which texture SteamVR shows (the entry shown read right, the run's slots known),
+        // and where no frame waits in a texture not shown longer than DECIDE's hold allows (which says the table or the slots
+        // aren't what they are taken for)
+        char why[200] = "";
+        int wn = 0;
+        if (a[35]) wn += snprintf(why + wn, sizeof(why) - wn, "%sthe entry shown not read right at %u runs", wn ? "; " : "", a[35]);
+        if (a[42]) wn += snprintf(why + wn, sizeof(why) - wn, "%sthe run's slots not known at %u runs", wn ? "; " : "", a[42]);
+        if (g_holdRanOut) wn += snprintf(why + wn, sizeof(why) - wn, "%sa stream held a new frame until the wait ran out", wn ? "; " : "");
+        LOGI("stats:   shownOnly: %u runs of a texture SteamVR didn't show at that refresh (%u skipped: shownOnly %s); %s%s%s",
+             a[40], a[41], g_cfg.shownOnly ? "on" : "off",
+             wn ? "it would not be safe by these counts (" : (a[40] ? "it would be safe by these counts" : "nothing to skip"), why,
+             wn ? ")" : "");
+    }
 }
 
 } // namespace vu

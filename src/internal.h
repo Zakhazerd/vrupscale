@@ -261,7 +261,7 @@ struct DevState {
     bool poseTableCopied = false;  // ... in the batch of work being issued (RunJobs: one copy serves all its runs)
     // ... this device's counts as last read (each device's buffer counts from zero: what changed is taken against its own),
     // and whether they said the table was read right lately, in which of the reader's terms (CompositorGpuEpoch)
-    uint32_t poseStatsPrev[40] = {};
+    uint32_t poseStatsPrev[44] = {};
     bool poseTableOk = false;
     LONG poseTableOkEpoch = 0;
     bool ok = false;
@@ -373,6 +373,7 @@ struct StreamRun {
     TParams p;
     uint32_t warpArgs[6] = {}; // [temporal] depthWarp: WPLAN's and WARP's dispatch (zero: this refresh isn't warped)
     bool gpuPose = false;      // [temporal] poseSource: SteamVR's table of frames is read on the GPU before the passes (POSE)
+    uint32_t fpArgs[3] = {};   // [temporal] shownOnly: FP's dispatch size (SHAPE_FPI: POSE zeroes it for a texture not shown)
 };
 
 // Identifies where a draw renders to (render target description + viewport). Used only to
@@ -577,6 +578,9 @@ bool CompositorLatchSeen();       // cb3 was latched late lately: what a draw re
 // device's last read (prev, updated): what changed goes into the log's sums. True if they say the table was read right
 // lately (a warp can be planned on it: temporal.cpp's PoseTableOk).
 bool CompositorNoteGpu(const uint32_t *stats, uint32_t *prev);
+// [temporal] shownOnly's verdict in the log: a stream's DECIDE held a new frame until its wait ran out (TF_HOLD: a frame in
+// a texture SteamVR doesn't show for three runs and more, or a table and slots that aren't what they are taken for)
+void CompositorNoteHoldRanOut();
 LONG CompositorGpuEpoch();        // moves on whenever the reader lets go of everything (a device's verdict from before is void)
 // temporal.cpp: an eye draw of link's stream whose table is read on the GPU (as StreamNoteCompPose; clears cp.gpuTable when
 // it is the draw's other texture)

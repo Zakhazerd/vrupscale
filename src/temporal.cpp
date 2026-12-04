@@ -112,6 +112,7 @@ enum { A_DOWN2, A_DOWN3, A_DOWN4, A_SEARCH, A_LK, A_ACC01, A_ACC10, A_OUT1, A_OU
        // [temporal] opticalFlow=fsr3: levels 5..7, then per level FSR 3's search, filter and upscale to the next
        A_DOWN5, A_DOWN6, A_DOWN7, A_OFS1, A_OFF1 = A_OFS1 + 7, A_OFU2 = A_OFF1 + 7, A_COUNT = A_OFU2 + 6 };
 static_assert(A_DOWN5 == 17 && A_OFS1 == 20 && A_OFF1 == 27 && A_OFU2 == 34, "must match DECIDE in temporal.hlsl");
+static_assert(A_COUNT == 40, "POSE zeroes 40 entries for [temporal] shownOnly (POSE_ARGS in temporal.hlsl)");
 // StreamRun::shape: the xform (low bits), and which passes and shader variants a run issues
 constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OUTER = 16, SHAPE_MARGIN = 32, SHAPE_LOCAL = 64,
                    SHAPE_FXPRE = 128, SHAPE_FXPOST = 256,   // FXAA before / after the upscale
@@ -120,8 +121,10 @@ constexpr uint32_t SHAPE_XFORM = 3, SHAPE_RCAS = 4, SHAPE_SHARPOUT = 8, SHAPE_OU
                    SHAPE_DEPTH = 2048,                       // [temporal] depth=alpha: the depth variants, and the depth history
                    SHAPE_HMODEL = 4096,                      // the head model (headModel=turn / pose; depth=alpha has it too)
                    SHAPE_FRAMES = 8192,                      // [temporal] frames: the frames kept and gathered (with depth and poses)
-                   SHAPE_WARP = 16384;                       // [temporal] depthWarp: WMAX, and WPLAN + WARP (their args the
+                   SHAPE_WARP = 16384,                       // [temporal] depthWarp: WMAX, and WPLAN + WARP (their args the
                                                              // CPU's: zero unless the run's refresh is warped)
+                   SHAPE_FPI = 32768;                        // [temporal] shownOnly: FP dispatched indirectly (POSE zeroes it
+                                                             // for the run of a texture SteamVR doesn't show)
 constexpr UINT kDStatsStride = 288;  // temporal.hlsl's DSTATS_STRIDE: per slice, 4 counts, 4 unused, 64 bins of the alpha
 constexpr UINT kWarpBytes = 256;      // temporal.hlsl's Warp buffer (see its depthWarp section): 128 bytes per slice
 constexpr UINT kCamsStride = 1104;   // temporal.hlsl's CAM_STRIDE: per slice, a header, 16 slots of 64 bytes and
@@ -228,6 +231,9 @@ public:
     // anew (poseGpuReset) when the stream does, and after runs posed on the CPU
     Buf poseGpu;
     bool poseGpuReset = true;
+    // [temporal] shownOnly: FP's dispatch size (FP is dispatched indirectly), which the CPU writes before each run and POSE
+    // zeroes for the run of a texture SteamVR doesn't show (made on first use)
+    Buf fpArgs;
     // [temporal] depthWarp (made on first use, see the depthWarp section of temporal.hlsl): WPLAN's decisions and counts
     // (warp), the nearest depth per 16 x 16 input px of the newest frame (wmax), the warped picture that the compositor's
     // draws in the headset sample instead of the proxy (warpTex: the proxy's size, format and slices; one per stream: SteamVR
@@ -293,6 +299,7 @@ protected:
         wmax.Drop();
         wmask.Drop();
         poseGpu.Drop();
+        fpArgs.Drop();
         DeferRelease(warpUAV.Detach());
         DeferRelease(warpTex.Detach());
         DeferRelease(warpStaging.Detach());
@@ -1213,8 +1220,9 @@ volatile LONG g_srcSaid = 0;
 // SteamVR copies it from is copied into one of ours and POSE makes the run's parameters from it. The device's buffers (that
 // copy, the run's parameters in and out, the constant buffer the passes read when issued one by one, POSE's counts) and the
 // stream's record of its frames (PState), made on first use.
-constexpr uint32_t CI_ON = 1, CI_FRAMES = 2, CI_WARP = 4, CI_RESET = 8, CI_APPSRC = 16, CI_PLANE = 32, CI_WARPRUN = 64;
-constexpr UINT kTableBytes = 2800, kPoseStateBytes = 128, kPoseStatsBytes = 160;   // (PStats: 40 words)
+constexpr uint32_t CI_ON = 1, CI_FRAMES = 2, CI_WARP = 4, CI_RESET = 8, CI_APPSRC = 16, CI_PLANE = 32, CI_WARPRUN = 64,
+                   CI_SHOWNONLY = 128;
+constexpr UINT kTableBytes = 2800, kPoseStateBytes = 128, kPoseStatsBytes = 176;   // (PStats: 44 words)
 
 bool EnsurePoseGpu(DevState *ds, Stream *s)
 {
@@ -1256,6 +1264,15 @@ bool EnsurePoseGpu(DevState *ds, Stream *s)
     return true;
 }
 
+// [temporal] shownOnly: FP's dispatch size in a buffer of the stream's own (FP dispatched indirectly), made on first use
+bool EnsureFpArgs(DevState *ds, Stream *s)
+{
+    if (s->fpArgs.uav) return true;
+    if (CreateRaw(ds->dev.Get(), s->fpArgs, 12, false, true)) return true;
+    s->fpArgs.Drop();
+    return false;
+}
+
 // Before r's passes, on ctx: the table of frames copied from the buffer SteamVR fills it from (once per batch of work: it
 // is the same for all its runs, between the same two of SteamVR's command lists), and POSE run; r's parameters with the
 // compositor's poses put in go into dest, the constant buffer the passes then read. Null when that buffer isn't there (r's
@@ -1274,10 +1291,13 @@ ID3D11Buffer *IssuePose(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun 
     }
     ctx->UpdateSubresource(ds->poseIn.Get(), 0, nullptr, &r.p, 0, 0);
     SetCS(ctx, ds->cs[SH_T_POSE].Get());
+    const bool fpi = (r.shape & SHAPE_FPI) != 0;   // ([temporal] shownOnly: what DECIDE would write, for a run that skips it)
     BindCS(ctx, { ds->poseInSRV.Get(), ds->poseTableSRV.Get() },
-           { s->poseGpu.uav.Get(), ds->poseImgUAV.Get(), ds->poseStatsUAV.Get(), (r.shape & SHAPE_WARP) ? s->wargs.uav.Get() : nullptr });
+           { s->poseGpu.uav.Get(), ds->poseImgUAV.Get(), ds->poseStatsUAV.Get(), (r.shape & SHAPE_WARP) ? s->wargs.uav.Get() : nullptr,
+             fpi ? s->fpArgs.uav.Get() : nullptr, fpi ? s->args.uav.Get() : nullptr, fpi ? s->ctrl.uav.Get() : nullptr,
+             fpi ? s->state.uav.Get() : nullptr });
     ctx->Dispatch(1, 1, 1);
-    BindCS(ctx, {}, {});   // (the warp's args must not stay bound as a UAV; the parameters are copied next)
+    BindCS(ctx, {}, {});   // (the args buffers must not stay bound as UAVs; the parameters are copied next)
     const D3D11_BOX all = { 0, 0, 0, kTParamsBytes, 1, 1 };
     ctx->CopySubresourceRegion(dest, 0, 0, 0, 0, ds->poseImg.Get(), 0, &all);
     return dest;
@@ -1750,6 +1770,15 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
             p.compPlane[2] = (float)cp->eye;
             s->poseGpuReset = false;
             r.gpuPose = true;
+            // [temporal] shownOnly: FP dispatched indirectly, so that POSE can keep the run of a texture SteamVR doesn't show
+            // at this refresh from doing anything (it says which those are, and counts them, either way)
+            if (g_cfg.shownOnly && EnsureFpArgs(ds, s)) {
+                r.shape |= SHAPE_FPI;
+                p.compInfo[0] |= CI_SHOWNONLY;
+                r.fpArgs[0] = (tw + 63) / 64;
+                r.fpArgs[1] = (th + 63) / 64;
+                r.fpArgs[2] = n;
+            }
         }
     }
     // [temporal] depthWarp: the nearest depth of each new frame (WMAX), and the movement for WPLAN; WPLAN and WARP run only if
@@ -1834,7 +1863,10 @@ void IssueStream(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun &r, Pas
     SetCS(ctx, ds->cs[SH_T_FPD_X0 + x].Get());
     BindCS(ctx, { srcRead }, { s->fp.uav.Get(), probe ? probe->memUAV.Get() : nullptr, probe ? probe->boxUAV.Get() : nullptr,
                                s->state.uav.Get(), s->args.uav.Get(), s->ctrl.uav.Get(), link->linkUAV });
-    ctx->Dispatch((r.tw + 63) / 64, (r.th + 63) / 64, r.n);   // one sample per 8x8 block (the shader counts these groups)
+    if (r.shape & SHAPE_FPI)   // ([temporal] shownOnly: the same size, unless POSE zeroed it for a texture not shown)
+        ctx->DispatchIndirect(s->fpArgs.buf.Get(), 0);
+    else
+        ctx->Dispatch((r.tw + 63) / 64, (r.th + 63) / 64, r.n);   // one sample per 8x8 block (the shader counts these groups)
     if (r.shape & SHAPE_FXPRE) {   // FXAA before the upscale, whenever the proxy is written
         BindCS(ctx, { srcRead }, { ts->fxUAV.Get() });   // (the args buffer must not stay bound as a UAV)
         Indirect(SH_T_FXPRE_X0 + x, A_FXPRE);
@@ -2137,6 +2169,7 @@ void RunStream(ID3D11DeviceContext *ctx, DevState *ds, StreamRun &r, bool replay
     Stream *s = link->stream;
     TexState *ts = r.ve->tex.Get();
     if (r.shape & SHAPE_WARP) ctx->UpdateSubresource(s->wargs.buf.Get(), 0, nullptr, r.warpArgs, 0, 0);   // ([temporal] depthWarp)
+    if (r.shape & SHAPE_FPI) ctx->UpdateSubresource(s->fpArgs.buf.Get(), 0, nullptr, r.fpArgs, 0, 0);    // ([temporal] shownOnly)
     // [temporal] poseSource read on the GPU: POSE makes the run's parameters (from SteamVR's table of frames) into the constant
     // buffer its passes read
     ID3D11Buffer *posed = r.gpuPose ? IssuePose(ctx, ds, r, replay ? ds->tcbRec.Get() : ds->poseCb.Get()) : nullptr;
@@ -2550,6 +2583,7 @@ void TemporalPollCounters(ID3D11DeviceContext *ctx, ID3D11Device *dev)
             D3D11_MAPPED_SUBRESOURCE m;
             if (SUCCEEDED(ctx->Map(s->staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
                 ReadCounters((const uint32_t *)m.pData, s->gpuNew, s->gpuCalls, s->gpuForced, s->gpuEarly, s->gpuHold);
+                if (s->gpuHold[2] & 0xffffu) CompositorNoteHoldRanOut();   // (for [temporal] shownOnly's verdict in the log)
                 ctx->Unmap(s->staging.Get(), 0);
                 s->stagingPending = false;
                 s->haveCounters = true;
@@ -2637,7 +2671,7 @@ void TemporalPollPoses(DevState *ds, ID3D11DeviceContext *ctx)
             memcpy(v, m.pData, sizeof(v));
             ctx->Unmap(ds->poseStatsStaging.Get(), 0);
             ds->poseStatsPending = false;
-            static_assert(sizeof(v) == sizeof(ds->poseStatsPrev), "POSE's counts: 40 words");
+            static_assert(sizeof(v) == sizeof(ds->poseStatsPrev), "POSE's counts: 44 words");
             ds->poseTableOkEpoch = CompositorGpuEpoch();
             ds->poseTableOk = CompositorNoteGpu(v, ds->poseStatsPrev);
         }

@@ -162,6 +162,7 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
         const wchar_t p0 = ps.empty() ? L'u' : towlower(ps[0]);
         c.poseSource = p0 == L'c' ? 1 : (p0 == L'a' && ps.size() > 1 && towlower(ps[1]) == L'p' ? 2 : 0);   // compositor, app, auto
     }
+    c.shownOnly = ReadBool(ini, L"temporal", L"shownOnly", d.shownOnly);
     c.depthWarp = ReadBool(ini, L"temporal", L"depthWarp", d.depthWarp);
     c.warpMin = ReadFloat(ini, L"temporal", L"warpMin", d.warpMin);
     c.warpMax = ReadFloat(ini, L"temporal", L"warpMax", d.warpMax);
@@ -300,7 +301,8 @@ void PrintConfig(const Config &c)
         LOGI("config: frames=%d depthScale=%.3f framesFit=%.2f%s", c.frames, c.depthScale, c.framesFit,
              (c.depthAlpha && c.headModel == 2) ? "" : " (off: it needs depth=alpha and headModel=pose)");
     if (c.headModel == 2)
-        LOGI("config: poseSource=%s", c.poseSource == 1 ? "compositor" : (c.poseSource == 2 ? "app" : "auto"));
+        LOGI("config: poseSource=%s shownOnly=%d", c.poseSource == 1 ? "compositor" : (c.poseSource == 2 ? "app" : "auto"),
+             c.shownOnly);
     if (c.depthWarp)
         LOGI("config: depthWarp=1 depthScale=%.3f warpMin=%.2f warpMax=%.1f warpClamp=%d%s", c.depthScale, c.warpMin, c.warpMax,
              c.warpClamp,
