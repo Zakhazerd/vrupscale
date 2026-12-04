@@ -187,12 +187,14 @@ public:
     Tex cur[8], prev[8], pack[4], flow4, flowLoc, flow2, flowPrev, hist[2];   // cur/prev [0] unused
     Tex dhist[2];   // [temporal] depth=alpha: the depth each history pixel was made at (beside hist; made only then)
     Buf dstats;     // ... and the fit's counts of the depth for the log (temporal.hlsl's DStats: kDStatsStride a slice)
-    // [temporal] frames (made only then): the last `frames` input frames of each slice (colour as the passes read it,
-    // alpha the depth), and per slice which slot is the newest and each slot's eye pose and validity
+    // [temporal] frames (made only then, at the first run of a stream that is an eye's: EnsureRing): the last `frames` input
+    // frames of each slice (colour as the passes read it, alpha the depth), and per slice which slot is the newest and each
+    // slot's eye pose and validity
     Tex ring;
     Buf cams;
     Tex slide;      // ... and how far the oldest kept frame's picture is off, per L3 cell (RINGCELL, for REFINE)
     UINT frames = 0;
+    bool ringFailed = false;
     Tex ofT1[7], ofT2[7];   // FSR 3's flow, level 1..7's vectors (8x8-pixel blocks): the prediction, then the
                             // filtered result | the search's result
     Buf fp, state, ctrl, args, model;
@@ -506,21 +508,7 @@ Stream *CreateStream(DevState *ds, const TexState *ts, UINT count, const OutSig 
              CreateRaw(dev, s->dstats, kDStatsStride * 2, false, false);
         if (ok) CreateStaging(dev, s->dstatsStaging, kDStatsStride * 2);   // (without it: no line in the log)
     }
-    // [temporal] frames: needs the depth, and typed stores to the ring's format; without them, as without the setting
-    if (ok && g_cfg.depthAlpha && g_cfg.frames >= 2 && UavStoreSupported(ds, DXGI_FORMAT_R8G8B8A8_UNORM)) {
-        const UINT nf = (UINT)std::min(g_cfg.frames, 16);
-        if (CreateTex(dev, s->ring, s->lw[0], s->lh[0], count * nf, DXGI_FORMAT_R8G8B8A8_UNORM, 4, b) &&
-            CreateRaw(dev, s->cams, kCamsStride * count, true, false) &&
-            CreateTex(dev, s->slide, s->lw[3], s->lh[3], count, DXGI_FORMAT_R32_UINT, 4, b)) {
-            s->frames = nf;
-            CreateStaging(dev, s->camStaging, 64);   // (without it: no line in the log)
-        } else {
-            s->ring.Drop();
-            s->cams.Drop();
-            s->slide.Drop();
-            LOGE("temporal: no memory for the last %u frames of a %ux%u picture; frames is off for it", nf, s->lw[0], s->lh[0]);
-        }
-    }
+    // ([temporal] frames: the ring is made at the stream's first run as an eye's, EnsureRing)
     if (!ok) {
         LOGE("temporal: could not allocate a %ux%u x%u -> %ux%u history (out of video memory?); using FSR 1",
              s->w, s->h, count, s->outW, s->outH);
@@ -1295,6 +1283,39 @@ ID3D11Buffer *IssuePose(ID3D11DeviceContext *ctx, DevState *ds, const StreamRun 
     return dest;
 }
 
+// [temporal] frames: the ring of the last frames, with each slot's pose and part (cams) and RINGCELL's slide, made at the
+// stream's first run as an eye's (eye: one eye's viewport, or a texture's slice of both eyes: a picture SteamVR's poses
+// and the projection are of). Never for the compositor's other textures: without an eye nothing has poses, every kept
+// frame would be dropped at once, and in the session of 2026-12-03 six 1024 x 1024 streams of SteamVR's own backdrop
+// each held a ring of 8 frames. Needs the depth history and typed stores to the ring's format; without them, or without
+// the memory, frames is off for the stream (as without the setting). True: the stream keeps frames.
+bool EnsureRing(DevState *ds, Stream *s, bool eye)
+{
+    if (s->frames) return true;
+    if (!eye || s->ringFailed || !g_cfg.depthAlpha || g_cfg.frames < 2 || !s->dhist[0].tex ||
+        !UavStoreSupported(ds, DXGI_FORMAT_R8G8B8A8_UNORM))
+        return false;
+    ID3D11Device *dev = ds->dev.Get();
+    const UINT nf = (UINT)std::min(g_cfg.frames, 16), count = s->slices;
+    size_t b = 0;
+    if (CreateTex(dev, s->ring, s->lw[0], s->lh[0], count * nf, DXGI_FORMAT_R8G8B8A8_UNORM, 4, b) &&
+        CreateRaw(dev, s->cams, kCamsStride * count, true, false) &&
+        CreateTex(dev, s->slide, s->lw[3], s->lh[3], count, DXGI_FORMAT_R32_UINT, 4, b)) {
+        s->frames = nf;
+        s->bytes += b + kCamsStride * count;
+        CreateStaging(dev, s->camStaging, 64);   // (without it: no line in the log)
+        LOGI("temporal: stream #%d keeps its last %u frames: %ux%u x%u, %.0f MB (the stream %.0f MB in all)", s->id, nf, s->lw[0],
+             s->lh[0], count * nf, b / (1024.0 * 1024.0), s->bytes / (1024.0 * 1024.0));
+        return true;
+    }
+    s->ring.Drop();
+    s->cams.Drop();
+    s->slide.Drop();
+    s->ringFailed = true;
+    LOGE("temporal: no memory for the last %u frames of a %ux%u picture; frames is off for it", nf, s->lw[0], s->lh[0]);
+    return false;
+}
+
 // POSE's counts of this device, as last read back (TemporalPollPoses, every half second): the table of frames was read right
 // lately, so a warp may be planned on it. Not from before the reader last let go of everything (CompositorGpuEpoch), nor
 // another device's: each device's counts are its own.
@@ -1615,7 +1636,10 @@ void PrepareStream(DevState *ds, StreamLink *link, ViewEntry *ve, LONGLONG now, 
         // them), and its projection; without them, the fit alone
         bool known = g_cfg.headModel == 2 && n <= 2;
         // [temporal] frames: with the depth and the poses, the last frames are kept and gathered; the poses then
-        // give the head's movement too (the depth's scale turns it into motion), and each frame's eye pose
+        // give the head's movement too (the depth's scale turns it into motion), and each frame's eye pose. The ring is
+        // made at an eye's stream's first run (EnsureRing).
+        if ((r.shape & SHAPE_DEPTH) && g_cfg.headModel == 2 && g_cfg.depthScale > 0.0f)
+            EnsureRing(ds, s, n == 2 || s->side == 0 || s->side == 1);
         const bool frames = known && (r.shape & SHAPE_DEPTH) && s->frames >= 2 && g_cfg.depthScale > 0.0f;
         // [temporal] poseSource: the compositor's own record of this draw's frame and of the one before it in this eye
         // (CompositorPoseAtDraw: exact, whenever its game frame came), else the app's records (auto), else none (compositor)

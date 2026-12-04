@@ -725,6 +725,10 @@ struct PoseRun {
     const std::vector<std::vector<uint8_t>> *seen = nullptr;    // [eye][frame]: was its point seen there
     int dump = 0;                     // the last frames' outputs to files
     const char *outDir = "";
+    // VRUPSCALE_TEST_BACKDROP=1: a texture of SteamVR's own (its backdrop's faces, 1024 x 1024 into a 4552 x 4552 target in
+    // the headset log) drawn over a whole target before each frame's eye draws: a stream that isn't an eye's
+    ID3D11ShaderResourceView *backdrop = nullptr;
+    mutable ViewWindow backdropWin;
 };
 
 static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D11Texture2D *app, ID3D11ShaderResourceView *views[2],
@@ -778,6 +782,7 @@ static PoseResult RunPoseSequence(Gfx &g, EyeTarget &tgt, const PoseSeq &q, ID3D
             static ViewWindow win;
             for (int e = 0; e < 2; ++e) DrawWindow(g, win, views[e], 640, 360, run.window != 2);
         }
+        if (run.backdrop) DrawWindow(g, run.backdropWin, run.backdrop, 1024, 1024);   // (VRUPSCALE_TEST_BACKDROP)
         Image outs[2];
         for (int e = 0; e < 2; ++e) {
             Image out = DrawEye(g, tgt, views[e], e);
@@ -1034,6 +1039,13 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     run.window = atoi(EnvStr("VRUPSCALE_TEST_POSE_WINDOW"));
     if (run.window) printf("         SteamVR's VR View first: both eyes over a window before each frame's eye draws%s\n",
                            run.window == 2 ? ", in the first eye draw's command list" : "");
+    ID3D11Texture2D *backdropTex = nullptr;
+    if (EnvStr("VRUPSCALE_TEST_BACKDROP")[0] == '1') {   // (the left eye's first frame, depth and all, in a texture of its own)
+        std::vector<Image> one = { q.in[0][0] };
+        backdropTex = MakeTexture(g, DXGI_FORMAT_R8G8B8A8_TYPELESS, one, misc);
+        run.backdrop = MakeView(g, backdropTex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0);
+        printf("         and a texture of SteamVR's own (its backdrop) over a whole 1024 x 1024 target before each frame\n");
+    }
     snprintf(ini, sizeof(ini), "%srequireShared=%s\n%s[upscale]\nmode=fsr\nupscaleFactor=%.2f\nsharpness=%.2f\n[temporal]\ntemporalArea=1\n",
              iniBase, reqShared, eyes, F, sharp);
     WriteIni(ini);
@@ -1085,6 +1097,24 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     PoseResult rb = Variant('b', ovB);
     if (ps) UnmapViewOfFile(ps);
     if (psMap) CloseHandle(psMap);
+    if (run.backdrop && !noRun) {
+        // ... a stream that isn't an eye's keeps no frames ([temporal] frames: nothing there has poses; until 2026-12-03 each
+        // such stream held a ring of them all the same: in the headset log six of SteamVR's backdrop's)
+        typedef int (*PFN_DebugFrames)(int, uint32_t *);
+        PFN_DebugFrames debugFrames = (PFN_DebugFrames)GetProcAddress(dxgi, "VrUpscaleDebugFrames");
+        int eyes = 0, eyesKeeping = 0, others = 0, othersKeeping = 0;
+        for (int si = 0; g_debugStream && debugFrames && si < 32; ++si) {
+            uint32_t st[32] = {}, c[16] = {};
+            if (si >= g_debugStream(si, st)) break;
+            const bool keeps = debugFrames(si, c) > 0;
+            if (st[25] == 0) { ++others; othersKeeping += keeps ? 1 : 0; }
+            else { ++eyes; eyesKeeping += keeps ? 1 : 0; }
+        }
+        printf("         streams: %d an eye's (%d keeping frames), %d not (%d keeping frames)\n", eyes, eyesKeeping, others, othersKeeping);
+        if (extra2.find("frames=") != std::string::npos)
+            CHECK(others > 0 && othersKeeping == 0 && eyesKeeping == eyes, "pose scene: of the streams, the eyes' keep frames and "
+                  "the one of SteamVR's backdrop doesn't (%d of %d; %d of %d)", eyesKeeping, eyes, othersKeeping, others);
+    }
     const size_t total = ra.n[0] + ra.n[1] + ra.n[2] + ra.n[3] + ra.n[4];
     auto Share = [&](int k) { return total ? 100.0 * (double)ra.n[k] / (double)total : 0.0; };
     printf("         B adds: %s\n", extra2.c_str());
@@ -1174,6 +1204,8 @@ static void RunPoseTest(Gfx &g, const World &world, const char *iniBase, const c
     if (debugExtra) debugExtra(nullptr);
     SafeRelease(oracleView); SafeRelease(oracle);
     SafeRelease(views[0]); SafeRelease(views[1]); SafeRelease(app);
+    SafeRelease(run.backdrop); SafeRelease(backdropTex);
+    run.backdropWin.Release();
     tgt.Release();
     CompRelease();
     g_compEye[0].valid = g_compEye[1].valid = false;
