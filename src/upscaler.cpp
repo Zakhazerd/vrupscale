@@ -1394,9 +1394,9 @@ void ApplyHotkey(int idx)
     case 7:   // eye tracking: calibrate (look straight ahead at the cross)
         GazeStartCalibration("Ctrl+F8");
         return;
-    case 8:
-        nc.fxaa = nc.fxaa == kFxaaOff ? kFxaaBefore : (nc.fxaa == kFxaaBefore ? kFxaaAfter : kFxaaOff);
-        LOGI("hotkey: FXAA %s", nc.fxaa == kFxaaOff ? "off" : (nc.fxaa == kFxaaBefore ? "before the upscale" : "after the upscale"));
+    case 8:   // FXAA on (after the upscale) or off, as the app's switch
+        nc.fxaa = nc.fxaa == kFxaaOff ? kFxaaAfter : kFxaaOff;
+        LOGI("hotkey: FXAA %s", nc.fxaa == kFxaaOff ? "off" : "on (after the upscale)");
         break;
     case 9:   // (an experiment: [temporal] opticalFlow)
         nc.fsrFlow = !nc.fsrFlow;

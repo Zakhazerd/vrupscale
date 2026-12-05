@@ -350,7 +350,7 @@ void ModelToUi()
     SetCheck(IDC_ENABLED, g_s.enabled != 0);
     SetSel(IDC_MODE, g_s.mode);
     SetSel(IDC_SCALE, VuScalePreset(g_s.upscaleFactor));
-    SetSel(IDC_FXAA, g_s.fxaa);
+    SetCheck(IDC_FXAA, g_s.fxaa != 0);
     SetPos(IDC_SHARP, (int)lroundf(g_s.sharpness * 100));
     SetCheck(IDC_TINT, g_s.tint != 0);
     SetCheck(IDC_HOTKEYS, g_s.hotkeys != 0);
@@ -1617,17 +1617,11 @@ void CreateControls()
     }
     AddSlider(IDC_SHARP, { U.x + 20, U.y + 270, U.w - 40, 30 }, L"Sharpness", 0, 100, 128);
     AddSlider(IDC_SHARPAREA, { U.x + 20, U.y + 304, U.w - 40, 30 }, L"Sharpness area", 30, 100, 128);
-    {
-        ui::Widget w;   // FXAA: off, before the upscale, after it (the label is drawn beside it)
-        w.id = IDC_FXAA;
-        w.kind = Kind::Segment;
-        w.r = { U.x + 148, U.y + 338, U.w - 168, 30 };
-        w.items = { L"Off", L"Before", L"After" };
-        g_w.push_back(w);
-    }
-    AddWidget(IDC_TINT, Kind::Toggle, { U.x + 20, U.y + 376, U.w - 40, 26 }, L"Debug tint", ui::BtnOutline,
+    AddWidget(IDC_FXAA, Kind::Toggle, { U.x + 20, U.y + 342, U.w - 40, 26 }, L"FXAA", ui::BtnOutline,
+              L"smoother edges, softer");   // on: after the upscale
+    AddWidget(IDC_TINT, Kind::Toggle, { U.x + 20, U.y + 372, U.w - 40, 26 }, L"Debug tint", ui::BtnOutline,
               L"magenta = upscaled");
-    AddWidget(IDC_HOTKEYS, Kind::Toggle, { U.x + 20, U.y + 406, U.w - 40, 26 }, L"Shortcuts in VR", ui::BtnOutline,
+    AddWidget(IDC_HOTKEYS, Kind::Toggle, { U.x + 20, U.y + 402, U.w - 40, 26 }, L"Shortcuts in VR", ui::BtnOutline,
               L"Ctrl+F1 to F12");
     AddSlider(IDC_AREA, { T.x + 20, T.y + 50, T.w - 40, 30 }, L"Temporal area", 30, 100, 128);
     AddSlider(IDC_HIST, { T.x + 20, T.y + 122, T.w - 40, 30 }, L"History strength", 10, 200, 128);
@@ -1943,16 +1937,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
     case IDC_HOTKEYS:
         title = L"Shortcuts in VR";
         return L"Function-key shortcuts that work while you are in VR: Ctrl+F1 on/off, F2 mode, F3 debug tint, F4 sharpness, "
-               L"F5 next scaling preset, F6 Sharp history, F7 Bilinear edges, F8 calibrate the eye tracking, F9 FXAA (off, "
-               L"before, after), F10 FSR 3 optical flow, F11 Translation, F12 Depth warp. The app's controls follow along and "
+               L"F5 next scaling preset, F6 Sharp history, F7 Bilinear edges, F8 calibrate the eye tracking, F9 FXAA, "
+               L"F10 FSR 3 optical flow, F11 Translation, F12 Depth warp. The app's controls follow along and "
                L"save the change. The shortcuts work whichever window is in front, so switch this off if another program needs "
                L"those keys.";
     case IDC_FXAA:
         title = L"FXAA";
-        return L"FXAA anti-aliasing, before the upscale (on the game's picture, so the upscale works from it) or after it (on "
-               L"the upscaled picture), in every mode. It smooths stair-stepped edges and costs some fine detail. Depending on "
-               L"your preferences, it may be useful for softer aliasing. Default off. Ctrl+F9 in VR steps through off, before "
-               L"and after.";
+        return L"FXAA anti-aliasing on the upscaled picture, in every mode. It smooths stair-stepped edges and costs some fine "
+               L"detail. Depending on your preferences, it may be useful for softer aliasing. Default off. Ctrl+F9 in VR.";
     case IDC_AREA:
         title = g_s.gazeFollow ? L"Temporal area, following your gaze" : L"Temporal area";
         return L"The width and height of the part of each eye's picture that gets the full treatment: history and motion "
@@ -2223,7 +2215,6 @@ void DrawPage(ui::Canvas &c, const PageView &v)
     c.Text(ui::F_SMALL, en && en->on ? L"On" : L"Off", en->r.x - 10, ui::Mid(ui::F_SMALL, en->r.cy()), col::inkSoft, 2);
     c.Wrap(ui::F_SMALL, kModeCaption[std::max(0, std::min(2, (int)g_s.mode))], { U.x + 22, U.y + 90, U.w - 44, 34 }, 17, col::inkSoft, 2);
     c.Text(ui::F_LABEL, L"Scaling", U.x + 20, ui::Mid(ui::F_LABEL, U.y + 143), col::ink);
-    c.Text(ui::F_LABEL, L"FXAA", U.x + 20, ui::Mid(ui::F_LABEL, U.y + 353), col::ink);
     c.Text(ui::F_VALUE, TextOf(IDC_FACTORVAL), U.r() - 20, ui::Mid(ui::F_VALUE, U.y + 143), col::ink, 2);
     c.Wrap(ui::F_SMALL, TextOf(IDC_FACTORHINT), { U.x + 22, U.y + 198, U.w - 44, 51 }, 17, col::inkSoft, 3);
     // Eye tracking
@@ -2566,11 +2557,6 @@ void OnSegment(int id, int part)
 {
     if (id == IDC_MODE) OnMode(part);
     else if (id == IDC_SCALE) OnScale(part);
-    else if (id == IDC_FXAA && part >= 0 && part <= 2 && part != g_s.fxaa) {
-        g_s.fxaa = part;
-        ModelToUi();
-        Changed(true);
-    }
 }
 
 // Arrow keys on a segment control: one step, no wrapping. The scaling presets step from a
@@ -2595,6 +2581,7 @@ void OnToggle(int id)
     Invalidate();
     switch (id) {
     case IDC_ENABLED: g_s.enabled = w->on; Changed(true); break;
+    case IDC_FXAA: g_s.fxaa = w->on ? 2 : 0; Changed(true); break;   // (2: after the upscale)
     case IDC_TINT: g_s.tint = w->on; Changed(true); break;
     case IDC_HOTKEYS: g_s.hotkeys = w->on; Changed(true); break;
     case IDC_SHARPHIST: g_s.fastHistory = w->on ? 0 : 1; Changed(true); break;

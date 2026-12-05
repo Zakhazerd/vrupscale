@@ -132,11 +132,14 @@ static void IniBool(const std::wstring &p, const wchar_t *sec, const wchar_t *ke
     v = (c == L'1' || c == L't' || c == L'y' || (c == L'o' && s.size() > 1 && towlower(s[1]) == L'n')) ? 1 : 0;
 }
 
-// [upscale] fxaa: off, before (the upscale), after (it); 0, 1, 2 too
+// [upscale] fxaa: off, or after (the upscale), which the app calls on. "before" (the app offered it in
+// 0.6.7; the upscaler still runs it from a file edited by hand) and "on" count as after; 0, 1, 2 too.
 static int32_t FxaaFromText(const std::wstring &v)
 {
     const wchar_t c = v.empty() ? L'o' : towlower(v[0]);
-    return (c == L'b' || c == L'1') ? 1 : ((c == L'a' || c == L'2') ? 2 : 0);
+    const bool on = c == L'a' || c == L'b' || c == L'1' || c == L'2' || c == L't' || c == L'y' ||
+                    (c == L'o' && v.size() > 1 && towlower(v[1]) == L'n');
+    return on ? 2 : 0;
 }
 
 static void Clamp(VuSettings &s)
@@ -163,7 +166,7 @@ static void Clamp(VuSettings &s)
     s.gazeSharpArea = std::max(s.gazeArea, roundf(cl(s.gazeSharpArea, 0.3f, 1.0f) * 100.0f) / 100.0f);
     s.upscaleFactor = roundf(s.upscaleFactor * 100.0f) / 100.0f;
     if (s.mode < 0 || s.mode > 2) s.mode = kVuModeTemporal;
-    if (s.fxaa < 0 || s.fxaa > 2) s.fxaa = 0;
+    s.fxaa = s.fxaa ? 2 : 0;   // on is after the upscale
     s.translate = s.translate ? 1 : 0;
     if (s.excludeCount < 0) s.excludeCount = 0;
     if (s.excludeCount > (int32_t)kVuMaxExclude) s.excludeCount = kVuMaxExclude;
@@ -187,7 +190,11 @@ bool LoadSettings(const std::wstring &p, VuSettings &s, bool *adjusted)
     IniBool(p, L"upscale", L"debugTint", s.tint);
     {
         const std::wstring fx = IniStr(p, L"upscale", L"fxaa");
-        if (!fx.empty()) s.fxaa = FxaaFromText(fx);
+        if (!fx.empty()) {
+            s.fxaa = FxaaFromText(fx);
+            // "before" and the like: saved as "after" (and the upscaler told) from now on
+            if (adjusted && _wcsicmp(fx.c_str(), s.fxaa ? L"after" : L"off") != 0) *adjusted = true;
+        }
     }
     IniBool(p, L"general", L"hotkeys", s.hotkeys);
     IniBool(p, L"translate", L"enabled", s.translate);
@@ -289,7 +296,7 @@ bool SaveSettings(const std::wstring &p, const VuSettings &s)
     put(L"upscale", L"sharpnessArea", Fmt(L"%.2f", s.sharpArea));
     put(L"upscale", L"gazeSharpnessArea", Fmt(L"%.2f", s.gazeSharpArea));
     put(L"upscale", L"debugTint", s.tint ? L"1" : L"0");
-    put(L"upscale", L"fxaa", s.fxaa == 1 ? L"before" : (s.fxaa == 2 ? L"after" : L"off"));
+    put(L"upscale", L"fxaa", s.fxaa ? L"after" : L"off");   // (an upscaler of before 0.7.0 reads "after" too)
     put(L"general", L"hotkeys", s.hotkeys ? L"1" : L"0");
     put(L"translate", L"enabled", s.translate ? L"1" : L"0");
     put(L"temporal", L"maxWeight", Fmt(L"%.2f", s.maxWeight));

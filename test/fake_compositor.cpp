@@ -935,16 +935,16 @@ int main(int argc, char **argv)
             PFN_Hotkey hotkey = dxgi ? (PFN_Hotkey)GetProcAddress(dxgi, "VrUpscaleDebugHotkey") : nullptr;
             CHECK(hotkey != nullptr, "shortcut test export present");
             if (hotkey) {
-                struct Before { float f; int32_t fast, bil, on, flow, warp; };
+                struct Before { float f; int32_t fast, bil, on, flow, warp, fxaa; };
                 auto press = [&](int idx) {   // until the status shows the change
                     const Before before = { st.current.upscaleFactor, st.current.fastHistory, st.current.bilinearEdges,
-                                            st.current.enabled, st.current.fsrFlow, st.current.depthWarp };
+                                            st.current.enabled, st.current.fsrFlow, st.current.depthWarp, st.current.fxaa };
                     hotkey(idx);
                     WaitStatus(g, sh, st, [](const VuStatus &x, const void *p) {
                         const Before *b = (const Before *)p;
                         return fabsf(x.current.upscaleFactor - b->f) > 0.001f || x.current.fastHistory != b->fast ||
                                x.current.bilinearEdges != b->bil || x.current.enabled != b->on || x.current.fsrFlow != b->flow ||
-                               x.current.depthWarp != b->warp;
+                               x.current.depthWarp != b->warp || x.current.fxaa != b->fxaa;
                     }, &before);
                 };
                 auto factorNow = [&]() { return st.current.upscaleFactor; };
@@ -991,6 +991,14 @@ int main(int argc, char **argv)
                 press(6);
                 CHECK(bil0 == 0 && bil1 == 1 && st.current.bilinearEdges == 0,
                       "Ctrl+F7 switches Bilinear edges on and off again (off by default: %d %d %d)", bil0, bil1, st.current.bilinearEdges);
+                // FXAA: Ctrl+F9 switches it on (after the upscale, the app's "on") and off, as the app's switch
+                const int32_t fx0 = st.current.fxaa;
+                press(8);
+                const int32_t fx1 = st.current.fxaa;
+                press(8);
+                CHECK(fx0 == 0 && fx1 == 2 && st.current.fxaa == 0,
+                      "Ctrl+F9 switches FXAA on (after the upscale) and off again (off by default: %d %d %d)", fx0, fx1,
+                      st.current.fxaa);
                 // FSR 3 optical flow: Ctrl+F10, published so the app's switch follows; and the app's switch
                 const int32_t flow0 = st.current.fsrFlow;
                 press(9);

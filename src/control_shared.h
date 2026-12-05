@@ -117,7 +117,7 @@ typedef struct VuSettings {
     float sharpArea;              // [upscale] the part RCAS sharpens, at least the area (since 0.6.4; 0 = the default) ...
     float gazeSharpArea;          // ... and while Follow gaze is on
     int32_t fxaa;                 // [upscale] FXAA: 0 off, 1 before the upscale, 2 after it (since 0.6.7; 0 from an
-                                  // older app = off)
+                                  // older app = off). The app's switch sends 0 or 2 since 0.7.0.
     int32_t translate;            // [translate] 1 = the DLL hands the app pictures of where the user looks (VuCapture),
                                   // which the app reads text from and translates (layout 5)
     int32_t fsrFlow;              // [temporal] opticalFlow: 1 = FSR 3's optical flow (an experiment, since 0.7.0; 0 from
