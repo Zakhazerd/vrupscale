@@ -439,7 +439,7 @@ RectF Thumb()
 
 std::wstring Subtitle()
 {
-    std::wstring s = L"What changed in each version of vrupscale, newest first.";
+    std::wstring s = L"What changed in each version of vrUPscale, newest first.";
     if (!g.info.updatedFrom.empty() && !g.info.current.empty())
         s += L" Updated from " + g.info.updatedFrom + L" to " + g.info.current + L": what you didn't have is marked new.";
     else if (!g.info.current.empty())
@@ -675,7 +675,7 @@ void ShowChangeLog(HWND owner, HINSTANCE inst, UINT dpi, const ChangeLogInfo &in
     x = std::max((int)wa.left, std::min(x, (int)wa.right - ww));
     y = std::max((int)wa.top, std::min(y, (int)wa.bottom - wh));
     g.scroll = 0;
-    g.wnd = CreateWindowExW(0, L"vrupscale.changelog", L"vrupscale change log", WS_OVERLAPPEDWINDOW, x, y, ww, wh, owner, nullptr,
+    g.wnd = CreateWindowExW(0, L"vrupscale.changelog", L"vrUPscale change log", WS_OVERLAPPEDWINDOW, x, y, ww, wh, owner, nullptr,
                             inst, nullptr);
     if (!g.wnd) return;
     if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {   // Windows 11: the title bar in the page's grey

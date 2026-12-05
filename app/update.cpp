@@ -267,13 +267,13 @@ bool ReadZip(const std::string &z, std::vector<ZipFile> &files, std::string &top
             if (c == '\\') c = '/';
         const size_t slash = name.find('/');
         if (slash == std::string::npos || slash == 0) {
-            err = L"the zip is not a vrupscale release (files outside its folder)";
+            err = L"the zip is not a vrUPscale release (files outside its folder)";
             return false;
         }
         const std::string t = name.substr(0, slash), rel = name.substr(slash + 1);
         if (top.empty()) top = t;
         if (t != top) {
-            err = L"the zip is not a vrupscale release (more than one folder)";
+            err = L"the zip is not a vrUPscale release (more than one folder)";
             return false;
         }
         if (rel.empty() || rel.back() == '/') continue;   // a folder
@@ -286,7 +286,7 @@ bool ReadZip(const std::string &z, std::vector<ZipFile> &files, std::string &top
             return false;
         }
         if (method != 0 || csize != usize) {
-            err = L"the zip is compressed (a vrupscale release is stored uncompressed for the updater)";
+            err = L"the zip is compressed (a vrUPscale release is stored uncompressed for the updater)";
             return false;
         }
         if ((size_t)local + 30 > n || U32(b + local) != 0x04034b50u) {
@@ -491,7 +491,7 @@ StagedUpdate DownloadUpdate(const UpdateInfo &u, void (*progress)(uint64_t, uint
         payload = payload || f.rel == "payload/dxgi.dll";
     }
     if (!exe || !payload) {
-        r.error = L"the zip is not a vrupscale release (no vrupscale.exe or payload\\dxgi.dll)";
+        r.error = L"the zip is not a vrUPscale release (no vrupscale.exe or payload\\dxgi.dll)";
         return r;
     }
     r.dir = UpdateDir() + L"\\" + u.version;
@@ -508,7 +508,7 @@ StagedUpdate DownloadUpdate(const UpdateInfo &u, void (*progress)(uint64_t, uint
     // what it brings must be the version it says it is
     const DllInfo d = GetDllInfo(r.dir + L"\\payload\\dxgi.dll");
     if (!d.ours || CompareVersions(d.version, u.version) != 0) {
-        r.error = Fmt(L"the release's payload\\dxgi.dll is %s, not vrupscale %s", d.ours ? d.version.c_str() : L"something else",
+        r.error = Fmt(L"the release's payload\\dxgi.dll is %s, not vrUPscale %s", d.ours ? d.version.c_str() : L"something else",
                       u.version.c_str());
         return r;
     }
@@ -528,7 +528,7 @@ bool ApplyUpdate(const std::wstring &staged, std::wstring &error)
     {   // can the app's folder be written at all?
         const std::wstring probe = base + L"\\.vrupscale-update-check";
         if (!WriteAllBytes(probe, "", 0)) {
-            error = L"the app's folder can't be written (" + base + L"). Extract the new zip by hand, or move vrupscale to a folder of your own (Documents, say).";
+            error = L"the app's folder can't be written (" + base + L"). Extract the new zip by hand, or move vrUPscale to a folder of your own (Documents, say).";
             return false;
         }
         DeleteFileW(probe.c_str());

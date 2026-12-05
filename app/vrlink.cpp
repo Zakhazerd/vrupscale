@@ -286,8 +286,8 @@ std::string ManifestText(const std::wstring &binaryPath)
            "         \"is_dashboard_overlay\" : true,\n"
            "         \"strings\" : {\n"
            "            \"en_us\" : {\n"
-           "               \"name\" : \"vrupscale\",\n"
-           "               \"description\" : \"Upscaling in SteamVR's compositor: starts the vrupscale app with SteamVR\"\n"
+           "               \"name\" : \"vrUPscale\",\n"
+           "               \"description\" : \"Upscaling in SteamVR's compositor: starts the vrUPscale app with SteamVR\"\n"
            "            }\n"
            "         }\n"
            "      }\n"
@@ -355,7 +355,7 @@ AutoLaunchResult SyncAutoLaunch(const AutoLaunchJob &job)
             if (!WriteManifest(exe, manifest, r.error)) return r;
             const int e = add(Utf8(manifest).c_str(), false);
             if (e != 0) {
-                refused(L"vrupscale's manifest", e);
+                refused(L"vrUPscale's manifest", e);
                 return r;
             }
             r.registered = true;
@@ -363,7 +363,7 @@ AutoLaunchResult SyncAutoLaunch(const AutoLaunchJob &job)
         if (!getAuto(kVrAppKey)) {
             const int e = setAuto(kVrAppKey, true);
             if (e != 0) {
-                refused(L"to start vrupscale", e);
+                refused(L"to start vrUPscale", e);
                 return r;
             }
         }

@@ -233,7 +233,7 @@ void ControlInit(bool realCompositor)
     g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name.c_str());
     const bool existed = g_map && GetLastError() == ERROR_ALREADY_EXISTS;
     if (!g_map) {
-        LOGE("control: could not create the channel for the vrupscale app (%lu)", GetLastError());
+        LOGE("control: could not create the channel for the vrUPscale app (%lu)", GetLastError());
         return;
     }
     g_sh = (VuShared *)MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, size);
@@ -272,7 +272,7 @@ void ControlInit(bool realCompositor)
     g_sh->layout = kVuLayout;
     MemoryBarrier();
     g_sh->magic = kVuMagic;
-    LOGI("control: channel for the vrupscale app ready%s", existed ? " (the app is already running)" : "");
+    LOGI("control: channel for the vrUPscale app ready%s", existed ? " (the app is already running)" : "");
 }
 
 // Each eye's turn between the last two game frames, from SteamVR's head poses the app sends: the rotation
@@ -569,17 +569,17 @@ void ControlTick()
             ReleaseSRWLockShared(&g_cfgLock);
             SettingsToConfig(s, nc);
             SanitizeConfig(nc);
-            ApplyConfig(nc, "the vrupscale app");
+            ApplyConfig(nc, "the vrUPscale app");
         }
     }
     int32_t cs = g_sh->commandSeq;
     if (cs != g_lastCmdSeq) {
         g_lastCmdSeq = cs;
         uint32_t cmd = g_sh->command;
-        if (cmd == kVuCmdResetHistory) TemporalResetAll("requested by the vrupscale app");
+        if (cmd == kVuCmdResetHistory) TemporalResetAll("requested by the vrUPscale app");
         else if (cmd == kVuCmdReloadIni) InterlockedExchange(&g_reloadRequested, 1);
-        else if (cmd == kVuCmdCalibrateGaze) GazeStartCalibration("the vrupscale app");
-        else if (cmd == kVuCmdResolutionChanging) ContentHint("the vrupscale app");
+        else if (cmd == kVuCmdCalibrateGaze) GazeStartCalibration("the vrUPscale app");
+        else if (cmd == kVuCmdResolutionChanging) ContentHint("the vrUPscale app");
     }
     const DWORD now = GetTickCount();
     if (g_lastPublish == 0 || now - g_lastPublish >= 250) {

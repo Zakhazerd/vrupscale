@@ -139,7 +139,7 @@ std::wstring Create(VrLinkUse &link, int pageW, int pageH)
     void **ov = (void **)link.Interface("FnTable:IVROverlay_028");
     if (!ov) return L"this SteamVR doesn't offer IVROverlay_028";
     Handle m = 0, th = 0;
-    const int e = ((PFN_CreateDashboard)ov[kCreateDashboard])(kOverlayKey, "vrupscale", &m, &th);
+    const int e = ((PFN_CreateDashboard)ov[kCreateDashboard])(kOverlayKey, "vrUPscale", &m, &th);
     if (e != 0 || !m) return L"SteamVR refused it (" + ErrName(ov, e) + L")";
     g_o.ov = ov;
     g_o.main = m;

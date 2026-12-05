@@ -15,4 +15,4 @@ with open('CHANGELOG.md', encoding='utf-8') as f:
         if on:
             out.append(line)
 text = '\n'.join(out).strip()
-print(text if text else 'vrupscale ' + ver)
+print(text if text else 'vrUPscale ' + ver)

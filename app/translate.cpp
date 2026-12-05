@@ -952,7 +952,7 @@ struct Worker {
                 char key[64];
                 snprintf(key, sizeof(key), "zakhazerd.vrupscale.label.%d", i);
                 Handle h = 0;
-                const int e = ((PFN_OvCreate)ov[kOvCreate])(key, "vrupscale translation", &h);
+                const int e = ((PFN_OvCreate)ov[kOvCreate])(key, "vrUPscale translation", &h);
                 if (e != 0 || !h) {
                     const char *n = ((PFN_OvErrName)ov[kOvErrName])(e);
                     LogLine(L"overlay %d: SteamVR refused it (%ls)", i, n ? Widen(n).c_str() : L"?");
@@ -1543,7 +1543,7 @@ struct Worker {
         }
         if (!OpenChannel()) {
             Idle();
-            SetStatus(TranslateStatus::NoSteamVR, pair + L". Starts when SteamVR runs with vrupscale installed.");
+            SetStatus(TranslateStatus::NoSteamVR, pair + L". Starts when SteamVR runs with vrUPscale installed.");
             return 500;
         }
 

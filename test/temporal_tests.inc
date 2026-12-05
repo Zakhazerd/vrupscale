@@ -3676,7 +3676,7 @@ static void RunPerfTestAt(Gfx &g, const char *reqShared, bool sharedOk, int fram
         printf("         sharpness area all (area 0.6): FSR 1 %+.3f ms per frame (%+.0f%%), temporal %+.3f ms (%+.0f%%)\n", fSharp - fsrFov0,
                fsrFov0 > 0 ? 100.0 * (fSharp - fsrFov0) / fsrFov0 : 0.0, tSharp - fov, fov > 0 ? 100.0 * (tSharp - fov) / fov : 0.0);
         const double timed = med[kTemporalFovTimed] - med[kOff];
-        printf("         vrupscale's own GPU timing, per-pass included (area 0.6): %+.3f ms per frame (%+.1f%%)\n", timed - fov,
+        printf("         vrUPscale's own GPU timing, per-pass included (area 0.6): %+.3f ms per frame (%+.1f%%)\n", timed - fov,
                fov > 0 ? 100.0 * (timed - fov) / fov : 0.0);
         CHECK(fov < full, "foveated temporal is cheaper than whole-image temporal (%.3f vs %.3f ms)", fov, full);
         const double fsrFull = med[kFsr] - med[kOff], fsrFov = med[kFsrFov] - med[kOff];

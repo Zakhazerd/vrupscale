@@ -277,7 +277,7 @@ bool SaveSettings(const std::wstring &p, const VuSettings &s)
         // a header for anyone opening the file; the keys follow
         HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
-            const char hdr[] = "; vrupscale settings. Managed by vrupscale.exe, which also changes them live while\r\n"
+            const char hdr[] = "; vrUPscale settings. Managed by vrupscale.exe, which also changes them live while\r\n"
                                "; SteamVR runs. Hand edits are fine too: SteamVR picks them up within a second.\r\n\r\n";
             DWORD wr = 0;
             WriteFile(f, hdr, sizeof(hdr) - 1, &wr, nullptr);
@@ -642,7 +642,7 @@ InstallResult Install(const std::wstring &root, bool force, std::wstring &msg)
     std::wstring legacy = LegacyIniPath(root);
     if (FileExists(legacy)) DeleteFileW(legacy.c_str());
     DllInfo now = GetDllInfo(dst);
-    msg = Fmt(L"Installed vrupscale %s into SteamVR. Start SteamVR to use it.", now.version.c_str());
+    msg = Fmt(L"Installed vrUPscale %s into SteamVR. Start SteamVR to use it.", now.version.c_str());
     return InstallResult::Ok;
 }
 
@@ -656,7 +656,7 @@ InstallResult Uninstall(const std::wstring &root, std::wstring &msg)
     std::wstring bak = dst + L".vrupscale-backup";
     DllInfo cur = GetDllInfo(dst);
     if (cur.present && !cur.ours) {
-        msg = L"The dxgi.dll in SteamVR is not vrupscale's; left it alone.";
+        msg = L"The dxgi.dll in SteamVR is not vrUPscale's; left it alone.";
         return InstallResult::ForeignDll;
     }
     if (cur.present && !DeleteFileW(dst.c_str())) {
@@ -668,7 +668,7 @@ InstallResult Uninstall(const std::wstring &root, std::wstring &msg)
     if (FileExists(bak)) restored = MoveFileW(bak.c_str(), dst.c_str()) != 0;
     std::wstring legacy = LegacyIniPath(root);
     if (FileExists(legacy)) DeleteFileW(legacy.c_str());
-    msg = restored ? L"Removed vrupscale and put back the dxgi.dll it had replaced." : L"Removed vrupscale from SteamVR.";
+    msg = restored ? L"Removed vrUPscale and put back the dxgi.dll it had replaced." : L"Removed vrUPscale from SteamVR.";
     return InstallResult::Ok;
 }
 

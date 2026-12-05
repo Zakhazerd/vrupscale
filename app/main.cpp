@@ -985,13 +985,13 @@ void RefreshInstall(bool force)
     g_dllOurs = found && cur.present && cur.ours;
     std::wstring state, button = L"Install";
     if (!found) state = L"";
-    else if (!cur.present) state = L"vrupscale is not installed in SteamVR.";
+    else if (!cur.present) state = L"vrUPscale is not installed in SteamVR.";
     else if (!cur.ours) state = Fmt(L"SteamVR has a dxgi.dll from another tool (%s).", cur.product.empty() ? L"unknown" : cur.product.c_str());
     else if (cur.version == payload.version) {
-        state = Fmt(L"Installed: vrupscale %s (this version).", cur.version.c_str());
+        state = Fmt(L"Installed: vrUPscale %s (this version).", cur.version.c_str());
         button = L"Reinstall";
     } else {
-        state = Fmt(L"Installed: vrupscale %s. This app brings %s.", cur.version.c_str(), payload.version.c_str());
+        state = Fmt(L"Installed: vrUPscale %s. This app brings %s.", cur.version.c_str(), payload.version.c_str());
         button = L"Update";
     }
     if (!payload.present) state += L" (payload\\dxgi.dll is missing next to the app)";
@@ -1052,18 +1052,18 @@ void RefreshStatus()
             color = col::orange;
             mood = ui::MoodWarn;
             status = L"Restart SteamVR.";
-            detail = L"SteamVR runs a different version of vrupscale. Restart it so it loads the one installed now.";
+            detail = L"SteamVR runs a different version of vrUPscale. Restart it so it loads the one installed now.";
         } else if (running) {
             color = col::orange;
             mood = ui::MoodWarn;
-            status = cur.ours ? L"Restart SteamVR." : L"Install vrupscale.";
-            detail = cur.ours ? L"SteamVR is running without vrupscale. It is installed now: restart SteamVR to load it. "
+            status = cur.ours ? L"Restart SteamVR." : L"Install vrUPscale.";
+            detail = cur.ours ? L"SteamVR is running without vrUPscale. It is installed now: restart SteamVR to load it. "
                                 L"(Versions before 0.3 can't talk to this app.)"
-                              : L"SteamVR is running without vrupscale. Install it below, then restart SteamVR.";
+                              : L"SteamVR is running without vrUPscale. Install it below, then restart SteamVR.";
         } else {
-            status = cur.ours ? L"Ready when SteamVR is." : L"Install vrupscale.";
-            detail = cur.ours ? L"SteamVR is not running. vrupscale is installed, and your settings apply when it starts."
-                              : L"SteamVR is not running. Install vrupscale below, then start SteamVR.";
+            status = cur.ours ? L"Ready when SteamVR is." : L"Install vrUPscale.";
+            detail = cur.ours ? L"SteamVR is not running. vrUPscale is installed, and your settings apply when it starts."
+                              : L"SteamVR is not running. Install vrUPscale below, then start SteamVR.";
         }
         if (g_ch.IsOpen() && !g_live) g_ch.Close();   // reopen fresh when SteamVR comes back
     } else {
@@ -1091,17 +1091,17 @@ void RefreshStatus()
             color = col::red;
             mood = ui::MoodWarn;
             status = L"Not hooked in.";
-            detail = Fmt(L"vrupscale %s is loaded in SteamVR, but its D3D11 hooks are not installed. Open the log for details.", ver.c_str());
+            detail = Fmt(L"vrUPscale %s is loaded in SteamVR, but its D3D11 hooks are not installed. Open the log for details.", ver.c_str());
         } else if (!g_st.current.enabled) {
             color = col::orange;
             status = L"Upscaling is off.";
-            detail = Fmt(L"Connected to SteamVR (vrupscale %s). Switch it on under Upscaling.", ver.c_str());
+            detail = Fmt(L"Connected to SteamVR (vrUPscale %s). Switch it on under Upscaling.", ver.c_str());
         } else if (n == 0) {
             bool any = false;
             for (uint32_t k = 0; k < g_st.texCount && k < kVuMaxTex; ++k)
                 if (g_st.tick - g_st.tex[k].lastSeenTick < 3000 && g_st.tex[k].w >= 1000 && g_st.tex[k].h >= 1000) any = true;
-            detail = any ? Fmt(L"vrupscale %s. Nothing is being upscaled right now: the texture list says why.", ver.c_str())
-                         : Fmt(L"vrupscale %s is waiting for a VR app's frames: start VRChat (or any VR app).", ver.c_str());
+            detail = any ? Fmt(L"vrUPscale %s. Nothing is being upscaled right now: the texture list says why.", ver.c_str())
+                         : Fmt(L"vrUPscale %s is waiting for a VR app's frames: start VRChat (or any VR app).", ver.c_str());
         } else if (g_st.current.mode == kVuModeTemporal && g_st.mixedEyes > 0) {
             // an eye's textures hold pictures of different sizes (a resolution change mid-game)
             color = col::orange;
@@ -1201,8 +1201,8 @@ void DoInstall(bool uninstall)
     for (;;) {
         r = uninstall ? Uninstall(g_root, msg) : Install(g_root, force, msg);
         if (r == InstallResult::ForeignDll && !uninstall && !force) {
-            if (MessageBoxW(g_wnd, (msg + L"\n\nBack it up and replace it with vrupscale? Uninstalling vrupscale later puts it back.").c_str(),
-                            L"vrupscale", MB_YESNO | MB_ICONWARNING) != IDYES)
+            if (MessageBoxW(g_wnd, (msg + L"\n\nBack it up and replace it with vrUPscale? Uninstalling vrUPscale later puts it back.").c_str(),
+                            L"vrUPscale", MB_YESNO | MB_ICONWARNING) != IDYES)
                 return;
             force = true;
             continue;
@@ -1211,12 +1211,12 @@ void DoInstall(bool uninstall)
     }
     if (r == InstallResult::AccessDenied) {
         if (MessageBoxW(g_wnd, (msg + L"\n\nWindows needs administrator rights to change the SteamVR folder. Continue?").c_str(),
-                        L"vrupscale", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+                        L"vrUPscale", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
             return;
         std::wstring args = Fmt(L"%s%s --steamvr \"%s\" --settings \"%s\"", uninstall ? L"--uninstall" : L"--install",
                                 force ? L" --force" : L"", g_root.c_str(), g_settingsPath.c_str());
         int code = RunElevated(args);
-        msg = code == 0 ? (uninstall ? L"Removed vrupscale from SteamVR." : L"Installed vrupscale into SteamVR. Start SteamVR to use it.")
+        msg = code == 0 ? (uninstall ? L"Removed vrUPscale from SteamVR." : L"Installed vrUPscale into SteamVR. Start SteamVR to use it.")
                         : Fmt(L"That did not work (code %d).", code);
         r = code == 0 ? InstallResult::Ok : InstallResult::Failed;
     }
@@ -1227,7 +1227,7 @@ void DoInstall(bool uninstall)
     }
     SetText(IDC_INSTALLMSG, msg);
     if (r != InstallResult::Ok && r != InstallResult::ForeignDll)
-        MessageBoxW(g_wnd, msg.c_str(), L"vrupscale", MB_OK | MB_ICONWARNING);
+        MessageBoxW(g_wnd, msg.c_str(), L"vrUPscale", MB_OK | MB_ICONWARNING);
     RefreshInstall(true);
     RefreshStatus();
 }
@@ -1332,7 +1332,7 @@ void OnAutoLaunch(AutoLaunchDone *d)
         } else if (r.ok && r.registered) {
             msg = L"SteamVR starts this app from now on, and the app closes with SteamVR.";
         } else if (!r.ok) {
-            msg = (d->job.want ? L"Couldn't add vrupscale to SteamVR's startup apps: " : L"Couldn't take vrupscale off SteamVR's startup apps: ") +
+            msg = (d->job.want ? L"Couldn't add vrUPscale to SteamVR's startup apps: " : L"Couldn't take vrUPscale off SteamVR's startup apps: ") +
                   r.error + L".";
         }
         if (!msg.empty()) SetText(IDC_INSTALLMSG, msg);
@@ -1419,7 +1419,7 @@ void OnWithVrToggle(bool on)
 
 float VersionPillRight()   // where the version pill by the name ends (DrawBackground draws it)
 {
-    return 36 + ui::Measure(ui::F_BRAND, L"vrupscale") + 10 + ui::Measure(ui::F_TINY, Widen(VU_APP_VERSION)) + 16;
+    return 36 + ui::Measure(ui::F_BRAND, L"vrUPscale") + 10 + ui::Measure(ui::F_TINY, Widen(VU_APP_VERSION)) + 16;
 }
 
 // The Change log button sits by the version pill, the Update button (when there is one) after it.
@@ -1554,7 +1554,7 @@ void OnUpdateDone(app::StagedUpdate *r)
             g_updRestarting = true;
             PostMessageW(g_wnd, WM_CLOSE, 0, 0);
         } else {
-            MessageBoxW(g_wnd, (L"vrupscale " + r->version + L" is installed. Start vrupscale again to use it.").c_str(), L"vrupscale",
+            MessageBoxW(g_wnd, (L"vrUPscale " + r->version + L" is installed. Start vrUPscale again to use it.").c_str(), L"vrUPscale",
                         MB_OK | MB_ICONINFORMATION);
             g_updRestarting = true;
             PostMessageW(g_wnd, WM_CLOSE, 0, 0);
@@ -1565,7 +1565,7 @@ void OnUpdateDone(app::StagedUpdate *r)
         RefreshUpdateUi();
         MessageBoxW(g_wnd, (L"The update to " + g_upd.version + L" didn't work: " + err + L".\n\nNothing was changed. You can try again, or "
                             L"download it from the release page on GitHub.").c_str(),
-                    L"vrupscale", MB_OK | MB_ICONWARNING);
+                    L"vrUPscale", MB_OK | MB_ICONWARNING);
     }
     delete r;
 }
@@ -1609,7 +1609,7 @@ void BrowseSteamVR()
     SHGetPathFromIDListW(pidl, path);
     CoTaskMemFree(pidl);
     if (!IsSteamVRRoot(path)) {
-        MessageBoxW(g_wnd, L"That folder does not contain bin\\win64\\vrcompositor.exe.", L"vrupscale", MB_OK | MB_ICONWARNING);
+        MessageBoxW(g_wnd, L"That folder does not contain bin\\win64\\vrcompositor.exe.", L"vrUPscale", MB_OK | MB_ICONWARNING);
         return;
     }
     g_root = path;
@@ -1623,8 +1623,8 @@ void OpenPath(const std::wstring &p, bool select)
         std::wstring args = L"/select,\"" + p + L"\"";
         ShellExecuteW(g_wnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     } else if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(g_wnd, (L"There is no log yet:\n" + p + L"\n\nIt is created when SteamVR starts with vrupscale installed.").c_str(),
-                    L"vrupscale", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g_wnd, (L"There is no log yet:\n" + p + L"\n\nIt is created when SteamVR starts with vrUPscale installed.").c_str(),
+                    L"vrUPscale", MB_OK | MB_ICONINFORMATION);
     } else {
         ShellExecuteW(g_wnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
@@ -1818,7 +1818,7 @@ void DrawBackground(Surface &bg, int W, int H, float scale)
     ui::Canvas c(bg.dc, scale, 0);
     const float pw = W / scale;
     ui::DrawGround(c, pw, H / scale);
-    const float bw = c.Text(ui::F_BRAND, L"vrupscale", 36, 46, col::ink);
+    const float bw = c.Text(ui::F_BRAND, L"vrUPscale", 36, 46, col::ink);
     const std::wstring ver = Widen(VU_APP_VERSION);
     const RectF pill = { 36 + bw + 10, 30.5f, ui::Measure(ui::F_TINY, ver) + 16, 20 };
     c.StrokeRound(pill.Inflate(-1), 9, col::ink, 2);
@@ -1936,7 +1936,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
 {
     static const wchar_t *const kModeTip[3][2] = {
         { L"Temporal",
-          L"The best quality. vrupscale estimates the motion between frames itself (the game sends only colour) and keeps "
+          L"The best quality. vrUPscale estimates the motion between frames itself (the game sends only colour) and keeps "
           L"the earlier frames' samples, so the centre of your view gets finer and steadier than any single frame. Costs the "
           L"most GPU time; the Temporal card tunes it. Ctrl+F2 in VR switches modes." },
         { L"FSR 1",
@@ -1960,7 +1960,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
     };
     switch (id) {
     case IDC_UPDATE: {
-        title = g_upd.title.empty() ? L"vrupscale " + g_upd.version : g_upd.title;
+        title = g_upd.title.empty() ? L"vrUPscale " + g_upd.version : g_upd.title;
         std::wstring t = NotesForTip(g_upd.notes);
         if (g_updState == UpdFailed && !g_updError.empty()) t = L"The last try failed: " + g_updError + L".\n\n" + t;
         const std::wstring size = g_upd.zipSize ? Fmt(L" (%.1f MB)", g_upd.zipSize / 1048576.0) : std::wstring();
@@ -1970,14 +1970,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
     }
     case IDC_CHANGELOG:
         title = L"Change log";
-        return L"What changed in each version of vrupscale, newest first, in a window of its own (the same as CHANGELOG.md "
+        return L"What changed in each version of vrUPscale, newest first, in a window of its own (the same as CHANGELOG.md "
                L"next to the app)." +
                std::wstring(!g_updatedFrom.empty() ? L" The versions since " + g_updatedFrom + L", which you just updated from, are marked new."
                             : L"") +
                std::wstring(g_updState != UpdNone ? L" The available update's notes come first." : L"");
     case IDC_ENABLED:
         title = L"Upscaling on or off";
-        return L"Turns vrupscale on or off inside SteamVR, at once. Off, SteamVR shows what the game renders as it is (at "
+        return L"Turns vrUPscale on or off inside SteamVR, at once. Off, SteamVR shows what the game renders as it is (at "
                L"its lower resolution, if it renders lower). Ctrl+F1 in VR.";
     case IDC_MODE:
         if (part >= 0 && part < 3) {
@@ -1987,7 +1987,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
         title = L"Mode";
         return L"How the game's frames are upscaled: Temporal, FSR 1 or Bilinear. Ctrl+F2 in VR switches.";
     case IDC_SCALE: {
-        std::wstring tail = L"\n\nChanging the preset rebuilds vrupscale's textures (a brief hitch). Ctrl+F5 in VR picks the next one.";
+        std::wstring tail = L"\n\nChanging the preset rebuilds vrUPscale's textures (a brief hitch). Ctrl+F5 in VR picks the next one.";
         if (part >= 0 && part < kVuScaleCount) {
             title = kScaleTip[part][0];
             return std::wstring(kScaleTip[part][1]) + tail;
@@ -1996,7 +1996,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
         return L"How much larger the output is than what the game renders, per axis, after DLSS's presets.\n\nSet the resolution "
                L"you want to see in SteamVR as usual (VRChat's per-application video setting, or the global one). While VRChat "
                L"runs and this app is open, the app lowers SteamVR's global resolution to the preset's share, so VRChat renders "
-               L"that share and vrupscale upscales it back to your resolution. Your global value is put back when VRChat or "
+               L"that share and vrUPscale upscales it back to your resolution. Your global value is put back when VRChat or "
                L"the app closes." + tail;
     }
     case IDC_SHARP:
@@ -2013,7 +2013,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"mode, with Sharpness off, or when the Temporal area is all.";
     case IDC_TINT:
         title = L"Debug tint";
-        return L"Tints everything vrupscale processes: magenta where it upscales, and in Temporal and FSR 1 mode blue on "
+        return L"Tints everything vrUPscale processes: magenta where it upscales, and in Temporal and FSR 1 mode blue on "
                L"the edges outside the area, which get the fast spatial upscale. Use it to check that only the world is upscaled, not SteamVR's menus or "
                L"overlays (untick those in the Textures list). Ctrl+F3 in VR.";
     case IDC_HOTKEYS:
@@ -2051,7 +2051,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"gain there. Default 0.80. Temporal mode only.";
     case IDC_TOL:
         title = L"Motion tolerance";
-        return L"How wrong the motion may look before history is dropped. vrupscale moves the previous frame by the motion "
+        return L"How wrong the motion may look before history is dropped. vrUPscale moves the previous frame by the motion "
                L"it found and compares it with this one.\n\nHigher: history survives doubtful motion (more ghosting). Lower: "
                L"history is dropped sooner (shimmer comes back). Default 0.50. Temporal mode only.";
     case IDC_TPRESET: {
@@ -2076,7 +2076,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"Greyed out in Bilinear mode, or when the Temporal area is all (there are no edges). Default off. Ctrl+F7 in VR.";
     case IDC_OFLOW:
         title = L"FSR 3 optical flow";
-        return L"Estimates the motion between frames with AMD FSR 3's optical flow instead of vrupscale's own. It may hold "
+        return L"Estimates the motion between frames with AMD FSR 3's optical flow instead of vrUPscale's own. It may hold "
                L"up better in fast head turns, but the gain is small for the GPU time it costs. Switching it restarts the "
                L"history. Temporal mode only. Default off. Ctrl+F10 in VR.";
     case IDC_DWARP:
@@ -2096,7 +2096,7 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"Bigscreen's eye tracking client with its VRCFT output on. Greyed out in Bilinear mode.";
     case IDC_GAZESHOW:
         title = L"Show gaze";
-        return L"Draws a green ring in VR where vrupscale thinks you look. Use it to check the calibration: the ring should "
+        return L"Draws a green ring in VR where vrUPscale thinks you look. Use it to check the calibration: the ring should "
                L"sit on whatever you look at. Greyed out in Bilinear mode.";
     case IDC_CALIBRATE:
         title = L"Calibrate";
@@ -2123,19 +2123,19 @@ std::wstring TipText(int id, int part, std::wstring &title)
         return L"Opens the folder with vrupscale.ini. Settings are saved there as you change them, and apply live.";
     case IDC_BROWSE:
         title = L"Choose folder…";
-        return L"Sets SteamVR's folder by hand, for when vrupscale doesn't find it: the folder with "
-               L"bin\\win64\\vrcompositor.exe in it. Install and Uninstall work on that folder, and vrupscale remembers it.";
+        return L"Sets SteamVR's folder by hand, for when vrUPscale doesn't find it: the folder with "
+               L"bin\\win64\\vrcompositor.exe in it. Install and Uninstall work on that folder, and vrUPscale remembers it.";
     case IDC_OPENLOG:
         title = L"Open log";
         return L"Opens vrupscale.log, where the upscaler writes what it does in SteamVR: the textures it found, the settings "
                L"it uses and any problems. Useful when something goes wrong.";
     case IDC_INSTALL:
         title = L"Install / Update";
-        return L"Puts vrupscale (its dxgi.dll) into SteamVR's bin\\win64 folder, or updates it there. SteamVR must be "
+        return L"Puts vrUPscale (its dxgi.dll) into SteamVR's bin\\win64 folder, or updates it there. SteamVR must be "
                L"closed. If another tool's dxgi.dll is there, Install asks first, then sets it aside; Uninstall puts it back.";
     case IDC_UNINSTALL:
         title = L"Uninstall";
-        return L"Removes vrupscale from SteamVR after you confirm, and puts back another tool's dxgi.dll if Install set one "
+        return L"Removes vrUPscale from SteamVR after you confirm, and puts back another tool's dxgi.dll if Install set one "
                L"aside. Start with SteamVR goes off too, and your settings are kept. SteamVR must be closed.";
     case IDC_TICKALL:
         title = L"Tick all";
@@ -2389,7 +2389,7 @@ void VrShowError(const std::wstring &e)
 {
     if (e.empty() || e == g_vrError) return;
     g_vrError = e;
-    SetText(IDC_INSTALLMSG, L"vrupscale's page couldn't go into SteamVR's dashboard: " + e + L".");
+    SetText(IDC_INSTALLMSG, L"vrUPscale's page couldn't go into SteamVR's dashboard: " + e + L".");
 }
 
 // Draws the whole page for the dashboard and sends it.
@@ -2761,7 +2761,7 @@ void OnButton(int id)
     case IDC_UPDATE: StartUpdate(); break;
     case IDC_CHANGELOG: OpenChangeLog(); break;
     case IDC_UNINSTALL:
-        if (MessageBoxW(g_wnd, L"Remove vrupscale from SteamVR? Your settings are kept.", L"vrupscale", MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
+        if (MessageBoxW(g_wnd, L"Remove vrUPscale from SteamVR? Your settings are kept.", L"vrUPscale", MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
             DoInstall(true);
         break;
     case IDC_BROWSE: BrowseSteamVR(); break;
@@ -3439,7 +3439,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     const int ww = r.right - r.left, wh = std::min((int)(r.bottom - r.top), (int)(wa.bottom - wa.top));
     const int x = wa.left + std::max(0, (int)(wa.right - wa.left - ww) / 2), y = wa.top + std::max(0, (int)(wa.bottom - wa.top - wh) / 2);
-    std::wstring title = L"vrupscale " + Widen(VU_APP_VERSION);
+    std::wstring title = L"vrUPscale " + Widen(VU_APP_VERSION);
     HWND w = CreateWindowExW(0, L"vrupscale.app", title.c_str(), style, x, y, ww, wh, nullptr, nullptr, inst, nullptr);
     if (!w) return 1;
     // Windows 11: a title bar in the page's grey, so the window reads as one piece (ignored elsewhere)

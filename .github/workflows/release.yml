@@ -57,5 +57,5 @@ jobs:
         run: |
           python3 tools/release_notes.py "$VER" > notes.md
           sha256sum "build/vrupscale-$VER.zip" build/pkg/vrupscale-$VER/vrupscale.exe build/pkg/vrupscale-$VER/payload/dxgi.dll
-          gh release create "v$VER" --target "$GITHUB_SHA" --title "vrupscale $VER" --notes-file notes.md \
+          gh release create "v$VER" --target "$GITHUB_SHA" --title "vrUPscale $VER" --notes-file notes.md \
             "build/vrupscale-$VER.zip"

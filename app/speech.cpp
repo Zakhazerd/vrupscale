@@ -970,7 +970,7 @@ struct Worker {
         if (!bar) {
             if (barRefused && GetTickCount() - barRefused < 5000) return true;
             Handle h = 0;
-            const int e = ((PFN_OvCreate)ov[kOvCreate])(kBarKey, "vrupscale captions", &h);
+            const int e = ((PFN_OvCreate)ov[kOvCreate])(kBarKey, "vrUPscale captions", &h);
             if (e != 0 || !h) {
                 const char *n = ((PFN_OvErrName)ov[kOvErrName])(e);
                 LogLine(L"bar: SteamVR refused it (%ls)", n ? Widen(n).c_str() : L"?");

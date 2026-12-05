@@ -195,7 +195,7 @@ void Init(HMODULE self, bool dynamicLoad, bool realCompositor)
     vu::LogOpen(vu::g_logPath);
     char exe[MAX_PATH];
     WideCharToMultiByte(CP_UTF8, 0, ExeName().c_str(), -1, exe, sizeof(exe), nullptr, nullptr);
-    LOGI("==== vrupscale %s in %s (pid %lu, %s load) ====", VU_VERSION_STR, exe, GetCurrentProcessId(),
+    LOGI("==== vrUPscale %s in %s (pid %lu, %s load) ====", VU_VERSION_STR, exe, GetCurrentProcessId(),
          dynamicLoad ? "dynamic" : "static");
     LOGI("config: settings file %ls%s", vu::g_iniPath.c_str(), iniFound ? "" : " (missing: defaults)");
     vu::PrintConfig(vu::g_cfg);
