@@ -78,9 +78,9 @@ VuSettings DefaultSettings()
     s.sharpness = 1.0f;
     s.tint = 0;
     s.hotkeys = 1;
-    s.maxWeight = 1.0f;
+    s.maxWeight = 1.0f;     // History strength, Moving objects and Motion tolerance: the Quality preset (main.cpp)
     s.localTrust = 0.8f;
-    s.residualTol = 0.3f;
+    s.residualTol = 0.5f;
     s.fastHistory = 1;   // Sharp history off
     s.bilinearEdges = 0;
     s.fsrFlow = 0;   // FSR 3 optical flow off

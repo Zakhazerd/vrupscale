@@ -98,7 +98,7 @@ struct Config {
     // [temporal]
     float maxWeight = 1.0f;          // history weight cap (current sample = 1); more = steadier but softer
     float clipGamma = 1.25f;         // variance-clip box size in standard deviations
-    float residualTol = 0.3f;        // contrast-normalised flow residual at which history is dropped
+    float residualTol = 0.5f;        // contrast-normalised flow residual at which history is dropped (the app's Quality)
     float sampleSigma = 0.35f;       // input-pixel radius over which a new sample counts as "direct"
     float minNewWeight = 0.05f;      // floor on the current frame's contribution
     float lkEps = 0.001f;            // Lucas-Kanade regulariser (flat areas -> no motion)

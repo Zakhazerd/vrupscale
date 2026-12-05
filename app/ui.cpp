@@ -676,11 +676,32 @@ int SliderPosAt(const Widget &w, float x)
     return w.lo + (int)lroundf(u * (w.hi - w.lo));
 }
 
+// Each item's width: equal; or with fit, its text's width plus an equal share of what is left (equal
+// again if the texts don't fit).
+static void SegmentWidths(const Widget &w, std::vector<float> &iw)
+{
+    const int n = (int)w.items.size();
+    iw.assign(n, n ? w.r.w / n : 0);
+    if (!w.fit || n == 0) return;
+    std::vector<float> tw(n);
+    float total = 0;
+    for (int i = 0; i < n; ++i) total += (tw[i] = Measure(F_BUTTON, w.items[i]));
+    if (total + n * 14 > w.r.w) return;   // (14: the pill's inset and the text's margin in it, DrawWidget)
+    for (int i = 0; i < n; ++i) iw[i] = tw[i] + (w.r.w - total) / n;
+}
+
 int SegmentAt(const Widget &w, float x)
 {
     const int n = (int)w.items.size();
     if (n == 0) return 0;
-    return std::max(0, std::min(n - 1, (int)((x - w.r.x) / (w.r.w / n))));
+    std::vector<float> iw;
+    SegmentWidths(w, iw);
+    float r = w.r.x;
+    for (int i = 0; i < n; ++i) {
+        r += iw[i];
+        if (x < r) return i;
+    }
+    return n - 1;
 }
 
 RectF SwitchRect(const Widget &w) { return { w.r.x, w.r.cy() - 12, 44, 24 }; }
@@ -762,9 +783,12 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
         const RectF r = w.r;
         c.FillRound(r, r.h / 2, col::control);
         const int n = (int)w.items.size();
-        const float iw = r.w / std::max(1, n);
+        std::vector<float> iw;
+        SegmentWidths(w, iw);
+        float x = r.x;
         for (int i = 0; i < n; ++i) {
-            const RectF s = { r.x + i * iw + 3, r.y + 3, iw - 6, r.h - 6 };
+            const RectF s = { x + 3, r.y + 3, iw[i] - 6, r.h - 6 };
+            x += iw[i];
             if (i == w.sel) {
                 c.FillRound(s, s.h / 2, w.enabled ? col::blue : Mix(col::control, col::blue, 0.35f));
                 c.StrokeRound(s.Inflate(-1), s.h / 2 - 1, col::ink, 2, a);

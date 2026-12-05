@@ -42,7 +42,7 @@ enum : int {
     IDC_DEFAULTS, IDC_SAVED, IDC_OPENLOG, IDC_OPENFOLDER, IDC_STATUS, IDC_DETAIL, IDC_TEXLIST, IDC_TEXHINT, IDC_EVENTS,
     IDC_TICKALL, IDC_SHARPHIST, IDC_BILEDGES, IDC_GAMERES, IDC_GAZEFOLLOW, IDC_GAZESHOW, IDC_CALIBRATE, IDC_CALCLEAR,
     IDC_GAZESTATUS, IDC_CALSTATUS, IDC_UPDATE, IDC_CHANGELOG, IDC_WITHVR, IDC_SHARPAREA, IDC_SHARPAREAVAL, IDC_FXAA,
-    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW, IDC_SPEECH, IDC_DWARP,
+    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW, IDC_SPEECH, IDC_DWARP, IDC_TPRESET, IDC_TPRESETHINT,
 };
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_SAVE, TIMER_PUSH, TIMER_INSTALL, TIMER_REPLAN, TIMER_TIP, TIMER_VR };
 const UINT WM_APP_SYNCLIST = WM_APP + 1, WM_APP_GAMERES = WM_APP + 2, WM_APP_PROJ = WM_APP + 3, WM_APP_UPDCHECK = WM_APP + 4,
@@ -60,6 +60,23 @@ int32_t g_sentSeq = 0;
 DWORD g_lastEdit = 0;
 bool g_pushPending = false;
 bool g_pushOnConnect = false;   // settings were adjusted on loading: send them once SteamVR is there
+
+// The Temporal card's presets: History strength, Moving objects and Motion tolerance set together.
+// Quality is the best the measurements found (CLAUDE.md, "The owner's settings, measured") and the defaults;
+// Anti-shimmer has all three at the sliders' maximum; Balanced lies between them, Motion tolerance by
+// ratio (the highest that still drops history where the motion is wrong). Custom shows the three
+// sliders. The choice is [app] temporalPreset; the upscaler sees only the three values.
+struct TemporalPreset {
+    const wchar_t *name, *key;
+    float maxWeight, localTrust, residualTol;
+};
+const TemporalPreset kTPreset[3] = {
+    { L"Quality", L"quality", 1.00f, 0.80f, 0.50f },
+    { L"Balanced", L"balanced", 1.50f, 0.90f, 1.20f },
+    { L"Anti-shimmer", L"antiShimmer", 2.00f, 1.00f, 3.00f },
+};
+constexpr int kTPresetCustom = 3;
+int g_tpreset = 0;   // the preset shown (kTPresetCustom: the sliders)
 
 // VRChat's resolution: the resolution SteamVR gives VRChat (its global value x VRChat's own
 // per-application one) is what the user wants to see. While VRChat runs in SteamVR and this app is
@@ -144,15 +161,15 @@ DWORD g_lastInstallCheck = 0;
 
 // ---- layout (logical pixels) ------------------------------------------------------------------
 
-constexpr float kW = 1120, kH = 930;   // the page
+constexpr float kW = 1120, kH = 966;   // the page
 constexpr float kColW = 348;
 const RectF kCardUp = { 24, 214, kColW, 444 };
-const RectF kCardEye = { 24, 672, kColW, 240 };
-const RectF kCardTemp = { 386, 214, kColW, 362 };
-const RectF kCardVR = { 386, 590, kColW, 322 };   // SteamVR, and the settings file
+const RectF kCardEye = { 24, 672, kColW, 276 };
+const RectF kCardTemp = { 386, 214, kColW, 398 };
+const RectF kCardVR = { 386, 626, kColW, 322 };   // SteamVR, and the settings file
 const RectF kCardTex = { 748, 214, kColW, 262 };
-const RectF kCardEv = { 748, 490, kColW, 216 };
-const RectF kCardTr = { 748, 720, kColW, 192 };   // Translation, and captions for speech
+const RectF kCardEv = { 748, 490, kColW, 252 };
+const RectF kCardTr = { 748, 756, kColW, 192 };   // Translation, and captions for speech
 const RectF kList = { kCardTex.x + 14, kCardTex.y + 52, kColW - 28, 160 };
 const RectF kLog = { kCardEv.x + 14, kCardEv.y + 52, kColW - 28, kCardEv.h - 66 };
 constexpr float kRowH = 40, kLogLineH = 15;
@@ -344,9 +361,53 @@ void UpdateGazeUi()
     Enable(IDC_CALCLEAR, calibrated);
 }
 
+// The preset whose three values the settings have, or kTPresetCustom.
+int TPresetOf(const VuSettings &s)
+{
+    auto feq = [](float x, float y) { return fabsf(x - y) < 0.004f; };
+    for (int i = 0; i < kTPresetCustom; ++i)
+        if (feq(s.maxWeight, kTPreset[i].maxWeight) && feq(s.localTrust, kTPreset[i].localTrust) &&
+            feq(s.residualTol, kTPreset[i].residualTol))
+            return i;
+    return kTPresetCustom;
+}
+
+// At start: Custom if that was chosen, else the preset the values are (a hand edit can leave them
+// none: Custom then too). Without [app] temporalPreset (before 0.7.0) the values decide alone.
+void LoadTPreset()
+{
+    const std::wstring k = ReadAppString(L"temporalPreset");
+    g_tpreset = _wcsicmp(k.c_str(), L"custom") == 0 ? kTPresetCustom : TPresetOf(g_s);
+}
+
+void SetTPreset(int p)   // the choice, saved
+{
+    g_tpreset = p;
+    WriteAppString(L"temporalPreset", p == kTPresetCustom ? L"custom" : kTPreset[p].key);
+}
+
+std::wstring TPresetValues(int p)
+{
+    return Fmt(L"History strength %.2f · Moving objects %.2f · Motion tolerance %.2f", kTPreset[p].maxWeight,
+               kTPreset[p].localTrust, kTPreset[p].residualTol);
+}
+
+// What a preset does, under the presets and in its tip.
+const wchar_t *TPresetSays(int p)
+{
+    static const wchar_t *const says[kTPresetCustom] = {
+        L"The sharpest picture, with the least ghosting. Some shimmer stays.",
+        L"Steadier and a little softer than Quality, with a little more ghosting on things that move.",
+        L"The steadiest picture, with every setting at its maximum. Softer, and things that move can ghost and smear.",
+    };
+    return p >= 0 && p < kTPresetCustom ? says[p] : L"";
+}
+
 void ModelToUi()
 {
     g_ui = true;
+    // a preset follows the values (changed in the file, or Restore defaults); Custom stays until another is picked
+    if (g_tpreset != kTPresetCustom) g_tpreset = TPresetOf(g_s);
     SetCheck(IDC_ENABLED, g_s.enabled != 0);
     SetSel(IDC_MODE, g_s.mode);
     SetSel(IDC_SCALE, VuScalePreset(g_s.upscaleFactor));
@@ -369,8 +430,20 @@ void ModelToUi()
     SetCheck(IDC_TRANSLATE, g_s.translate != 0);
     SetCheck(IDC_SPEECH, g_speechOn);
     const bool temporal = g_s.mode == kVuModeTemporal;
-    for (int id : { IDC_HIST, IDC_MOVING, IDC_TOL, IDC_SHARPHIST, IDC_OFLOW, IDC_DWARP }) Enable(id, temporal);
+    for (int id : { IDC_TPRESET, IDC_HIST, IDC_MOVING, IDC_TOL, IDC_SHARPHIST, IDC_OFLOW, IDC_DWARP }) Enable(id, temporal);
     Enable(IDC_AREA, g_s.mode != kVuModeBilinear);
+    {   // the presets, or with Custom the three sliders
+        SetSel(IDC_TPRESET, g_tpreset);
+        const bool custom = g_tpreset == kTPresetCustom;
+        for (int id : { IDC_HIST, IDC_MOVING, IDC_TOL })
+            if (ui::Widget *w = W(id))
+                if (w->visible != custom) {
+                    w->visible = custom;
+                    if (!custom && g_in.focus == id) g_in.focus = IDC_TPRESET;
+                    Invalidate();
+                }
+        SetText(IDC_TPRESETHINT, custom ? std::wstring() : std::wstring(TPresetSays(g_tpreset)) + L"\n" + TPresetValues(g_tpreset));
+    }
     {
         const wchar_t *what = temporal ? L"temporal detail" : L"FSR 1", *rest = g_s.bilinearEdges ? L"a bilinear upscale" : L"a fast spatial upscale";
         SetText(IDC_AREAHINT, g_s.mode == kVuModeBilinear ? std::wstring(L"Used in Temporal and FSR 1 mode.")
@@ -1624,22 +1697,31 @@ void CreateControls()
     AddWidget(IDC_HOTKEYS, Kind::Toggle, { U.x + 20, U.y + 402, U.w - 40, 26 }, L"Shortcuts in VR", ui::BtnOutline,
               L"Ctrl+F1 to F12");
     AddSlider(IDC_AREA, { T.x + 20, T.y + 50, T.w - 40, 30 }, L"Temporal area", 30, 100, 128);
-    AddSlider(IDC_HIST, { T.x + 20, T.y + 122, T.w - 40, 30 }, L"History strength", 10, 200, 128);
-    AddSlider(IDC_MOVING, { T.x + 20, T.y + 156, T.w - 40, 30 }, L"Moving objects", 0, 100, 128);
-    AddSlider(IDC_TOL, { T.x + 20, T.y + 190, T.w - 40, 30 }, L"Motion tolerance", 30, 300, 128);
-    AddWidget(IDC_SHARPHIST, Kind::Toggle, { T.x + 20, T.y + 228, T.w - 40, 26 }, L"Sharp history", ui::BtnOutline,
+    {
+        ui::Widget w;   // the presets (kTPreset); Custom shows the three sliders under them instead of the preset's text
+        w.id = IDC_TPRESET;
+        w.kind = Kind::Segment;
+        w.r = { T.x + 20, T.y + 122, T.w - 40, 30 };
+        w.items = { kTPreset[0].name, kTPreset[1].name, kTPreset[2].name, L"Custom" };
+        w.fit = true;
+        g_w.push_back(w);
+    }
+    AddSlider(IDC_HIST, { T.x + 20, T.y + 158, T.w - 40, 30 }, L"History strength", 10, 200, 128);
+    AddSlider(IDC_MOVING, { T.x + 20, T.y + 192, T.w - 40, 30 }, L"Moving objects", 0, 100, 128);
+    AddSlider(IDC_TOL, { T.x + 20, T.y + 226, T.w - 40, 30 }, L"Motion tolerance", 30, 300, 128);
+    AddWidget(IDC_SHARPHIST, Kind::Toggle, { T.x + 20, T.y + 264, T.w - 40, 26 }, L"Sharp history", ui::BtnOutline,
               L"slightly finer, more GPU");
-    AddWidget(IDC_BILEDGES, Kind::Toggle, { T.x + 20, T.y + 258, T.w - 40, 26 }, L"Bilinear edges", ui::BtnOutline,
+    AddWidget(IDC_BILEDGES, Kind::Toggle, { T.x + 20, T.y + 294, T.w - 40, 26 }, L"Bilinear edges", ui::BtnOutline,
               L"cheaper, softer");
-    AddWidget(IDC_OFLOW, Kind::Toggle, { T.x + 20, T.y + 288, T.w - 40, 26 }, L"FSR 3 optical flow", ui::BtnOutline,
+    AddWidget(IDC_OFLOW, Kind::Toggle, { T.x + 20, T.y + 324, T.w - 40, 26 }, L"FSR 3 optical flow", ui::BtnOutline,
               L"more GPU");
-    AddWidget(IDC_DWARP, Kind::Toggle, { T.x + 20, T.y + 318, T.w - 40, 26 }, L"Depth warp", ui::BtnOutline,
+    AddWidget(IDC_DWARP, Kind::Toggle, { T.x + 20, T.y + 354, T.w - 40, 26 }, L"Depth warp", ui::BtnOutline,
               L"steadier leaning, more GPU");
     const RectF Y = kCardEye;
     AddWidget(IDC_GAZEFOLLOW, Kind::Toggle, { Y.r() - 64, Y.y + 15, 44, 26 }, L"");
-    AddWidget(IDC_GAZESHOW, Kind::Toggle, { Y.x + 20, Y.y + 100, Y.w - 40, 26 }, L"Show gaze", ui::BtnOutline, L"a green ring in VR");
-    AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 138, 112, 32 }, L"Calibrate", ui::BtnPrimary);
-    AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 138, 150, 32 }, L"Clear calibration");
+    AddWidget(IDC_GAZESHOW, Kind::Toggle, { Y.x + 20, Y.y + 108, Y.w - 40, 26 }, L"Show gaze", ui::BtnOutline, L"a green ring in VR");
+    AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 146, 112, 32 }, L"Calibrate", ui::BtnPrimary);
+    AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 146, 150, 32 }, L"Clear calibration");
     AddWidget(IDC_WITHVR, Kind::Toggle, { V.x + 20, V.y + 230, V.w - 40, 26 }, L"Start with SteamVR", ui::BtnOutline,
               L"and close with it");
     AddWidget(IDC_DEFAULTS, Kind::Button, { V.x + 20, V.y + 270, 150, 32 }, L"Restore defaults");
@@ -1971,7 +2053,17 @@ std::wstring TipText(int id, int part, std::wstring &title)
         title = L"Motion tolerance";
         return L"How wrong the motion may look before history is dropped. vrupscale moves the previous frame by the motion "
                L"it found and compares it with this one.\n\nHigher: history survives doubtful motion (more ghosting). Lower: "
-               L"history is dropped sooner (shimmer comes back). Default 0.30. Temporal mode only.";
+               L"history is dropped sooner (shimmer comes back). Default 0.50. Temporal mode only.";
+    case IDC_TPRESET: {
+        const std::wstring tail = L" The presets set these three together, and Custom shows them as sliders. Temporal mode only.";
+        if (part >= 0 && part < kTPresetCustom) {
+            title = part == 0 ? std::wstring(L"Quality, the default") : std::wstring(kTPreset[part].name);
+            return std::wstring(TPresetSays(part)) + L"\n\n" + TPresetValues(part) + (part == 2 ? L", the most each allows." : L".") + tail;
+        }
+        title = L"Custom";
+        return L"Shows History strength, Moving objects and Motion tolerance as sliders, starting from the values you had, "
+               L"so you can set each yourself. Mouse over a slider to see what it does. Temporal mode only.";
+    }
     case IDC_SHARPHIST:
         title = L"Sharp history";
         return L"Resamples the history with a Lanczos-3 filter instead of Catmull-Rom. The history is resampled every frame, "
@@ -2221,12 +2313,14 @@ void DrawPage(ui::Canvas &c, const PageView &v)
     const RectF Y = kCardEye;
     const ui::Widget *gf = W(IDC_GAZEFOLLOW);
     c.Text(ui::F_SMALL, L"Follow gaze", gf->r.x - 10, ui::Mid(ui::F_SMALL, gf->r.cy()), col::inkSoft, 2);
-    c.Wrap(ui::F_SMALL, TextOf(IDC_GAZESTATUS), { Y.x + 20, Y.y + 52, Y.w - 40, 34 }, 17, col::inkSoft, 2);
-    c.Wrap(ui::F_SMALL, TextOf(IDC_CALSTATUS), { Y.x + 20, Y.y + 182, Y.w - 40, 34 }, 17, col::inkSoft, 2);
+    c.Wrap(ui::F_SMALL, TextOf(IDC_GAZESTATUS), { Y.x + 20, Y.y + 52, Y.w - 40, 51 }, 17, col::inkSoft, 3);
+    c.Wrap(ui::F_SMALL, TextOf(IDC_CALSTATUS), { Y.x + 20, Y.y + 190, Y.w - 40, 51 }, 17, col::inkSoft, 3);
 
     // Temporal
     const RectF T = kCardTemp;
     c.Wrap(ui::F_SMALL, TextOf(IDC_AREAHINT), { T.x + 20, T.y + 84, T.w - 40, 34 }, 17, col::inkSoft, 2);
+    if (g_tpreset != kTPresetCustom)   // the preset's text where Custom has the sliders
+        c.Wrap(ui::F_SMALL, TextOf(IDC_TPRESETHINT), { T.x + 22, T.y + 160, T.w - 44, 85 }, 17, col::inkSoft, 5);
 
     // SteamVR
     const RectF V = kCardVR;
@@ -2288,7 +2382,7 @@ void Paint(HDC target)
 
 // ---- the page in SteamVR's dashboard (vroverlay.h) -------------------------------------------------
 
-constexpr UINT kVrDpi = 96;   // 1120 x 930: under the size vrupscale's DLL takes for an eye texture
+constexpr UINT kVrDpi = 96;   // 1120 x 966: under the size vrupscale's DLL takes for an eye texture
 std::wstring g_vrError;       // the last trouble shown
 
 void VrShowError(const std::wstring &e)
@@ -2553,10 +2647,27 @@ void OnScale(int preset)
     Changed(true);
 }
 
+// A Temporal preset: its three values, sent at once. Custom keeps the values and shows the sliders.
+void OnTPreset(int p)
+{
+    if (p < 0 || p > kTPresetCustom || p == g_tpreset) return;
+    SetTPreset(p);
+    if (p != kTPresetCustom) {
+        g_s.maxWeight = kTPreset[p].maxWeight;
+        g_s.localTrust = kTPreset[p].localTrust;
+        g_s.residualTol = kTPreset[p].residualTol;
+        ModelToUi();
+        Changed(true);
+    } else {
+        ModelToUi();
+    }
+}
+
 void OnSegment(int id, int part)
 {
     if (id == IDC_MODE) OnMode(part);
     else if (id == IDC_SCALE) OnScale(part);
+    else if (id == IDC_TPRESET) OnTPreset(part);
 }
 
 // Arrow keys on a segment control: one step, no wrapping. The scaling presets step from a
@@ -2624,6 +2735,7 @@ void OnButton(int id)
         memcpy(d.gazeOffset, g_s.gazeOffset, sizeof(d.gazeOffset));   // and what was measured: the calibration
         memcpy(d.eyeProj, g_s.eyeProj, sizeof(d.eyeProj));            // and SteamVR's projection
         g_s = d;
+        SetTPreset(TPresetOf(g_s));   // Quality (from Custom too)
         if (g_speechOn) SetSpeech(false);
         ModelToUi();
         Changed(true);
@@ -3303,6 +3415,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         g_lastEdit = GetTickCount();
         g_pushOnConnect = true;
     }
+    LoadTPreset();
     if (IsSteamVRRoot(steamvr)) WriteAppString(L"steamvrPath", steamvr);
     g_dpi = SystemDpi();
     ui::Startup(inst);

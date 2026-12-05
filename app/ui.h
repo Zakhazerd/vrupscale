@@ -135,6 +135,7 @@ struct Widget {
     std::wstring value;   // slider: value text
     std::vector<std::wstring> items;   // segment
     int sel = 0;
+    bool fit = false;     // segment: each item as wide as its text, plus an equal share of the rest
 };
 
 struct Interact {
