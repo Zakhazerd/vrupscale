@@ -1714,7 +1714,7 @@ void CreateControls()
     AddWidget(IDC_BILEDGES, Kind::Toggle, { T.x + 20, T.y + 294, T.w - 40, 26 }, L"Bilinear edges", ui::BtnOutline,
               L"cheaper, softer");
     AddWidget(IDC_OFLOW, Kind::Toggle, { T.x + 20, T.y + 324, T.w - 40, 26 }, L"FSR 3 optical flow", ui::BtnOutline,
-              L"more GPU");
+              L"small gain, costly");
     AddWidget(IDC_DWARP, Kind::Toggle, { T.x + 20, T.y + 354, T.w - 40, 26 }, L"Depth warp", ui::BtnOutline,
               L"steadier leaning, more GPU");
     const RectF Y = kCardEye;
@@ -2077,8 +2077,8 @@ std::wstring TipText(int id, int part, std::wstring &title)
     case IDC_OFLOW:
         title = L"FSR 3 optical flow";
         return L"Estimates the motion between frames with AMD FSR 3's optical flow instead of vrupscale's own. It may hold "
-               L"up better in fast head turns, and costs more GPU time. Switching it restarts the history. Temporal mode only. "
-               L"Default off. Ctrl+F10 in VR.";
+               L"up better in fast head turns, but the gain is small for the GPU time it costs. Switching it restarts the "
+               L"history. Temporal mode only. Default off. Ctrl+F10 in VR.";
     case IDC_DWARP:
         title = L"Depth warp";
         return L"Between the game's frames SteamVR shows the last frame again, turned to where your head now points. Depth "
