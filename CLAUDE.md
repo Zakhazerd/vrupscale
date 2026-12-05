@@ -1,6 +1,6 @@
-# vrupscale: notes for Claude
+# vrUPscale: notes for Claude
 
-vrupscale upscales VR eye images inside SteamVR's compositor. It has two parts:
+vrUPscale upscales VR eye images inside SteamVR's compositor. It has two parts:
 - **`dxgi.dll`:** a proxy DLL that sits next to `vrcompositor.exe` in `SteamVR\bin\win64`. It hooks D3D11 and replaces each eye texture the compositor samples with an upscaled "proxy". There are three modes: Temporal (TAAU with motion estimated from colour alone; the game supplies no motion vectors), FSR 1 and bilinear.
 - **`vrupscale.exe`:** the control app. It installs the DLL, changes settings live over shared memory, sets VRChat's SteamVR resolution and updates itself from GitHub releases. It also translates text in view (see "Open: Translation"), from pictures the DLL hands it, and captions what people say in VRChat (see "Open: speech captions").
 
@@ -25,7 +25,7 @@ The `u1` variant in `tools/ab/run.sh` is the owner's setup of October (1× on 45
 - **Don't bring back:**
   - Frame generation. It was built and it ran, but the owner rejected it: its picture had far stronger artifacts than early frame-generation products leave (reason given 2026-12-02). The depth warp (`[temporal] depthWarp`, see "Open: depth warp") is a kind of it that the owner asked for the same day: an experiment, off by default, with a switch in the app.
   - Patching SteamVR's own shaders or compositor internals beyond the D3D11 hooks we have. That was ruled out. Reading is allowed: on 2026-12-02 the owner allowed reading the constant buffers the compositor's distortion draw binds (each frame's render pose, and the pose the compositor warps to), with the D3D11 hooks that takes. Nothing may write into SteamVR's buffers, shaders or state.
-  - Anything loaded into VRChat's process. EAC protects it; vrupscale only ever touches `vrcompositor.exe`.
+  - Anything loaded into VRChat's process. EAC protects it; vrUPscale only ever touches `vrcompositor.exe`.
 - **Licences.** Ported code keeps its licence: `third_party/ffx/LICENSE*.txt`, shipped in `LICENSES/` by `tools/package.sh`. Most of AMD's FidelityFX SDK 2.x is under a binary-only licence. Its `Kits/FidelityFX/docs/license.md` lists the files that are MIT, so check that list before porting anything else from it.
 - **Translation's network use.** The owner chose DeepL, with a key of their own (2026-11-18). The recognised texts go there and nothing else goes anywhere: no pictures, no other service, no telemetry. Ask the owner before adding a provider or sending anything more. Never put a real key in a test, a log or a commit; tests use `test/fake_deepl.py` on 127.0.0.1. Speech captions (the owner's choice of 2026-12-01) send the sentences heard to DeepL the same way; the sound itself stays on the PC, with NVIDIA's speech runtime run locally and reachable from this PC only. The app downloads none of that runtime or its models: ask before it does.
 - **Working with the owner.** No flattery. Don't ask them for what you can work out or look up. Report when something is done rather than sending progress updates. Give a plain account of what was measured and what wasn't.
@@ -43,6 +43,7 @@ These rules are for the README, the change log, tooltips and other text in the a
 7. Start a sentence with its subject, not a back-reference. Not "Started this way, the app has no window."
 8. Version history goes in the change log, not the README.
 9. A short plain reason beats full precision when the detail doesn't change what the user does: "100% due to a very obvious gap in sharpening".
+10. The product's name is written vrUPscale (since 2026-12-04): on the page, in tips, message boxes, the log's own sentences, SteamVR's labels, version information and the docs. What code or Windows looks things up by keeps `vrupscale`: file names (`vrupscale.exe`, `.ini`, `.log`, the release zip), paths and folders, the repository's URL, SteamVR's app and overlay keys, window classes, mutexes and channel names, the fonts' face name, user agents, and the DLL's ProductName (the app, and the updater of every installed copy, takes a `dxgi.dll` for ours by that exact string). Code comments weren't renamed.
 
 Check a draft against these before handing it over. In the owner's own drafts, fix the typos but keep their wording.
 
@@ -97,7 +98,7 @@ sh tools/shaders.sh           # after shader edits (runs Microsoft's compiler un
 
 | Script | What it does |
 |---|---|
-| `selftest.sh <dll> <dir> [deferred]` | The full self-test, the same as the release's `selftest\selftest.cmd`: 232 checks drawing directly, 234 with `deferred` (command lists, like SteamVR). Expect `0 failed`. Its performance section gives real GPU times only on Windows. `VRUPSCALE_TEST_ONLY=capture` (or `gaze`, `switch`, …) in the environment runs one test. The performance section alone (`VRUPSCALE_TEST_PERF_ONLY=1`) takes `VRUPSCALE_TEST_PERF_TEXTURES=3` (an eye's last three frames bound at every eye draw, a new frame in the next texture each time, as SteamVR binds them) and `VRUPSCALE_TEST_PERF_CB=map\|hidden` (SteamVR's buffers at the eye draws; `hidden`: the table of frames read on the GPU). |
+| `selftest.sh <dll> <dir> [deferred]` | The full self-test, the same as the release's `selftest\selftest.cmd`: 233 checks drawing directly, 235 with `deferred` (command lists, like SteamVR; one more each since 20433e9's Ctrl+F9 check). Expect `0 failed`. Its performance section gives real GPU times only on Windows. `VRUPSCALE_TEST_ONLY=capture` (or `gaze`, `switch`, …) in the environment runs one test. The performance section alone (`VRUPSCALE_TEST_PERF_ONLY=1`) takes `VRUPSCALE_TEST_PERF_TEXTURES=3` (an eye's last three frames bound at every eye draw, a new frame in the next texture each time, as SteamVR binds them) and `VRUPSCALE_TEST_PERF_CB=map\|hidden` (SteamVR's buffers at the eye draws; `hidden`: the table of frames read on the GPU). |
 | `build-at.sh <commit> <out.dll>` | Builds `dxgi.dll` at any commit in a temporary worktree: the "before" side of an A/B. |
 | `run.sh <dll> <dir>` | The A/B variants (v1–v14 scaled, u1–u3 at 1×, w1/w3/w8/x1 with `opticalFlow=fsr3`). Writes every frame of both eyes as raw RGBA. Options: `VARIANTS="v1 v3 v8 u1"`, `NOTIME=1`, `STATS=1` (per-pass GPU ms), `TOGA=n TOGB=n` (Ctrl+F10 before frame n), `W H FACTOR FRAMES MOTION`. |
 | `cmp.py <dirA>[:tag] <dirB>[:tag] [-v]` | Compares two runs per variant: IDENTICAL, or the differing values and PSNR. Exits 0 only if everything is identical. On Windows run it as `python tools/ab/cmp.py`. |
@@ -121,6 +122,7 @@ python3 tools/ab/cmp.py /tmp/ab_before /tmp/ab_after     # every variant: IDENTI
 
 Add variants that cover the code touched (v7/v10–v14 for FSR 1 mode, v9 for no command lists, v5/v6/v12/v14 for FXAA). Then run `selftest.sh` both ways.
 
+- **Against a build before 44e9629** (2026-12-04) every run that doesn't set `residualTol` differs: the default Motion tolerance went from 0.30 to 0.50 (the Quality preset). Of `run.sh`'s variants only u1, u2 and x1 set it; `pose.sh`, `warp.sh`, `depth.sh` and `quality.sh` don't, so their numbers in this file from before that day are at 0.30. Add `residualTol=0.3` to both sides to compare with them.
 - **With depth, poses, `frames` or the depth warp on**, `cmp.py`'s variants don't reach the code: compare the `hashed` lines of `pose.sh` and `warp.sh` between the two builds (a hash of every picture drawn; it repeats exactly from run to run, also through command lists and with settings changing in `VRUPSCALE_TEST_STRESS`).
 - **A and B of one run are not independent**: in `pose.sh` and `warp.sh` B runs right after A on the same streams, and A's run leaves its state to B's, so B with nothing of its own (`"none"`) is not A's picture (the pose scene with `frames=8`, seed 4242: whole -0.012 dB, panels -0.06). A shader variant (`VRUPSCALE_TEST_OVERRIDES`) is judged against a control run made the same way (B with the DLL's own shaders compiled as a variant, or with nothing), head path by head path, not against A of its own run.
 - **The D3D11 debug layer:** `VRUPSCALE_TEST_D3D_DEBUG=1` with any `tools/ab` script makes the harness's device with it (Windows' "Graphics Tools" feature) and prints what it says of every call on the device, the DLL's own among them; an error fails a check before each RESULT line. On 2026-12-03, with everything on (three textures per eye, the table of frames on the GPU, cb3 latched late, command lists, FSR 3's flow, depthWarp, `frames=8`, and settings changing while it ran): no error. Its warnings are of two kinds, both by design: a view the pass before read is unbound when this pass writes its texture (`BindCS` sets the writes first, then every read again), and the proxy bound for the compositor's draw is unbound while the passes write it (drawing directly; the draw's views are set again after).
@@ -170,11 +172,13 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
 
 `app/`:
 - `main.cpp`: window, install/uninstall, settings, command-line modes.
+  - The Temporal card's presets (`kTPreset`, since 2026-12-04, the owner's request): Quality (1.00 / 0.80 / 0.50, the defaults: "The owner's settings, measured" found 0.5 kept most of 0.3's whole-picture gain without its loss of steadiness), Balanced (1.50 / 0.90 / 1.20: halfway, Motion tolerance by ratio, still under the ~1.4 residual of wrong motion) and Anti-shimmer (2.00 / 1.00 / 3.00, the sliders' maxima) set `maxWeight`, `localTrust` and `residualTol`; Custom shows those three sliders. The choice is `[app] temporalPreset` (the DLL never sees it); a preset whose values changed (the file, Restore defaults) shows as the preset they match or Custom (`TPresetOf` in `ModelToUi`). The selector is a segment with `fit` items (`ui.cpp`: each its text's width plus an equal share).
+  - FXAA is a switch since 2026-12-04 (the owner's request): on is `fxaa=after`, Ctrl+F9 toggles off and after. The app reads `before` as after and saves it so; the DLL still runs `before` from a file edited by hand (the harness's v6 and v14).
 - `ui.cpp`: hand-drawn UI in the style of Valve's hardware pages, using GDI+ and GDI.
 - `update.cpp`: GitHub release updater. It reads a stored, uncompressed zip with no decompressor and checks the SHA-256.
 - `gameres.cpp`: sets VRChat's SteamVR resolution. `vrlink.cpp`: the OpenVR connection and the startup entry. `changelog.cpp`: shows CHANGELOG.md.
 - `poses.cpp`: SteamVR's head poses for the DLL (`headModel=pose`): a thread reading `IVRCompositor_029::GetFrameTiming` every 2 ms while the DLL asks, and not while it says the compositor's own poses serve (`paused`); `--test-poses` against the stand-in.
-- `vroverlay.cpp`: the page as a SteamVR dashboard overlay (IVROverlay_028 by function-table slot, a D3D11 texture on the headset's adapter). `main.cpp` draws it apart from the window at 96 dpi (1120×930 since the Depth warp switch, under the DLL's 1000 px eye-texture minimum, so the compositor never upscales it) and feeds the laser into the same pointer handlers as the mouse.
+- `vroverlay.cpp`: the page as a SteamVR dashboard overlay (IVROverlay_028 by function-table slot, a D3D11 texture on the headset's adapter). `main.cpp` draws it apart from the window at 96 dpi (1120×966 since the Temporal presets, 1120×930 before; under the DLL's 1000 px eye-texture minimum, so the compositor never upscales it) and feeds the laser into the same pointer handlers as the mouse.
 - Translation (see "Open: Translation" for how it works):
   - `translate.cpp`: the worker thread (captures → OCR → blocks → distances → labels → overlays) and the DeepL thread. Its overlays are plain IVROverlay_028 overlays in the standing space, one per label (`zakhazerd.vrupscale.label.N`, at most 24), by function-table slot like `vroverlay.cpp`. It reads the shared textures on a D3D11 device of its own, on whichever adapter opens them.
   - `ocr.cpp`: Windows.Media.Ocr by vtable slot (MinGW-w64 has no header for it; the IDs and method orders come from Windows' metadata). One language per engine. An `Ocr` belongs to its thread.
@@ -201,7 +205,7 @@ The harness runs `test/fake_compositor.cpp`, which includes `test/temporal_tests
 | Pass | Grid | Does |
 |---|---|---|
 | FP + DECIDE | 1/64 | Sparse fingerprint of the texture. Its last group decides whether this is a new frame and writes the `DispatchIndirect` args for every pass after it: zero for a repeated frame, so nothing runs. A new frame in a texture SteamVR doesn't show yet can be made to wait (`TF_HOLD`, with the compositor's poses: see "Open: the compositor's poses"). |
-| (FXPRE) | input | FXAA before the upscale, when on. |
+| (FXPRE) | input | FXAA before the upscale, when on (`fxaa=before`: since 2026-12-04 only from a file edited by hand). |
 | LUMA | input → L1 | Perceptual luma, straight to L1 (half resolution). |
 | DOWN | L2–L4 | The pyramid plus (I, dI/dx, dI/dy) packs. L5–L7 too, only with `opticalFlow=fsr3`. |
 | SEARCH | L4 (1/16) | Integer block search, ±3 L4 px, seeded by last frame's flow. Writes `Flow4` (R16G16F, L4 px). With `fsr3` the OF passes replace it (below). |
