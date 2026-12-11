@@ -2305,6 +2305,73 @@ static void WriteGaze(float tx, float ty)
     memcpy((void *)g_fakeGaze, &s, sizeof(s));
 }
 
+static std::string Fmt8(const char *fmt, ...)
+{
+    char b[256];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof(b), fmt, a);
+    va_end(a);
+    return b;
+}
+
+// Another eye tracker's samples, from a thread at that tracker's own rate (RunGazeTest, step 8): what a
+// bridge from VRCFaceTracking's modules would write into the block, with that tracker's ways.
+struct SimTracker {
+    volatile LONG run = 0, valid = 1, paused = 0;
+    float hz = 120, noise = 0, zSign = 1;     // samples a second, gaze noise (radians), +1: z forward
+    int eyes = 0;                             // 0 both eyes and combined, 1 the eyes only, 2 combined only
+    volatile float tx = 0, ty = 0;            // where the user looks (tangents, x right, y up)
+    volatile float closedL = 0, closedR = 0;  // 0 open .. 1 closed; a closed eye reads garbage
+    volatile LONG lostR = 0;                  // the right eye's direction missing (0 0 0)
+    uint32_t seed = 1;
+};
+static SimTracker g_sim;
+
+static DWORD WINAPI SimTrackerThread(LPVOID)
+{
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    LARGE_INTEGER f, t0, now;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    auto uni = [&]() { g_sim.seed = g_sim.seed * 1664525u + 1013904223u; return ((g_sim.seed >> 8) + 0.5f) / 16777216.0f; };
+    auto gauss = [&]() { return sqrtf(-2.0f * logf(uni())) * cosf(6.2831853f * uni()); };
+    auto dir = [&](float x, float y, float *o) {
+        const float k = 1.0f / sqrtf(1.0f + x * x + y * y);
+        o[0] = x * k; o[1] = y * k; o[2] = g_sim.zSign * k;
+    };
+    int64_t stamp = 1765400000000;
+    for (int64_t n = 0; g_sim.run; ++n) {
+        for (;;) {   // the next sample's time
+            QueryPerformanceCounter(&now);
+            const double wait = (double)n / g_sim.hz - double(now.QuadPart - t0.QuadPart) / f.QuadPart;
+            if (wait <= 0 || !g_sim.run) break;
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)(wait * 1e7);
+            if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer, 100) != WAIT_OBJECT_0) Sleep(1);
+        }
+        if (g_sim.paused || !g_fakeGaze) continue;
+        const bool cl = g_sim.closedL > 0.7f, cr = g_sim.closedR > 0.7f;
+        const float lx = cl ? 0.1f : g_sim.tx + g_sim.noise * gauss(), ly = cl ? -0.7f : g_sim.ty + g_sim.noise * gauss();
+        const float rx = cr ? 0.1f : g_sim.tx + g_sim.noise * gauss(), ry = cr ? -0.7f : g_sim.ty + g_sim.noise * gauss();
+        FakeGaze s = {};
+        if (g_sim.eyes != 2) {
+            dir(lx, ly, &s.lx);
+            if (!g_sim.lostR) dir(rx, ry, &s.rx);
+        }
+        if (g_sim.eyes != 1) dir(0.5f * (lx + rx), 0.5f * (ly + ry), &s.cx);   // (a closed eye's garbage averaged in)
+        s.confidence = 1.0f;
+        stamp = std::max(stamp + 1, (int64_t)1765400000000 + (int64_t)(1000.0 * double(now.QuadPart - t0.QuadPart) / f.QuadPart));
+        s.timestamp = stamp;
+        s.valid = g_sim.valid;
+        s.leftClosed = g_sim.closedL;
+        s.rightClosed = g_sim.closedR;
+        memcpy((void *)g_fakeGaze, &s, sizeof(s));
+    }
+    if (timer) CloseHandle(timer);
+    return 0;
+}
+
 struct GazeRegion { int side; uint32_t rx, ry, rw, rh, ow, oh; };
 static std::vector<GazeRegion> GazeRegions()
 {
@@ -2674,6 +2741,144 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
         Pump(g);
         ok = Status() && fabsf(st.current.gazeOffset[0] - 0.02f) < 0.0002f && fabsf(st.current.gazeOffset[1] + 0.05f) < 0.0002f;
         CHECK(ok, "the offset key wins over offsetX / offsetY (%.4f, %.4f)", st.current.gazeOffset[0], st.current.gazeOffset[1]);
+    }
+
+    // 8. other eye trackers. Through VRCFaceTracking each headset's module hands over its gaze its own way,
+    //    and whatever puts it into this block brings that along: the rate (30 to 200 samples a second),
+    //    the noise, each eye's direction without a combined one or the reverse, z pointing forward or
+    //    backward, screens angled in the head (each eye's picture turned outward, as on Pimax's headsets).
+    //    A thread writes each tracker's samples at its own rate while the compositor draws; the area must
+    //    sit where the user looks in each eye, and stay there through a blink, a wink (the closed eye
+    //    reads garbage; with each eye only, also while the open eye's direction is missing), samples
+    //    marked invalid, and a pause in the samples.
+    {
+        struct Tracker { const char *name; float hz, noiseDeg; int eyes; float zSign, cantDeg; };
+        static const Tracker kTrackers[] = {
+            { "both eyes and combined, 120/s, as Bigscreen's client", 120, 0.3f, 0, 1, 0 },
+            { "each eye only (combined 0), 72/s", 72, 0.6f, 1, 1, 0 },
+            { "combined only (eyes 0), 90/s", 90, 0.5f, 2, 1, 0 },
+            { "z backward (OpenVR's way round), 120/s", 120, 0.3f, 0, -1, 0 },
+            { "a noisy camera tracker, 60/s, 1.5 degrees", 60, 1.5f, 0, 1, 0 },
+            { "a fast tracker, 200/s", 200, 0.2f, 0, 1, 0 },
+            { "a slow tracker, 30/s", 30, 0.5f, 0, 1, 0 },
+            { "screens angled 10 degrees outward, 120/s", 120, 0.3f, 0, 1, 10 },
+        };
+        auto Run = [&](int ms) {   // the compositor draws both eyes; the tracker's thread writes the gaze
+            const DWORD t0 = GetTickCount();
+            for (int i = 0; GetTickCount() - t0 < (DWORD)ms; ++i) {
+                UploadSlices(g, app, mov.in[0][i % mov.frames], mov.in[1][i % mov.frames]);
+                DrawEye(g, tgt, views[0], 0, nullptr, false);
+                DrawEye(g, tgt, views[1], 1, nullptr, false);
+                Sleep(4);
+            }
+        };
+        // where the area should be in eye `side` for the direction (tx, ty) of the head, with that eye's
+        // picture turned by yaw (radians, + to the right) and the projection +-1
+        auto Expected = [](const GazeRegion &x, float tx, float ty, float yaw, long *ex, long *ey) {
+            const float c = cosf(yaw), s = sinf(yaw), z = tx * s + c;
+            const float ux = (tx * c - s) / z, uy = ty / z;
+            *ex = std::max(0L, std::min(lroundf(0.5f * (ux + 1.0f) * x.ow - 0.5f * x.rw), (long)(x.ow - x.rw)));
+            *ey = std::max(0L, std::min(lroundf(0.5f * (1.0f - uy) * x.oh - 0.5f * x.rh), (long)(x.oh - x.rh)));
+        };
+        const float TX = 0.3f, TY = -0.2f;   // where the user looks: 17 degrees right, 11 down
+        for (const Tracker &k : kTrackers) {
+            const float cant = k.cantDeg * 0.0174533f;
+            snprintf(ini, sizeof(ini),
+                     "%srequireShared=%s\n[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=0.5\n[temporal]\ntemporalArea=0.60\n"
+                     "gazeArea=0.40\n[eyes]\nfollowGaze=1\nshowGaze=0\noffset=0 0\nprojection=-1 1 -1 1 -1 1 -1 1\ncant=%.3f %.3f\n",
+                     iniBase, reqShared, F, -k.cantDeg, k.cantDeg);
+            WriteIni(ini);
+            Pump(g);
+            g_sim.hz = k.hz;
+            g_sim.noise = k.noiseDeg * 0.0174533f;
+            g_sim.eyes = k.eyes;
+            g_sim.zSign = k.zSign;
+            g_sim.seed = 12345;
+            g_sim.tx = -TX; g_sim.ty = -TY;   // first elsewhere, so that the area has to move
+            g_sim.closedL = g_sim.closedR = 0;
+            g_sim.lostR = 0;
+            g_sim.valid = 1;
+            g_sim.paused = 0;
+            g_sim.run = 1;
+            HANDLE th = CreateThread(nullptr, 0, SimTrackerThread, nullptr, 0, nullptr);
+            Run(700);
+            g_sim.tx = TX; g_sim.ty = TY;
+            Run(900);
+            const bool live = Status() && st.gaze.live == 1;
+            const float rate = live ? st.gaze.rate : 0.0f;
+            auto Placed = [&](const char *what, float *worst) {
+                std::vector<GazeRegion> q = GazeRegions();
+                bool good = q.size() == 2 && q[0].side >= 0 && q[1].side >= 0 && q[0].side != q[1].side;
+                *worst = 0;
+                for (auto &x : q) {
+                    long ex, ey;
+                    Expected(x, TX, TY, x.side == 0 ? -cant : cant, &ex, &ey);
+                    const float noisePx = 0.5f * g_sim.noise * x.ow;
+                    const float allow = 0.02f * x.ow + 3.0f * noisePx + 2.0f;   // the dead zone, and the noise of the sample that moved it
+                    const float d = (float)std::max(labs((long)x.rx - ex), labs((long)x.ry - ey));
+                    *worst = std::max(*worst, d / allow);
+                    good = good && d <= allow;
+                    if (*what) {
+                        long nx, ny;   // where it would be with the screens' angle left out
+                        Expected(x, TX, TY, 0, &nx, &ny);
+                        printf("         %s, eye %d: area at (%u,%u), expected (%ld,%ld), allowed %.0f px%s\n", what, x.side, x.rx, x.ry,
+                               ex, ey, allow, cant != 0 ? Fmt8(", %ld px from where it would be without the angle", labs(nx - ex)).c_str() : "");
+                    }
+                }
+                return good;
+            };
+            float w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+            const bool follows = live && Placed(k.name, &w0);
+            CHECK(follows && rate >= 0.4f * std::min(k.hz, 60.0f),   // (seen: at most one a compositor frame)
+                  "%s: the area follows the gaze in both eyes (%.0f samples/s seen; within %.0f%% of what's allowed)", k.name, rate, 100.0f * w0);
+            const std::vector<GazeRegion> before = GazeRegions();
+            auto Same = [&]() {
+                std::vector<GazeRegion> q = GazeRegions();
+                bool s = q.size() == before.size();
+                for (size_t i = 0; s && i < q.size(); ++i) s = q[i].rx == before[i].rx && q[i].ry == before[i].ry;
+                return s;
+            };
+            g_sim.closedL = g_sim.closedR = 1.0f;   // a blink: both eyes read garbage
+            Run(300);
+            const bool blink = Same();
+            g_sim.closedL = g_sim.closedR = 0;
+            Run(150);
+            bool wink = true, lost = true;
+            if (k.eyes != 2) {   // (with the combined gaze only, a closed eye can't be told from the other)
+                g_sim.closedL = 1.0f;   // the left eye closed and reading garbage, the right one looking
+                Run(400);
+                wink = Placed("", &w1);
+                if (k.eyes == 1) {   // then the right eye's direction missing too, and no combined one: nothing to follow
+                    g_sim.lostR = 1;
+                    Run(300);
+                    lost = Placed("", &w4);
+                    g_sim.lostR = 0;
+                }
+                g_sim.closedL = 0;
+                Run(150);
+            }
+            g_sim.valid = 0;   // samples marked invalid, with garbage in them
+            g_sim.tx = 0.1f; g_sim.ty = -0.7f;
+            Run(300);
+            const bool invalid = Placed("", &w2);
+            g_sim.tx = TX; g_sim.ty = TY;
+            g_sim.valid = 1;
+            Run(200);
+            g_sim.paused = 1;   // no new samples: not live, the area stays
+            Run(800);
+            const bool stale = Status() && st.gaze.live == 0 && Placed("", &w3);
+            g_sim.run = 0;
+            if (th) {
+                WaitForSingleObject(th, 2000);
+                CloseHandle(th);
+            }
+            CHECK(blink && wink && lost && invalid && stale, "%s: a blink%s, invalid samples and a pause leave the area where the eyes are (%s%s%s%s%s)",
+                  k.name, k.eyes == 1 ? ", a wink (also with the open eye's direction missing)" : k.eyes != 2 ? ", a wink" : "",
+                  blink ? "" : "blink moved it; ", wink ? "" : Fmt8("wink: %.0f%% of what's allowed; ", 100.0f * w1).c_str(),
+                  lost ? "" : Fmt8("the open eye's direction missing: %.0f%% of what's allowed; ", 100.0f * w4).c_str(),
+                  invalid ? "" : "invalid samples moved it; ", stale ? "ok" : "a pause: still live, or moved");
+        }
+        g_sim.run = 0;
     }
 
     UnmapViewOfFile((void *)g_fakeGaze);
