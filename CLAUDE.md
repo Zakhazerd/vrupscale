@@ -32,7 +32,7 @@ The `u1` variant in `tools/ab/run.sh` is the owner's setup of October (1× on 45
 
 ## Writing for users
 
-These rules are for the README, the change log, tooltips and other text in the app. They come from the owner's own edits of the 0.7.0 README (2026-11-23).
+These rules are for the README, the change log, tooltips and other text in the app. Rules 1 to 9 come from the owner's own edits of the 0.7.0 README (2026-11-23), 11 to 18 from their edits of the app's tooltips in the page text editor (2026-12-11).
 
 1. No status disclaimers or notes on how something was tested: not "tried in a headset only briefly", "not measured", or "that is reasoning, not a promise".
 2. No internals or measurements. How it works, dB figures and test results belong in this file and in commit messages.
@@ -44,6 +44,14 @@ These rules are for the README, the change log, tooltips and other text in the a
 8. Version history goes in the change log, not the README.
 9. A short plain reason beats full precision when the detail doesn't change what the user does: "100% due to a very obvious gap in sharpening".
 10. The product's name is written vrUPscale (since 2026-12-04): on the page, in tips, message boxes, the log's own sentences, SteamVR's labels, version information and the docs. What code or Windows looks things up by keeps `vrupscale`: file names (`vrupscale.exe`, `.ini`, `.log`, the release zip), paths and folders, the repository's URL, SteamVR's app and overlay keys, window classes, mutexes and channel names, the fonts' face name, user agents, and the DLL's ProductName (the app, and the updater of every installed copy, takes a `dxgi.dll` for ours by that exact string). Code comments weren't renamed.
+11. American spelling: "center", "color". Every text the owner edited had "centre" and "colour" changed.
+12. A tooltip says what the control does for the user and stops there. It doesn't explain how ("with a Lanczos-3 filter instead of Catmull-Rom … Catmull-Rom's slight softening adds up" became "with a different filter"), or list side effects and failure cases ("Switching it restarts the history", "If your gaze wandered it fails and keeps the old calibration"). It also leaves out what goes without saying ("Needs SteamVR running", "VRChat renders at 100%" under Native). What goes over the network, and that nothing does while a feature is off, stays.
+13. Sum up conditions instead of listing them: "Greyed when it can't be used", not each mode and setting that greys the switch out.
+14. Lead with what the user gets or does: "Overlays translations where you are looking", "Look at the cross that appears in the center of your screen for about 3 seconds."
+15. Describe the view in the user's own terms: "the center of the screen", "where your gaze is", "the lower part of your view". Not "straight ahead in both eyes" or "the part of the view you are looking at".
+16. Where a feature doesn't always succeed, say it tries: "Attempts to caption each speaker", "It will try to apply a label". That describes what the feature does; rule 1 is about how it was tested.
+17. Sibling texts share one short pattern: every scale preset reads like "1.3 times per axis: VRChat renders 77% per axis, 59% of the pixels." The tips keep their tail: the modes, the default, the shortcut ("Temporal mode only. Default off. Ctrl+F12 in VR.").
+18. Short sentences and fragments are fine ("Softer at the edges and cheaper.", "No effect on stick movement or object movement."), and so is advice ("it is recommended to keep it to a large size").
 
 Check a draft against these before handing it over. In the owner's own drafts, fix the typos but keep their wording.
 
