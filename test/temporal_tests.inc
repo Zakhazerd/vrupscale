@@ -2290,6 +2290,24 @@ struct FakeGaze {   // SharedGazeData of Bigscreen's VRCFT module
 static volatile FakeGaze *g_fakeGaze = nullptr;
 static float g_gazeTx = 0, g_gazeTy = 0;
 
+// The app's VRCFaceTracking relay: a sample into the DLL's mapping for it (control_shared.h, VuGazeShare), as
+// app/relay.cpp writes it; ageMs makes it as old as that
+static volatile VuGazeShare *g_relayShare = nullptr;
+static void WriteRelay(const FakeGaze &g, int64_t ageMs = 0)
+{
+    volatile VuGazeShare *r = g_relayShare;
+    if (!r) return;
+    VuGazeSample s;
+    static_assert(sizeof(s) == sizeof(g), "the relayed gaze has Bigscreen's layout");
+    memcpy(&s, &g, sizeof(s));
+    s.timestamp = (int64_t)GetTickCount64() - ageMs;
+    InterlockedIncrement((volatile LONG *)&r->seq);
+    MemoryBarrier();
+    memcpy((void *)&r->sample, &s, sizeof(s));
+    MemoryBarrier();
+    InterlockedIncrement((volatile LONG *)&r->seq);
+}
+
 // The eye tracking client's side: a new sample looking at tangents (tx, ty) (x right, y up)
 static void WriteGaze(float tx, float ty)
 {
@@ -2324,6 +2342,7 @@ struct SimTracker {
     volatile float tx = 0, ty = 0;            // where the user looks (tangents, x right, y up)
     volatile float closedL = 0, closedR = 0;  // 0 open .. 1 closed; a closed eye reads garbage
     volatile LONG lostR = 0;                  // the right eye's direction missing (0 0 0)
+    volatile LONG relay = 0;                  // into the relay's mapping (VRCFaceTracking through the app), not Bigscreen's block
     uint32_t seed = 1;
 };
 static SimTracker g_sim;
@@ -2366,7 +2385,10 @@ static DWORD WINAPI SimTrackerThread(LPVOID)
         s.valid = g_sim.valid;
         s.leftClosed = g_sim.closedL;
         s.rightClosed = g_sim.closedR;
-        memcpy((void *)g_fakeGaze, &s, sizeof(s));
+        if (g_sim.relay)
+            WriteRelay(s);
+        else
+            memcpy((void *)g_fakeGaze, &s, sizeof(s));
     }
     if (timer) CloseHandle(timer);
     return 0;
@@ -2751,8 +2773,18 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
     //    sit where the user looks in each eye, and stay there through a blink, a wink (the closed eye
     //    reads garbage; with each eye only, also while the open eye's direction is missing), samples
     //    marked invalid, and a pause in the samples.
+    //    The last one comes through the app's VRCFaceTracking relay (the DLL's mapping for it, as the app writes it).
     {
-        struct Tracker { const char *name; float hz, noiseDeg; int eyes; float zSign, cantDeg; };
+        {   // the relay's mapping, which the DLL made with the channel
+            wchar_t name[160];
+            DWORD en = GetEnvironmentVariableW(L"VRUPSCALE_CONTROL", name, 128);
+            if (!(en > 0 && en < 128)) swprintf(name, 128, L"%ls.test.%lu", VU_CONTROL_NAME, GetCurrentProcessId());
+            wcscat(name, VU_GAZE_SUFFIX);
+            HANDLE rm = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+            g_relayShare = rm ? (volatile VuGazeShare *)MapViewOfFile(rm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(VuGazeShare)) : nullptr;
+            CHECK(g_relayShare && g_relayShare->magic == kVuGazeMagic, "test: the DLL's mapping for the VRCFaceTracking relay is there");
+        }
+        struct Tracker { const char *name; float hz, noiseDeg; int eyes; float zSign, cantDeg; int relay; };
         static const Tracker kTrackers[] = {
             { "both eyes and combined, 120/s, as Bigscreen's client", 120, 0.3f, 0, 1, 0 },
             { "each eye only (combined 0), 72/s", 72, 0.6f, 1, 1, 0 },
@@ -2762,6 +2794,7 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
             { "a fast tracker, 200/s", 200, 0.2f, 0, 1, 0 },
             { "a slow tracker, 30/s", 30, 0.5f, 0, 1, 0 },
             { "screens angled 10 degrees outward, 120/s", 120, 0.3f, 0, 1, 10 },
+            { "VRCFaceTracking through the app's relay, each eye only, 90/s", 90, 0.5f, 1, 1, 0, 1 },
         };
         auto Run = [&](int ms) {   // the compositor draws both eyes; the tracker's thread writes the gaze
             const DWORD t0 = GetTickCount();
@@ -2797,6 +2830,7 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
             g_sim.tx = -TX; g_sim.ty = -TY;   // first elsewhere, so that the area has to move
             g_sim.closedL = g_sim.closedR = 0;
             g_sim.lostR = 0;
+            g_sim.relay = k.relay;
             g_sim.valid = 1;
             g_sim.paused = 0;
             g_sim.run = 1;
@@ -2879,6 +2913,65 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
                   invalid ? "" : "invalid samples moved it; ", stale ? "ok" : "a pause: still live, or moved");
         }
         g_sim.run = 0;
+        g_sim.relay = 0;
+
+        // Bigscreen's block and the relay's at once (a Beyond with Bigscreen's eye tracking, and VRCFaceTracking through
+        // the relay): Bigscreen's comes first while it has valid samples, the relay's after it; and a relayed sample
+        // written over half a second ago is not taken (from an app that stopped before this DLL started).
+        {
+            snprintf(ini, sizeof(ini),
+                     "%srequireShared=%s\n[upscale]\nmode=temporal\nupscaleFactor=%.2f\nsharpness=0.5\n[temporal]\ntemporalArea=0.60\n"
+                     "gazeArea=0.40\n[eyes]\nfollowGaze=1\nshowGaze=0\noffset=0 0\nprojection=-1 1 -1 1 -1 1 -1 1\ncant=0 0\n",
+                     iniBase, reqShared, F);
+            WriteIni(ini);
+            Pump(g);
+            const float AX = -0.3f, AY = 0.1f, BX = 0.3f, BY = -0.2f;   // Bigscreen's gaze, and the relay's
+            auto Sample = [](float tx, float ty) {
+                FakeGaze s = {};
+                const float n = 1.0f / sqrtf(1.0f + tx * tx + ty * ty);
+                s.lx = s.rx = s.cx = tx * n;
+                s.ly = s.ry = s.cy = ty * n;
+                s.lz = s.rz = s.cz = n;
+                s.confidence = 1.0f;
+                s.valid = 1;
+                return s;
+            };
+            auto Both = [&](int ms, bool big, bool relay) {   // each writing at about 90/s while the compositor draws
+                const DWORD t0 = GetTickCount();
+                for (int i = 0; GetTickCount() - t0 < (DWORD)ms; ++i) {
+                    if (big) WriteGaze(AX, AY);
+                    if (relay) WriteRelay(Sample(BX, BY));
+                    UploadSlices(g, app, mov.in[0][i % mov.frames], mov.in[1][i % mov.frames]);
+                    DrawEye(g, tgt, views[0], 0, nullptr, false);
+                    DrawEye(g, tgt, views[1], 1, nullptr, false);
+                    Sleep(11);
+                }
+            };
+            auto At = [&](float tx, float ty) {
+                std::vector<GazeRegion> q = GazeRegions();
+                bool ok = q.size() == 2;
+                for (auto &x : q) {
+                    long ex, ey;
+                    Expected(x, tx, ty, 0.0f, &ex, &ey);
+                    const long allow = lroundf(0.02f * x.ow + 2.0f);
+                    ok = ok && labs((long)x.rx - ex) <= allow && labs((long)x.ry - ey) <= allow;
+                }
+                return ok;
+            };
+            Both(900, true, true);
+            const bool first = At(AX, AY) && Status() && st.gaze.live == 1 && st.gaze.source == 1;
+            Both(900, false, true);
+            const bool after = At(BX, BY) && Status() && st.gaze.live == 1 && st.gaze.source == 2;
+            Both(700, false, false);
+            WriteRelay(Sample(AX, AY), 1000);   // written a second ago
+            Both(400, false, false);
+            const bool old = At(BX, BY) && Status() && st.gaze.live == 0;
+            CHECK(first && after && old, "the VRCFaceTracking relay's gaze: Bigscreen's block comes first while it has valid samples (%s), "
+                  "the relay's after it (%s), and a relayed sample written a second ago is not taken (%s)",
+                  first ? "ok" : "no", after ? "ok" : "no", old ? "ok" : "no");
+        }
+        if (g_relayShare) UnmapViewOfFile((void *)g_relayShare);
+        g_relayShare = nullptr;
     }
 
     UnmapViewOfFile((void *)g_fakeGaze);
