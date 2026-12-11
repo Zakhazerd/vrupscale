@@ -2290,10 +2290,10 @@ struct FakeGaze {   // SharedGazeData of Bigscreen's VRCFT module
 static volatile FakeGaze *g_fakeGaze = nullptr;
 static float g_gazeTx = 0, g_gazeTy = 0;
 
-// The app's VRCFaceTracking relay: a sample into the DLL's mapping for it (control_shared.h, VuGazeShare), as
-// app/relay.cpp writes it; ageMs makes it as old as that
+// The gaze the app hands on (the VRCFaceTracking relay's, or SteamVR's: origin): a sample into the DLL's mapping for it
+// (control_shared.h, VuGazeShare), as app/gazeshare.cpp writes it; ageMs makes it as old as that
 static volatile VuGazeShare *g_relayShare = nullptr;
-static void WriteRelay(const FakeGaze &g, int64_t ageMs = 0)
+static void WriteRelay(const FakeGaze &g, int64_t ageMs = 0, uint32_t origin = kVuGazeFromRelay)
 {
     volatile VuGazeShare *r = g_relayShare;
     if (!r) return;
@@ -2301,6 +2301,7 @@ static void WriteRelay(const FakeGaze &g, int64_t ageMs = 0)
     static_assert(sizeof(s) == sizeof(g), "the relayed gaze has Bigscreen's layout");
     memcpy(&s, &g, sizeof(s));
     s.timestamp = (int64_t)GetTickCount64() - ageMs;
+    s.origin = origin;
     InterlockedIncrement((volatile LONG *)&r->seq);
     MemoryBarrier();
     memcpy((void *)&r->sample, &s, sizeof(s));
@@ -2342,7 +2343,8 @@ struct SimTracker {
     volatile float tx = 0, ty = 0;            // where the user looks (tangents, x right, y up)
     volatile float closedL = 0, closedR = 0;  // 0 open .. 1 closed; a closed eye reads garbage
     volatile LONG lostR = 0;                  // the right eye's direction missing (0 0 0)
-    volatile LONG relay = 0;                  // into the relay's mapping (VRCFaceTracking through the app), not Bigscreen's block
+    volatile LONG relay = 0;                  // into the app's mapping, not Bigscreen's block: 1 VRCFaceTracking through the app's
+                                              // relay, 2 SteamVR's eye tracking through the app
     uint32_t seed = 1;
 };
 static SimTracker g_sim;
@@ -2386,7 +2388,7 @@ static DWORD WINAPI SimTrackerThread(LPVOID)
         s.leftClosed = g_sim.closedL;
         s.rightClosed = g_sim.closedR;
         if (g_sim.relay)
-            WriteRelay(s);
+            WriteRelay(s, 0, g_sim.relay == 2 ? kVuGazeFromSteamVR : kVuGazeFromRelay);
         else
             memcpy((void *)g_fakeGaze, &s, sizeof(s));
     }
@@ -2773,7 +2775,8 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
     //    sit where the user looks in each eye, and stay there through a blink, a wink (the closed eye
     //    reads garbage; with each eye only, also while the open eye's direction is missing), samples
     //    marked invalid, and a pause in the samples.
-    //    The last one comes through the app's VRCFaceTracking relay (the DLL's mapping for it, as the app writes it).
+    //    The last two come through the app: its VRCFaceTracking relay, and SteamVR's eye tracking (the DLL's mapping for
+    //    the app's gaze, as the app writes it).
     {
         {   // the relay's mapping, which the DLL made with the channel
             wchar_t name[160];
@@ -2795,6 +2798,7 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
             { "a slow tracker, 30/s", 30, 0.5f, 0, 1, 0 },
             { "screens angled 10 degrees outward, 120/s", 120, 0.3f, 0, 1, 10 },
             { "VRCFaceTracking through the app's relay, each eye only, 90/s", 90, 0.5f, 1, 1, 0, 1 },
+            { "SteamVR's eye tracking through the app, both eyes and combined, 90/s", 90, 0.3f, 0, 1, 0, 2 },
         };
         auto Run = [&](int ms) {   // the compositor draws both eyes; the tracker's thread writes the gaze
             const DWORD t0 = GetTickCount();
@@ -2840,6 +2844,7 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
             Run(900);
             const bool live = Status() && st.gaze.live == 1;
             const float rate = live ? st.gaze.rate : 0.0f;
+            const int source = live ? st.gaze.source : -1, wantSource = k.relay == 2 ? 3 : k.relay ? 2 : 1;
             auto Placed = [&](const char *what, float *worst) {
                 std::vector<GazeRegion> q = GazeRegions();
                 bool good = q.size() == 2 && q[0].side >= 0 && q[1].side >= 0 && q[0].side != q[1].side;
@@ -2863,8 +2868,9 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
             };
             float w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
             const bool follows = live && Placed(k.name, &w0);
-            CHECK(follows && rate >= 0.4f * std::min(k.hz, 60.0f),   // (seen: at most one a compositor frame)
-                  "%s: the area follows the gaze in both eyes (%.0f samples/s seen; within %.0f%% of what's allowed)", k.name, rate, 100.0f * w0);
+            CHECK(follows && rate >= 0.4f * std::min(k.hz, 60.0f) && source == wantSource,   // (seen: at most one a compositor frame)
+                  "%s: the area follows the gaze in both eyes (%.0f samples/s seen; within %.0f%% of what's allowed; source %d)", k.name, rate,
+                  100.0f * w0, source);
             const std::vector<GazeRegion> before = GazeRegions();
             auto Same = [&]() {
                 std::vector<GazeRegion> q = GazeRegions();
@@ -2960,8 +2966,14 @@ static void RunGazeTest(Gfx &g, const Sequence &mov, const char *iniBase, const 
             };
             Both(900, true, true);
             const bool first = At(AX, AY) && Status() && st.gaze.live == 1 && st.gaze.source == 1;
+            const uint32_t wantedBig = g_relayShare ? g_relayShare->wanted : 1;   // (the app asks SteamVR only while it's set)
             Both(900, false, true);
             const bool after = At(BX, BY) && Status() && st.gaze.live == 1 && st.gaze.source == 2;
+            const uint32_t wantedApp = g_relayShare ? g_relayShare->wanted : 0;
+            const int32_t wantedAge = (int32_t)(GetTickCount() - wantedApp);
+            CHECK(wantedBig == 0 && wantedApp != 0 && wantedAge > -100 && wantedAge < 1000,
+                  "the DLL says when it looks for the app's gaze, the app then asking SteamVR: not while Bigscreen's block has valid "
+                  "samples (%u), and while it hasn't (renewed %d ms ago)", wantedBig, wantedApp ? wantedAge : -1);
             Both(700, false, false);
             WriteRelay(Sample(AX, AY), 1000);   // written a second ago
             Both(400, false, false);

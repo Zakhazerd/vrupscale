@@ -627,7 +627,8 @@ void ControlPublishCapture(const VuCapture &c);
 uint32_t ControlCaptureAck();
 bool ControlPoseTurn(int eye, float r[9]);   // [temporal] headModel=pose: an eye's turn between the last two game frames
 bool ControlPoseFrame(int eye, float rel[12], float pose[12]);   // [temporal] frames: with its movement, and its pose now
-bool ControlRelayedGaze(VuGazeSample *s, int32_t *seq);   // the gaze the app relays from VRCFaceTracking (gaze.cpp)
+bool ControlRelayedGaze(VuGazeSample *s, int32_t *seq);   // the gaze the app hands on: VRCFaceTracking's, SteamVR's (gaze.cpp)
+void ControlWantAppGaze(bool want);                       // the DLL looks for it now (the app then asks SteamVR)
 void ControlInit(bool realCompositor);
 void ControlTick();                  // caller holds g_workLock
 void ControlNoteCommandLists();

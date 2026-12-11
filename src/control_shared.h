@@ -148,7 +148,8 @@ typedef struct VuStreamInfo {
 
 typedef struct VuGazeInfo {
     int32_t source;                   // 0 none, 1 Bigscreen's block (its eye tracking client's VRCFT output, or Faballonia),
-                                      // 2 the gaze the app relays from VRCFaceTracking (VuGazeShare; since 0.7.0)
+                                      // 2 the gaze the app relays from VRCFaceTracking, 3 SteamVR's own eye tracking, which
+                                      // the app passes on (both through VuGazeShare; since 0.7.0)
     int32_t live;                     // valid samples arriving now
     float rate;                       // samples per second
     float x, y;                       // latest gaze direction, tangents (x right, y up), before calibration
@@ -250,15 +251,17 @@ typedef struct VuPoseShare {
     VuPose ring[kVuPoseRing];
 } VuPoseShare;
 
-// The gaze the app relays from VRCFaceTracking ([eyes] relay, app/relay.cpp), for headsets whose eye tracking reaches
-// vrUPscale only through VRCFaceTracking: VRCFaceTracking sends its OSC to the app, which passes every packet on to
-// VRChat unchanged and takes the eyes from it. A mapping of its own beside the channel (the channel's name +
-// VU_GAZE_SUFFIX), which the DLL creates and the app writes (a seqlock), holding the newest sample in the layout of
-// Bigscreen's SharedGazeData (gaze.cpp's BeyondGaze), so that one reader serves both. The DLL takes it while
-// Bigscreen's own block has no valid sample (since 0.7.0). Not Bigscreen's block itself: VRCFaceTracking's Bigscreen
-// module reads that one, and would hand the relayed gaze back to VRCFaceTracking.
+// The gaze the app hands the DLL, for headsets other than the Beyond, from two places: the VRCFaceTracking relay
+// ([eyes] relay, app/relay.cpp: VRCFaceTracking sends its OSC to the app, which passes every packet on to VRChat
+// unchanged and takes the eyes from it), and SteamVR's own eye tracking ([eyes] steamvr, app/vrgaze.cpp: each eye's
+// foveation centre, for headsets whose drivers feed it), the relay's first. A mapping of its own beside the channel (the
+// channel's name + VU_GAZE_SUFFIX), which the DLL creates and the app writes (a seqlock), holding the newest sample in
+// the layout of Bigscreen's SharedGazeData (gaze.cpp's BeyondGaze), so that one reader serves all. The DLL takes it
+// while Bigscreen's own block has no valid sample (since 0.7.0). Not Bigscreen's block itself: VRCFaceTracking's
+// Bigscreen module reads that one, and would hand the relayed gaze back to VRCFaceTracking.
 #define VU_GAZE_SUFFIX L".gaze"
 enum : uint32_t { kVuGazeMagic = 0x5A475556u /* "VUGZ" */ };
+enum : uint32_t { kVuGazeFromRelay = 0, kVuGazeFromSteamVR = 1 };   // VuGazeSample::origin
 typedef struct VuGazeSample {         // SharedGazeData's layout
     float lx, ly, lz, rx, ry, rz, cx, cy, cz;   // gaze directions: left, right, combined (x right, y up, z forward);
                                       // 0 0 0 where not known
@@ -266,12 +269,15 @@ typedef struct VuGazeSample {         // SharedGazeData's layout
     int64_t timestamp;                // GetTickCount64() when written (ms): the DLL takes no sample older than half a second
     int32_t valid;
     float leftClosed, rightClosed;    // 0 open .. 1 closed
-    uint32_t pad;                     // (SharedGazeData's tail padding: 64 bytes, as this header packs to 4)
+    uint32_t origin;                  // kVuGazeFrom*: who in the app wrote it (in SharedGazeData's tail padding: 64 bytes,
+                                      // as this header packs to 4)
 } VuGazeSample;
 typedef struct VuGazeShare {
     uint32_t magic, size;             // set by the DLL
     volatile int32_t seq;             // the app's seqlock over the sample
-    uint32_t reserved;
+    volatile uint32_t wanted;         // set by the DLL, not under the seqlock: GetTickCount() (| 1) when it last looked for
+                                      // the app's gaze, which it does while Bigscreen's block has no live sample; 0 while
+                                      // that block has one. The app asks SteamVR only while this is under a second old.
     VuGazeSample sample;
 } VuGazeShare;
 

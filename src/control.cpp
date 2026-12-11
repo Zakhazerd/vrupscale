@@ -273,7 +273,7 @@ void ControlInit(bool realCompositor)
             g_poses->magic = kVuPosesMagic;
         }
     }
-    {   // the gaze the app relays from VRCFaceTracking: a mapping of its own as well (control_shared.h)
+    {   // the gaze the app hands on (VRCFaceTracking's, SteamVR's): a mapping of its own as well (control_shared.h)
         const DWORD gsize = (DWORD)((sizeof(VuGazeShare) + 4095) & ~4095u);
         g_gazeMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, gsize, (name + VU_GAZE_SUFFIX).c_str());
         const bool had = g_gazeMap && GetLastError() == ERROR_ALREADY_EXISTS;
@@ -292,12 +292,20 @@ void ControlInit(bool realCompositor)
     LOGI("control: channel for the vrUPscale app ready%s", existed ? " (the app is already running)" : "");
 }
 
-// The newest gaze sample the app relayed from VRCFaceTracking, and its seqlock count (a new sample has a new one; 0:
-// none written yet). False without the mapping.
+// The newest gaze sample the app handed on (relayed from VRCFaceTracking, or SteamVR's: its origin), and its seqlock
+// count (a new sample has a new one; 0: none written yet). False without the mapping.
 bool ControlRelayedGaze(VuGazeSample *s, int32_t *seq)
 {
     if (!g_gaze || g_gaze->magic != kVuGazeMagic) return false;
     return SeqRead(&g_gaze->seq, s, (const void *)&g_gaze->sample, sizeof(*s), seq);
+}
+
+// Whether the DLL looks for the app's gaze now (VuGazeShare::wanted): while it does, the app asks SteamVR for the gaze.
+void ControlWantAppGaze(bool want)
+{
+    if (!g_gaze) return;
+    const uint32_t cur = g_gaze->wanted, v = want ? (GetTickCount() | 1u) : 0u;
+    if (want ? (cur == 0 || v - cur >= 100) : cur != 0) g_gaze->wanted = v;   // (renewed every 100 ms; the app allows a second)
 }
 
 // Each eye's turn between the last two game frames, from SteamVR's head poses the app sends: the rotation
