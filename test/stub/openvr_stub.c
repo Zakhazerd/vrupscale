@@ -130,6 +130,37 @@ static bool __stdcall PollNextEvent(void *ev, uint32_t size)
     return true;
 }
 static void __stdcall AcknowledgeQuit(void) { Log("AcknowledgeQuit_Exiting"); }
+// IVRSystem_026's eye-tracked foveation centre (slot 35, OpenVR SDK 2.15.6): STUB_FOVEATION ("x y", each eye's NDC; absent:
+// no eye tracker, false), circling 0.05 round it once in 2 s. The headset's properties (slots 22 and 28): STUB_EYEGAZE=1
+// claims Prop_SupportsXrEyeGazeInteraction_Bool. Each logged once.
+static bool __stdcall FoveationCenter(float *left, float *right)
+{
+    static int logged = 0;
+    char v[64];
+    float x = 0, y = 0;
+    const int has = GetEnvironmentVariableA("STUB_FOVEATION", v, sizeof(v)) > 0 && sscanf(v, "%f %f", &x, &y) == 2;
+    if (!logged++) Log("GetEyeTrackedFoveationCenter -> %s", has ? "true" : "false");
+    if (!has) return false;
+    const float a = (float)(GetTickCount() % 2000) / 2000.0f * 6.2831853f;
+    left[0] = right[0] = x + 0.05f * cosf(a);
+    left[1] = right[1] = y + 0.05f * sinf(a);
+    return true;
+}
+static bool __stdcall BoolProp(uint32_t device, int prop, int *err)
+{
+    Log("GetBoolTrackedDeviceProperty %u %d", device, prop);
+    if (err) *err = 0;
+    return prop == 6009 && Env("STUB_EYEGAZE", 0);
+}
+static uint32_t __stdcall StringProp(uint32_t device, int prop, char *buf, uint32_t size, int *err)
+{
+    const char *v = prop == 1000 ? "stub" : prop == 1001 ? "Stub Headset" : prop == 1005 ? "Stub" : prop == 1031 ? "1.0" : "";
+    const uint32_t n = (uint32_t)strlen(v) + 1;
+    Log("GetStringTrackedDeviceProperty %u %d", device, prop);
+    if (err) *err = 0;
+    if (buf && size >= n) memcpy(buf, v, n);
+    return n;
+}
 // The eyes and the head, for the app's translation labels: the eyes 64 mm apart; the head at
 // STUB_HEAD ("x y z yaw": metres and degrees turned to the left; default 0 1.6 0 0), standing space.
 // STUB_SWING ("degrees ms") swings it that far to each side, once to and fro in that time, by the
@@ -548,6 +579,9 @@ __declspec(dllexport) uint32_t VR_InitInternal2(int *err, int type, const char *
     g_overlay[44] = (void *)HideOverlay;
     g_system[8] = (void *)DXGIOutputInfo;
     g_system[30] = (void *)PollNextEvent;
+    g_system[22] = (void *)BoolProp;
+    g_system[28] = (void *)StringProp;
+    g_system[35] = (void *)FoveationCenter;
     g_system[47] = (void *)AcknowledgeQuit;
     g_overlay[8] = (void *)OvErrName;
     g_overlay[11] = (void *)SetFlag;

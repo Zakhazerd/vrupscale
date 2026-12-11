@@ -5,6 +5,7 @@
 #include "core.h"
 #include "gameres.h"
 #include "poses.h"
+#include "eyeprobe.h"
 #include "relay.h"
 #include "speech.h"
 #include "translate.h"
@@ -3746,6 +3747,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     bool gameResTest = false, updateTest = false, checkUpdate = false, changeLogTest = false, showChangeLog = false;
     bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false, posesTest = false;
     bool relayTest = false;
+    std::wstring probeReport;
+    int probeMinutes = 0;
     std::vector<std::wstring> sets;
     int waitMs = 3000;
     for (int i = 1; i < argc; ++i) {
@@ -3776,6 +3779,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         else if (a == L"--test-speech") speechTest = headless = true;         // self-test of the speech captions' parts (no sound, no network)
         else if (a == L"--test-poses") posesTest = headless = true;           // self-test of the head poses for the DLL (VRUPSCALE_TEST_OPENVR: a stand-in)
         else if (a == L"--test-relay") relayTest = headless = true;           // self-test of the VRCFaceTracking relay (loopback only)
+        else if (a == L"--probe-eyes") {   // what SteamVR's own eye tracking gives, next to Bigscreen's gaze (eyeprobe.h)
+            probeReport = next();
+            if (i + 1 < argc && argv[i + 1][0] >= L'0' && argv[i + 1][0] <= L'9') probeMinutes = _wtoi(next().c_str());
+            headless = true;
+        }
         else if (a == L"--dump-ui") { dumpDir = next(); headless = true; }   // the page's words for tools/gui_editor (needs --settings)
     }
     LocalFree(argv);
@@ -3804,6 +3812,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         }
         if (posesTest) code = app::PoseFeedSelfTest(out) ? 16 : code;
         if (relayTest) code = app::RelaySelfTest(out) ? 19 : code;
+        if (!probeReport.empty()) code = app::EyeProbe(probeReport, probeMinutes) ? 20 : code;
         if (!dumpDir.empty()) {
             const int d = DumpUi(dumpDir);
             code = d ? d : code;
