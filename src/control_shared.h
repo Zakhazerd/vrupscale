@@ -147,7 +147,8 @@ typedef struct VuStreamInfo {
 } VuStreamInfo;
 
 typedef struct VuGazeInfo {
-    int32_t source;                   // 0 none, 1 Bigscreen Beyond (its eye tracking client's VRCFT output)
+    int32_t source;                   // 0 none, 1 Bigscreen's block (its eye tracking client's VRCFT output, or Faballonia),
+                                      // 2 the gaze the app relays from VRCFaceTracking (VuGazeShare; since 0.7.0)
     int32_t live;                     // valid samples arriving now
     float rate;                       // samples per second
     float x, y;                       // latest gaze direction, tangents (x right, y up), before calibration
@@ -248,6 +249,31 @@ typedef struct VuPoseShare {
     float eyeToHead[2][12];           // each eye's pose in the head (IVRSystem::GetEyeToHeadTransform; left, right)
     VuPose ring[kVuPoseRing];
 } VuPoseShare;
+
+// The gaze the app relays from VRCFaceTracking ([eyes] relay, app/relay.cpp), for headsets whose eye tracking reaches
+// vrUPscale only through VRCFaceTracking: VRCFaceTracking sends its OSC to the app, which passes every packet on to
+// VRChat unchanged and takes the eyes from it. A mapping of its own beside the channel (the channel's name +
+// VU_GAZE_SUFFIX), which the DLL creates and the app writes (a seqlock), holding the newest sample in the layout of
+// Bigscreen's SharedGazeData (gaze.cpp's BeyondGaze), so that one reader serves both. The DLL takes it while
+// Bigscreen's own block has no valid sample (since 0.7.0). Not Bigscreen's block itself: VRCFaceTracking's Bigscreen
+// module reads that one, and would hand the relayed gaze back to VRCFaceTracking.
+#define VU_GAZE_SUFFIX L".gaze"
+enum : uint32_t { kVuGazeMagic = 0x5A475556u /* "VUGZ" */ };
+typedef struct VuGazeSample {         // SharedGazeData's layout
+    float lx, ly, lz, rx, ry, rz, cx, cy, cz;   // gaze directions: left, right, combined (x right, y up, z forward);
+                                      // 0 0 0 where not known
+    float confidence;
+    int64_t timestamp;                // GetTickCount64() when written (ms): the DLL takes no sample older than half a second
+    int32_t valid;
+    float leftClosed, rightClosed;    // 0 open .. 1 closed
+    uint32_t pad;                     // (SharedGazeData's tail padding: 64 bytes, as this header packs to 4)
+} VuGazeSample;
+typedef struct VuGazeShare {
+    uint32_t magic, size;             // set by the DLL
+    volatile int32_t seq;             // the app's seqlock over the sample
+    uint32_t reserved;
+    VuGazeSample sample;
+} VuGazeShare;
 
 typedef struct VuShared {
     uint32_t magic, layout, size, reserved0;

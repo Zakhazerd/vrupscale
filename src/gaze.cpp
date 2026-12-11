@@ -3,7 +3,9 @@
 // Source: Bigscreen Beyond 2e. Bigscreen's eye tracking client publishes each new gaze sample in a
 // named shared memory block, "VRCFTMemmapData" (its "VRCFT" output, the one Bigscreen's own
 // VRCFaceTracking module reads: github.com/BigscreenVR/VRCFT-Beyond). Any number of readers can
-// open it; nothing is sent back.
+// open it; nothing is sent back. Faballonia writes it too.
+// Other headsets: the gaze the app relays from VRCFaceTracking (app/relay.cpp), in a block of the
+// same layout beside the channel (VuGazeShare), taken while Bigscreen's has no valid sample.
 //
 // The gaze direction becomes a point in each eye's picture through that eye's projection, which
 // the app reads from SteamVR (IVRSystem::GetProjectionRaw) and passes on in the settings.
@@ -45,7 +47,11 @@ DWORD g_lastOpenTry = 0;
 bool g_loggedOpen = false;
 
 BeyondGaze g_last = {};
+LONGLONG g_bigQpc = 0;               // the last valid sample in Bigscreen's block
+int32_t g_relaySeq = 0;              // the relayed gaze's seqlock count last seen (0: none written)
+bool g_loggedRelay = false;
 bool g_have = false;                 // a usable sample has arrived
+int g_source = 0;                    // its source: 1 Bigscreen's block, 2 relayed from VRCFaceTracking
 float g_x = 0, g_y = 0;              // its direction as tangents (raw, before calibration)
 LONGLONG g_sampleQpc = 0;            // when it arrived
 int g_rateCount = 0;
@@ -119,16 +125,13 @@ bool Tangents(float x, float y, float z, float *tx, float *ty)
     return true;
 }
 
-void Poll(LONGLONG now)
+// One sample, from Bigscreen's block or the one the app relays from VRCFaceTracking (source 1 or 2): its direction
+// becomes the gaze, unless both eyes are closed. False if the sample isn't valid (its writer has no gaze to give).
+bool Take(const BeyondGaze &s, LONGLONG now, int source)
 {
-    if (!OpenMap()) return;
-    BeyondGaze s;
-    memcpy(&s, (const void *)g_view, sizeof(s));
-    if (memcmp(&s, &g_last, sizeof(s)) == 0) return;   // nothing new
-    g_last = s;
-    if (s.valid != 1) return;
+    if (s.valid != 1) return false;
     const bool openL = !(s.leftClosed > 0.7f), openR = !(s.rightClosed > 0.7f);
-    if (!openL && !openR) return;   // a blink
+    if (!openL && !openR) return true;   // a blink
     float tx, ty;
     bool ok = false;
     if (openL != openR)   // one eye closed (a wink, or that eye lost): its gaze is garbage, and the combined one averages it in
@@ -141,11 +144,12 @@ void Poll(LONGLONG now)
         else if (l) { tx = lx; ty = ly; ok = true; }
         else if (r) { tx = rx; ty = ry; ok = true; }
     }
-    if (!ok) return;
+    if (!ok) return true;
     g_x = tx;
     g_y = ty;
     g_have = true;
     g_sampleQpc = now;
+    g_source = source;
     ++g_rateCount;
     if (g_calState == kVuCalRunning) {
         const double t = Seconds(g_calStart, now);
@@ -153,6 +157,35 @@ void Poll(LONGLONG now)
             g_calX.push_back(tx);
             g_calY.push_back(ty);
         }
+    }
+    return true;
+}
+
+void Poll(LONGLONG now)
+{
+    if (OpenMap()) {
+        BeyondGaze s;
+        memcpy(&s, (const void *)g_view, sizeof(s));
+        if (memcmp(&s, &g_last, sizeof(s)) != 0) {   // something new
+            g_last = s;
+            if (Take(s, now, 1)) g_bigQpc = now;
+        }
+    }
+    // The gaze the app relays from VRCFaceTracking, while Bigscreen's block has no valid sample: with both, Bigscreen's
+    // own comes first (the tracker's, with no OSC between). A sample written more than kStaleSec ago (by an app that
+    // has stopped, before this DLL started) is not taken.
+    if (g_bigQpc && Seconds(g_bigQpc, now) < kStaleSec) return;
+    VuGazeSample r;
+    int32_t seq = 0;
+    if (!ControlRelayedGaze(&r, &seq) || seq == g_relaySeq) return;
+    g_relaySeq = seq;
+    if (seq == 0 || GetTickCount64() - (ULONGLONG)r.timestamp > (ULONGLONG)(kStaleSec * 1000.0)) return;
+    BeyondGaze s;
+    static_assert(sizeof(s) == sizeof(r), "the relayed gaze has Bigscreen's layout");
+    memcpy(&s, &r, sizeof(s));
+    if (Take(s, now, 2) && !g_loggedRelay) {
+        LOGI("eyes: reading the gaze the app relays from VRCFaceTracking");
+        g_loggedRelay = true;
     }
 }
 
@@ -284,8 +317,8 @@ bool GazeStartCalibration(const char *by)
     bool ok = false;
     if (g_cfg.mode == Mode::Bilinear || !g_cfg.enabled)
         snprintf(g_calMsg, sizeof(g_calMsg), "Calibration needs upscaling on, in Temporal or FSR 1 mode (the cross is drawn there).");
-    else if (!g_view)
-        snprintf(g_calMsg, sizeof(g_calMsg), "Calibration needs eye tracking: no data from the Beyond eye tracking client.");
+    else if (!g_view && !g_relaySeq)
+        snprintf(g_calMsg, sizeof(g_calMsg), "Calibration needs eye tracking: no gaze from Bigscreen's eye tracking or VRCFaceTracking.");
     else if (!Live(now))
         snprintf(g_calMsg, sizeof(g_calMsg), "Calibration needs eye tracking: no recent gaze data (headset on?).");
     else
@@ -341,8 +374,8 @@ void GazeFillStatus(VuGazeInfo &g)
     const LONGLONG now = Now();
     AcquireSRWLockShared(&g_lock);
     memset(&g, 0, sizeof(g));
-    g.source = g_view ? 1 : 0;
     g.live = Live(now) ? 1 : 0;
+    g.source = g.live ? g_source : g_view ? 1 : g_relaySeq ? 2 : 0;
     g.rate = g.live ? g_rate : 0.0f;
     g.x = g_x;
     g.y = g_y;

@@ -8,6 +8,7 @@
 
 struct VuGazeInfo;   // control_shared.h
 struct VuCapture;
+struct VuGazeSample;
 
 namespace vu {
 
@@ -626,6 +627,7 @@ void ControlPublishCapture(const VuCapture &c);
 uint32_t ControlCaptureAck();
 bool ControlPoseTurn(int eye, float r[9]);   // [temporal] headModel=pose: an eye's turn between the last two game frames
 bool ControlPoseFrame(int eye, float rel[12], float pose[12]);   // [temporal] frames: with its movement, and its pose now
+bool ControlRelayedGaze(VuGazeSample *s, int32_t *seq);   // the gaze the app relays from VRCFaceTracking (gaze.cpp)
 void ControlInit(bool realCompositor);
 void ControlTick();                  // caller holds g_workLock
 void ControlNoteCommandLists();

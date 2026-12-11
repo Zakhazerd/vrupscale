@@ -17,6 +17,9 @@ HANDLE g_captureEvent = nullptr;   // set for every capture published (the app w
 VuShared *g_sh = nullptr;
 HANDLE g_poseMap = nullptr;        // SteamVR's head poses, which the app writes ([temporal] headModel=pose)
 VuPoseShare *g_poses = nullptr;
+HANDLE g_gazeMap = nullptr;        // the gaze the app relays from VRCFaceTracking ([eyes] relay)
+VuGazeShare *g_gaze = nullptr;
+static_assert(sizeof(VuGazeSample) == 64 && offsetof(VuGazeShare, sample) == 16, "the relayed gaze's layout (SharedGazeData's)");
 int32_t g_lastSettingsSeq = 0;
 int32_t g_lastCmdSeq = 0;
 DWORD g_lastPublish = 0;
@@ -270,11 +273,31 @@ void ControlInit(bool realCompositor)
             g_poses->magic = kVuPosesMagic;
         }
     }
+    {   // the gaze the app relays from VRCFaceTracking: a mapping of its own as well (control_shared.h)
+        const DWORD gsize = (DWORD)((sizeof(VuGazeShare) + 4095) & ~4095u);
+        g_gazeMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, gsize, (name + VU_GAZE_SUFFIX).c_str());
+        const bool had = g_gazeMap && GetLastError() == ERROR_ALREADY_EXISTS;
+        g_gaze = g_gazeMap ? (VuGazeShare *)MapViewOfFile(g_gazeMap, FILE_MAP_ALL_ACCESS, 0, 0, gsize) : nullptr;
+        if (g_gaze) {
+            if (!had || g_gaze->magic != kVuGazeMagic) memset((void *)g_gaze, 0, sizeof(VuGazeShare));
+            g_gaze->size = sizeof(VuGazeShare);
+            MemoryBarrier();
+            g_gaze->magic = kVuGazeMagic;
+        }
+    }
     g_sh->size = sizeof(VuShared);
     g_sh->layout = kVuLayout;
     MemoryBarrier();
     g_sh->magic = kVuMagic;
     LOGI("control: channel for the vrUPscale app ready%s", existed ? " (the app is already running)" : "");
+}
+
+// The newest gaze sample the app relayed from VRCFaceTracking, and its seqlock count (a new sample has a new one; 0:
+// none written yet). False without the mapping.
+bool ControlRelayedGaze(VuGazeSample *s, int32_t *seq)
+{
+    if (!g_gaze || g_gaze->magic != kVuGazeMagic) return false;
+    return SeqRead(&g_gaze->seq, s, (const void *)&g_gaze->sample, sizeof(*s), seq);
 }
 
 // Each eye's turn between the last two game frames, from SteamVR's head poses the app sends: the rotation
