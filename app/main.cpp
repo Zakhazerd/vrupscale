@@ -5,6 +5,7 @@
 #include "core.h"
 #include "gameres.h"
 #include "poses.h"
+#include "relay.h"
 #include "speech.h"
 #include "translate.h"
 #include "ui.h"
@@ -43,7 +44,7 @@ namespace {
     X(DEFAULTS) X(SAVED) X(OPENLOG) X(OPENFOLDER) X(STATUS) X(DETAIL) X(TEXLIST) X(TEXHINT) X(EVENTS)                             \
     X(TICKALL) X(SHARPHIST) X(BILEDGES) X(GAMERES) X(GAZEFOLLOW) X(GAZESHOW) X(CALIBRATE) X(CALCLEAR)                             \
     X(GAZESTATUS) X(CALSTATUS) X(UPDATE) X(CHANGELOG) X(WITHVR) X(SHARPAREA) X(SHARPAREAVAL) X(FXAA)                              \
-    X(TRANSLATE) X(TRKEY) X(TRCOPY) X(TRSTATUS) X(OFLOW) X(SPEECH) X(DWARP) X(TPRESET) X(TPRESETHINT)
+    X(TRANSLATE) X(TRKEY) X(TRCOPY) X(TRSTATUS) X(OFLOW) X(SPEECH) X(DWARP) X(TPRESET) X(TPRESETHINT) X(RELAY)
 enum : int {
     IDC_FIRST_ = 99,
 #define VU_ID(n) IDC_##n,
@@ -134,6 +135,8 @@ volatile LONG g_linkTr = 0;
 // Captions for speech (speech.h): the switch ([speech] enabled), and the lasting connection for its caption bar.
 bool g_speechOn = false;
 volatile LONG g_linkSp = 0;
+// The VRCFaceTracking relay (relay.h): the switch ([eyes] relay); its ports are [eyes] relayPort and relayTo, file only.
+bool g_relayOn = false;
 bool g_vrSeen = false;               // SteamVR ran during this run
 bool g_vrQuitting = false;           // SteamVR asked the app to quit; its processes are still closing
 bool g_closingWithVR = false;
@@ -338,28 +341,54 @@ void SyncListChecks();
 float ActiveArea() { return g_s.gazeFollow ? g_s.gazeArea : g_s.temporalArea; }
 float &ActiveSharpArea() { return g_s.gazeFollow ? g_s.gazeSharpArea : g_s.sharpArea; }
 
+// The VRCFaceTracking relay's ports: [eyes] relayPort and relayTo, file only.
+int RelayPortSetting(const wchar_t *key, int def)
+{
+    const int v = _wtoi(app::ReadIniString(L"eyes", key).c_str());
+    return v > 0 && v < 65536 ? v : def;
+}
+
+void SyncRelay()
+{
+    app::RelayConfigure(g_relayOn, RelayPortSetting(L"relayPort", app::kRelayPort), RelayPortSetting(L"relayTo", app::kRelayToPort));
+}
+
 // The Eye tracking card: what the tracker is doing, and the calibration.
 void UpdateGazeUi()
 {
     const bool areaModes = g_s.mode != kVuModeBilinear;   // Temporal and FSR 1 have the area
     const VuGazeInfo &gz = g_st.gaze;
+    const app::RelayStatus rs = app::RelayGetStatus();
+    const bool relayHears = rs.on && rs.listening && rs.packetsPerSec > 0;
+    const wchar_t *const src = gz.source == 2 ? L"VRCFaceTracking" : L"Bigscreen eye tracking";
     std::wstring st;
-    if (g_live) {
-        if (gz.source == 0)
-            st = L"No eye tracking data. In Bigscreen's Beyond Eyetracking client, switch on VRCFT.";
+    if (g_relayOn && rs.on && !rs.listening && !rs.error.empty()) {
+        st = Fmt(L"VRCFaceTracking relay: %ls. [eyes] relayPort in the settings file sets another port.", rs.error.c_str());
+    } else if (g_live) {
+        if (gz.source == 0 && !g_relayOn)
+            st = L"No eye tracking data. Bigscreen Beyond: switch on VRCFT in its Eyetracking client. Other headsets: the "
+                 L"VRCFaceTracking relay.";
+        else if (gz.source == 0)
+            st = relayHears ? std::wstring(L"VRCFaceTracking reaches vrUPscale, but sends no eye data.")
+                            : Fmt(L"Waiting for VRCFaceTracking. Set its OSC out port to %d.", rs.port);
         else if (!gz.live)
-            st = L"Bigscreen eye tracking found, but no gaze right now (headset off, or its client paused).";
+            st = gz.source == 2 ? L"VRCFaceTracking found, but no gaze right now."
+                                : L"Bigscreen eye tracking found, but no gaze right now (headset off, or its client paused).";
         else if (!g_s.gazeFollow)
-            st = Fmt(L"Bigscreen eye tracking, %.0f updates/s. Switch on Follow gaze to use it.", gz.rate);
+            st = Fmt(L"%ls, %.0f updates/s. Switch on Follow gaze to use it.", src, gz.rate);
         else if (!areaModes)
             st = L"Following the gaze works in Temporal and FSR 1 mode.";
         else if (g_s.gazeArea >= 0.995f)
             st = L"The area is \"all\": nothing to move. Lower it to follow the gaze.";
         else
-            st = Fmt(L"The area follows your gaze (Bigscreen eye tracking, %.0f updates/s).", gz.rate);
+            st = Fmt(L"The area follows your gaze (%ls, %.0f updates/s).", src, gz.rate);
+    } else if (g_relayOn) {
+        st = relayHears ? std::wstring(L"VRCFaceTracking reaches vrUPscale and goes on to VRChat. Its gaze is used once SteamVR runs.")
+                        : Fmt(L"Waiting for VRCFaceTracking. Set its OSC out port to %d.", rs.port);
     } else {
         st = app::EyeTrackerPresent() ? L"Bigscreen eye tracking is running. It is used once SteamVR runs."
-                                      : L"For Bigscreen Beyond 2e: start its Eyetracking client and switch on VRCFT there.";
+                                      : L"For Bigscreen Beyond 2e: start its Eyetracking client and switch on VRCFT there. "
+                                        L"Other headsets: the VRCFaceTracking relay.";
     }
     SetText(IDC_GAZESTATUS, st);
 
@@ -447,6 +476,7 @@ void ModelToUi()
     SetCheck(IDC_DWARP, g_s.depthWarp != 0);
     SetCheck(IDC_GAZEFOLLOW, g_s.gazeFollow != 0);
     SetCheck(IDC_GAZESHOW, g_s.gazeShow != 0);
+    SetCheck(IDC_RELAY, g_relayOn);
     SetCheck(IDC_WITHVR, g_withVR);
     SetCheck(IDC_TRANSLATE, g_s.translate != 0);
     SetCheck(IDC_SPEECH, g_speechOn);
@@ -1749,8 +1779,9 @@ void CreateControls()
     const RectF Y = kCardEye;
     AddWidget(IDC_GAZEFOLLOW, Kind::Toggle, { Y.r() - 64, Y.y + 15, 44, 26 }, L"");
     AddWidget(IDC_GAZESHOW, Kind::Toggle, { Y.x + 20, Y.y + 108, Y.w - 40, 26 }, L"Show gaze", ui::BtnOutline, L"a green ring in VR");
-    AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 146, 112, 32 }, L"Calibrate", ui::BtnPrimary);
-    AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 146, 150, 32 }, L"Clear calibration");
+    AddWidget(IDC_RELAY, Kind::Toggle, { Y.x + 20, Y.y + 138, Y.w - 40, 26 }, L"VRCFaceTracking relay");
+    AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 176, 112, 32 }, L"Calibrate", ui::BtnPrimary);
+    AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 176, 150, 32 }, L"Clear calibration");
     AddWidget(IDC_WITHVR, Kind::Toggle, { V.x + 20, V.y + 230, V.w - 40, 26 }, L"Start with SteamVR", ui::BtnOutline,
               L"and close with it");
     AddWidget(IDC_DEFAULTS, Kind::Button, { V.x + 20, V.y + 270, 150, 32 }, L"Restore defaults");
@@ -2113,15 +2144,23 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"time at every refresh. Temporal mode only. Default off. Ctrl+F12 in VR.";
     case IDC_GAZEFOLLOW:
         title = L"Follow gaze";
-        return L"Bigscreen Beyond 2e eye tracking: the area (temporal detail, or FSR 1) moves to where you look, so the "
+        return L"Eye tracking: the area (temporal detail, or FSR 1) moves to where you look, so the "
                L"sharp part of the picture is wherever your eyes are. It moves once your gaze leaves a small zone around the "
                L"area's centre (2% of the width); in Temporal mode the strip it uncovers catches up within a few frames. "
                L"While following, the area has its own size, 40% by default (the Temporal area slider sets it). Needs "
-               L"Bigscreen's eye tracking client with its VRCFT output on. Greyed out in Bilinear mode.";
+               L"Bigscreen's eye tracking client with its VRCFT output on, or another headset's eye tracking through the "
+               L"VRCFaceTracking relay. Greyed out in Bilinear mode.";
     case IDC_GAZESHOW:
         title = L"Show gaze";
         return L"Draws a green ring in VR where vrUPscale thinks you look. Use it to check the calibration: the ring should "
                L"sit on whatever you look at. Greyed out in Bilinear mode.";
+    case IDC_RELAY:
+        title = L"VRCFaceTracking relay";
+        return Fmt(L"Eye tracking for headsets other than the Bigscreen Beyond, from VRCFaceTracking. In VRCFaceTracking's "
+                   L"settings, set the OSC out port to %d: vrUPscale passes everything on to VRChat and reads the eyes from it. "
+                   L"VRChat gets face tracking only while vrUPscale runs, so set the port back to %d when you turn this off. "
+                   L"Default off.",
+                   RelayPortSetting(L"relayPort", app::kRelayPort), RelayPortSetting(L"relayTo", app::kRelayToPort));
     case IDC_CALIBRATE:
         title = L"Calibrate";
         return L"A cross appears straight ahead in both eyes: look at its centre until it goes (about 3 seconds). The "
@@ -2345,7 +2384,7 @@ void DrawPage(ui::Canvas &c, const PageView &v)
     const ui::Widget *gf = W(IDC_GAZEFOLLOW);
     c.Text(ui::F_SMALL, L"Follow gaze", gf->r.x - 10, ui::Mid(ui::F_SMALL, gf->r.cy()), col::inkSoft, 2);
     c.Wrap(ui::F_SMALL, TextOf(IDC_GAZESTATUS), { Y.x + 20, Y.y + 52, Y.w - 40, 51 }, 17, col::inkSoft, 3);
-    c.Wrap(ui::F_SMALL, TextOf(IDC_CALSTATUS), { Y.x + 20, Y.y + 190, Y.w - 40, 51 }, 17, col::inkSoft, 3);
+    c.Wrap(ui::F_SMALL, TextOf(IDC_CALSTATUS), { Y.x + 20, Y.y + 220, Y.w - 40, 51 }, 17, col::inkSoft, 3);
 
     // Temporal
     const RectF T = kCardTemp;
@@ -2732,6 +2771,12 @@ void OnToggle(int id)
     case IDC_DWARP: g_s.depthWarp = w->on; Changed(true); break;
     case IDC_GAZEFOLLOW: g_s.gazeFollow = w->on; ModelToUi(); Changed(true); break;   // (the area shows its value for this state)
     case IDC_GAZESHOW: g_s.gazeShow = w->on; Changed(true); break;
+    case IDC_RELAY:   // (not part of the settings the DLL shares: the app's own)
+        g_relayOn = w->on;
+        app::WriteIniString(L"eyes", L"relay", g_relayOn ? L"1" : L"0");
+        SyncRelay();
+        UpdateGazeUi();
+        break;
     case IDC_WITHVR: OnWithVrToggle(w->on); break;
     case IDC_TRANSLATE:
         g_s.translate = w->on;
@@ -2997,6 +3042,9 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_gameRes = ReadAppString(L"manageResolution") != L"0";
         g_withVR = ReadAppString(L"withSteamVR") != L"0";
         g_vrPage = ReadAppString(L"dashboard") != L"0";
+        g_relayOn = app::ReadIniString(L"eyes", L"relay") == L"1";
+        app::RelayStart();   // (first: while it is on, VRChat gets VRCFaceTracking's face tracking only through it)
+        SyncRelay();
         CreateControls();
         ModelToUi();
         RefreshInstall(true);
@@ -3173,6 +3221,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         app::TranslateStop();   // (its labels go while the connection is still there)
         app::SpeechStop();      // (its bar too, and its helper process ends)
         app::PoseFeedStop();
+        app::RelayStop();
         StopLink();   // (after the restore, which may use its connection)
         KillTimer(h, TIMER_SAVE);
         KillTimer(h, TIMER_REPLAN);
@@ -3412,6 +3461,7 @@ int DumpUi(const std::wstring &dir)
     g_gameRes = ReadAppString(L"manageResolution") != L"0";
     g_withVR = ReadAppString(L"withSteamVR") != L"0";
     g_speechOn = app::ReadIniString(L"speech", L"enabled") == L"1";
+    g_relayOn = app::ReadIniString(L"eyes", L"relay") == L"1";
     CreateControls();
     {
         std::wstring status, detail;
@@ -3694,6 +3744,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     std::wstring statusFile, steamvr, gameRes, report, dumpDir;
     bool gameResTest = false, updateTest = false, checkUpdate = false, changeLogTest = false, showChangeLog = false;
     bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false, posesTest = false;
+    bool relayTest = false;
     std::vector<std::wstring> sets;
     int waitMs = 3000;
     for (int i = 1; i < argc; ++i) {
@@ -3723,6 +3774,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         else if (a == L"--test-translate") translateTest = headless = true;   // self-test of the translation's parts (no network)
         else if (a == L"--test-speech") speechTest = headless = true;         // self-test of the speech captions' parts (no sound, no network)
         else if (a == L"--test-poses") posesTest = headless = true;           // self-test of the head poses for the DLL (VRUPSCALE_TEST_OPENVR: a stand-in)
+        else if (a == L"--test-relay") relayTest = headless = true;           // self-test of the VRCFaceTracking relay (loopback only)
         else if (a == L"--dump-ui") { dumpDir = next(); headless = true; }   // the page's words for tools/gui_editor (needs --settings)
     }
     LocalFree(argv);
@@ -3750,6 +3802,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
             ui::Shutdown();
         }
         if (posesTest) code = app::PoseFeedSelfTest(out) ? 16 : code;
+        if (relayTest) code = app::RelaySelfTest(out) ? 19 : code;
         if (!dumpDir.empty()) {
             const int d = DumpUi(dumpDir);
             code = d ? d : code;
