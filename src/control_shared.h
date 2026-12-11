@@ -124,7 +124,10 @@ typedef struct VuSettings {
                                   // an older app = the default flow)
     int32_t depthWarp;            // [temporal] depthWarp: 1 = a frame shown again is moved by the eye's movement since it
                                   // was rendered, by its depth in alpha (an experiment, since 0.7.0; 0 from an older app = off)
-    int32_t reserved[9];
+    float eyeYaw[2];              // [eyes] cant: each eye's picture turned in the head (SteamVR's eye-to-head transform;
+                                  // radians, + to the right), for screens angled in the headset (since 0.7.0; 0 from an
+                                  // older app = straight ahead)
+    int32_t reserved[7];
 } VuSettings;
 
 typedef struct VuTexInfo {

@@ -155,6 +155,8 @@ static void Clamp(VuSettings &s)
     for (float &o : s.gazeOffset) o = cl(o, -1.0f, 1.0f);
     for (float &p : s.eyeProj)
         if (!(p == p) || p > 100.0f || p < -100.0f) p = 0.0f;
+    for (float &a : s.eyeYaw)
+        if (!(a == a) || a > 0.8f || a < -0.8f) a = 0.0f;   // (over 45 degrees: not a headset's screen)
     s.sharpness = cl(s.sharpness, 0.0f, 1.0f);
     s.maxWeight = cl(s.maxWeight, 0.1f, 64.0f);
     s.localTrust = cl(s.localTrust, 0.0f, 1.0f);
@@ -218,6 +220,11 @@ bool LoadSettings(const std::wstring &p, VuSettings &s, bool *adjusted)
         float v[8] = {};
         if (swscanf(pr.c_str(), L"%f %f %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8)
             memcpy(s.eyeProj, v, sizeof(v));
+    }
+    {   // each eye's picture turned in the head: "l r", degrees, + to the right (SteamVR's, for angled screens)
+        float v[2] = {};
+        if (swscanf(IniStr(p, L"eyes", L"cant").c_str(), L"%f %f", &v[0], &v[1]) == 2)
+            for (int i = 0; i < 2; ++i) s.eyeYaw[i] = v[i] * 0.01745329f;
     }
     {   // The calibration. Versions up to 0.6.7 kept it as offsetX / offsetY, measured against a cross
         // they put too low (control_shared.h): taken from there, once, while there is no "offset".
@@ -317,6 +324,7 @@ bool SaveSettings(const std::wstring &p, const VuSettings &s)
         if (known) {
             const float *v = s.eyeProj;
             put(L"eyes", L"projection", Fmt(L"%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]));
+            put(L"eyes", L"cant", Fmt(L"%.3f %.3f", s.eyeYaw[0] * 57.29578f, s.eyeYaw[1] * 57.29578f));   // (asked with it)
         }
     }
     std::wstring ex;
@@ -346,6 +354,8 @@ bool SameSettings(const VuSettings &a, const VuSettings &b)
         if (a.exclude[i] != b.exclude[i]) return false;
     for (int i = 0; i < 8; ++i)   // (saved to 5 decimals)
         if (fabsf(a.eyeProj[i] - b.eyeProj[i]) > 0.0001f) return false;
+    for (int i = 0; i < 2; ++i)   // (saved to 3 decimals of a degree)
+        if (fabsf(a.eyeYaw[i] - b.eyeYaw[i]) > 0.0001f) return false;
     return true;
 }
 

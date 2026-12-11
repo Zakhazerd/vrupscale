@@ -1026,7 +1026,7 @@ void RefreshInstall(bool force)
 struct ProjResult {
     uint32_t pid = 0;
     bool ok = false;
-    float p[8] = {};
+    float p[8] = {}, yaw[2] = {};
     std::wstring error;
 };
 
@@ -1034,7 +1034,7 @@ DWORD WINAPI ProjThread(LPVOID pid)
 {
     ProjResult *r = new ProjResult();
     r->pid = (uint32_t)(uintptr_t)pid;
-    r->ok = app::GetEyeProjection(r->p, r->error);
+    r->ok = app::GetEyeProjection(r->p, r->yaw, r->error);
     if (!PostMessageW(g_wnd, WM_APP_PROJ, 0, (LPARAM)r)) delete r;
     return 0;
 }
@@ -1045,8 +1045,10 @@ void OnProjection(ProjResult *r)
         g_projPid = r->pid;
         bool same = true;
         for (int i = 0; i < 8; ++i) same = same && fabsf(r->p[i] - g_s.eyeProj[i]) < 0.0001f;
+        for (int i = 0; i < 2; ++i) same = same && fabsf(r->yaw[i] - g_s.eyeYaw[i]) < 0.0001f;
         if (!same) {
             memcpy(g_s.eyeProj, r->p, sizeof(r->p));
+            memcpy(g_s.eyeYaw, r->yaw, sizeof(r->yaw));
             Changed(true);
         }
     }   // else: asked again in a while
@@ -2763,6 +2765,7 @@ void OnButton(int id)
         d.excludeCount = g_s.excludeCount;
         memcpy(d.gazeOffset, g_s.gazeOffset, sizeof(d.gazeOffset));   // and what was measured: the calibration
         memcpy(d.eyeProj, g_s.eyeProj, sizeof(d.eyeProj));            // and SteamVR's projection
+        memcpy(d.eyeYaw, g_s.eyeYaw, sizeof(d.eyeYaw));
         g_s = d;
         SetTPreset(TPresetOf(g_s));   // Quality (from Custom too)
         if (g_speechOn) SetSpeech(false);

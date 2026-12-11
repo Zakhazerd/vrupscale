@@ -231,6 +231,16 @@ void ToPicture(int side, float tx, float ty, float *u, float *v)
 {
     float l, r, top, bottom;
     Proj(side, l, r, top, bottom);
+    // The gaze is the head's; an eye's picture can be turned in the head (screens angled outward, as on
+    // Pimax's headsets: SteamVR's eye-to-head transform, which the app passes on). Into the eye's own frame.
+    const float yaw = side == 0 || side == 1 ? g_cfg.eyeYaw[side] : 0.0f;
+    if (yaw != 0.0f) {
+        const float c = cosf(yaw), s = sinf(yaw), z = tx * s + c;
+        if (z > 0.05f) {
+            tx = (tx * c - s) / z;
+            ty = ty / z;
+        }
+    }
     *u = std::min(1.0f, std::max(0.0f, (tx - l) / (r - l)));
     *v = std::min(1.0f, std::max(0.0f, (top - ty) / (top - bottom)));
 }

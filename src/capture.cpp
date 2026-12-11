@@ -241,7 +241,8 @@ void Ahead(int side, float *u, float *v)
     const float l = p[0] < p[1] ? p[0] : p[1], r = p[0] < p[1] ? p[1] : p[0];
     const float lo = p[2] < p[3] ? p[2] : p[3], hi = p[2] < p[3] ? p[3] : p[2];
     if (!(r - l > 0.1f) || !(hi - lo > 0.1f) || !(l < 0 && r > 0 && lo < 0 && hi > 0)) return;
-    *u = -l / (r - l);
+    const float t = -tanf(g_cfg.eyeYaw[side]);   // the head's straight ahead, in a picture turned in the head
+    *u = std::min(1.0f, std::max(0.0f, (t - l) / (r - l)));
     *v = hi / (hi - lo);
 }
 

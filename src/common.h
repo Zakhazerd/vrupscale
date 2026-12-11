@@ -165,6 +165,7 @@ struct Config {
     bool gazeShow = false;           // draw a ring at the gaze
     float gazeOffset[2] = {};        // calibration (tangents, x right, y up), subtracted from the gaze
     float eyeProj[8] = {};           // per-eye projection tangents l, r, t, b (left, right eye), from SteamVR via the app
+    float eyeYaw[2] = {};            // each eye's picture turned in the head (radians, + to the right): angled screens; the app's
     float gazeDeadzone = 0.02f;      // the area moves once the gaze is this far (fraction of the width) from its centre
     float temporalArea = 0.6f;       // width and height of the part with history / FSR 1 (1 = everything) ...
     float gazeArea = 0.4f;           // ... and the same while it follows the gaze (it is where you look: smaller does)

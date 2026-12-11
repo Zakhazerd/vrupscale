@@ -246,17 +246,22 @@ bool SetViaApi(const char *appKey, const GameResJob &job, GameResResult &r)
 
 } // namespace
 
-bool GetEyeProjection(float out[8], std::wstring &error)
+bool GetEyeProjection(float out[8], float yaw[2], std::wstring &error)
 {
+    yaw[0] = yaw[1] = 0.0f;
     VrSession vr;
     if (!vr.Open(error)) return false;
     // VR_IVRSystem_FnTable (openvr_capi.h): GetRecommendedRenderTargetSize, GetProjectionMatrix,
     // GetProjectionRaw, ... (the first entries have kept their place in every version)
     typedef void(__stdcall * PFN_ProjectionRaw)(int eye, float *l, float *r, float *t, float *b);
+    struct RawM34 { float m[3][4]; };
+    typedef RawM34(__stdcall * PFN_EyeToHead)(int eye);   // IVRSystem_026's slot 5, as poses.cpp reads it
     void **sys = nullptr;
+    bool v26 = false;
     for (const char *v : { "FnTable:IVRSystem_026", "FnTable:IVRSystem_023", "FnTable:IVRSystem_022", "FnTable:IVRSystem_021",
                            "FnTable:IVRSystem_020", "FnTable:IVRSystem_019" }) {
         sys = (void **)vr.Interface(v);
+        v26 = sys && strcmp(v, "FnTable:IVRSystem_026") == 0;
         if (sys) break;
     }
     bool ok = sys != nullptr;
@@ -266,6 +271,12 @@ bool GetEyeProjection(float out[8], std::wstring &error)
         for (int i = 0; i < 8; ++i) ok = ok && out[i] == out[i] && fabsf(out[i]) < 100.0f;
         ok = ok && out[1] > out[0] && out[5] > out[4] && out[2] != out[3];
         if (!ok) error = L"SteamVR reported no usable projection";
+        if (ok && v26)   // the eye's forward (-z) in the head: turned right when its x is positive
+            for (int eye = 0; eye < 2; ++eye) {
+                const RawM34 m = ((PFN_EyeToHead)sys[5])(eye);
+                const float a = atan2f(-m.m[0][2], m.m[2][2]);
+                yaw[eye] = a == a && fabsf(a) < 0.8f ? a : 0.0f;
+            }
     } else {
         error = L"this SteamVR doesn't offer IVRSystem to other programs";
     }

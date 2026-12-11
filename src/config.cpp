@@ -177,6 +177,11 @@ bool LoadConfig(Config &c, std::wstring *pathOut)
         if (swscanf(pr.c_str(), L"%f %f %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8)
             memcpy(c.eyeProj, v, sizeof(v));
     }
+    {   // "l r": each eye's picture turned in the head, degrees, + to the right (the app writes it)
+        float v[2] = {};
+        if (swscanf(ReadStr(ini, L"eyes", L"cant", L"").c_str(), L"%f %f", &v[0], &v[1]) == 2)
+            for (int i = 0; i < 2; ++i) c.eyeYaw[i] = v[i] * 0.01745329f;
+    }
     {   // the calibration, "x y". Until the app has written it: offsetX / offsetY, where versions up
         // to 0.6.7 kept it, with the vertical part moved by their error (control_shared.h)
         std::wstring o = ReadStr(ini, L"eyes", L"offset", L"");
@@ -265,6 +270,10 @@ void SanitizeConfig(Config &c)
         o = o < -1.0f ? -1.0f : (o > 1.0f ? 1.0f : o);
     }
     for (float &p : c.eyeProj) fin(p, 0.0f);
+    for (float &a : c.eyeYaw) {
+        fin(a, 0.0f);
+        if (a < -0.8f || a > 0.8f) a = 0.0f;   // (over 45 degrees: not a headset's screen)
+    }
     fin(c.gazeDeadzone, d.gazeDeadzone);
     c.gazeDeadzone = c.gazeDeadzone < 0.0f ? 0.0f : (c.gazeDeadzone > 0.3f ? 0.3f : c.gazeDeadzone);
     if (c.localGate < 0.0f) c.localGate = 0.0f;

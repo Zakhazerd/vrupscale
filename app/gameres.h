@@ -67,7 +67,9 @@ int ReadGameResolutionFile(const std::wstring &file, const char *appKey);
 
 // Each eye's projection as SteamVR reports it (IVRSystem::GetProjectionRaw: tangents left, right,
 // top, bottom; left eye then right), through OpenVR as a background app. SteamVR must be running.
-bool GetEyeProjection(float out[8], std::wstring &error);
+// yaw: each eye's picture turned in the head (GetEyeToHeadTransform; radians, + to the right), for
+// screens angled in the headset; 0 where this SteamVR's interface doesn't give it.
+bool GetEyeProjection(float out[8], float yaw[2], std::wstring &error);
 
 // Bigscreen's eye tracking client is publishing gaze data (its "VRCFT" output).
 bool EyeTrackerPresent();

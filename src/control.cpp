@@ -88,6 +88,7 @@ void ConfigToSettings(const Config &c, VuSettings &s)
     s.gazeOffset[0] = c.gazeOffset[0];
     s.gazeOffset[1] = c.gazeOffset[1];
     memcpy(s.eyeProj, c.eyeProj, sizeof(s.eyeProj));
+    memcpy(s.eyeYaw, c.eyeYaw, sizeof(s.eyeYaw));
     s.sharpness = c.sharpness;
     s.tint = c.tint;
     s.hotkeys = c.hotkeys;
@@ -127,6 +128,7 @@ void SettingsToConfig(const VuSettings &s, Config &c)
     c.gazeOffset[0] = s.gazeOffset[0];
     c.gazeOffset[1] = s.gazeOffset[1];
     memcpy(c.eyeProj, s.eyeProj, sizeof(c.eyeProj));
+    memcpy(c.eyeYaw, s.eyeYaw, sizeof(c.eyeYaw));
     c.sharpness = s.sharpness;
     c.tint = s.tint != 0;
     c.hotkeys = s.hotkeys != 0;
@@ -461,6 +463,7 @@ const FileField kFileFields[] = {
     VU_FIELD(gazeArea, 0.006f, "gazeArea"), VU_FIELD(sharpArea, 0.006f, "sharpnessArea"),
     VU_FIELD(gazeSharpArea, 0.006f, "gazeSharpnessArea"), VU_FIELD(fxaa, 0.0f, "fxaa"),
     VU_FIELD(translate, 0.0f, "translate"), VU_FIELD(fsrFlow, 0.0f, "opticalFlow"), VU_FIELD(depthWarp, 0.0f, "depthWarp"),
+    VU_FIELD(eyeYaw, 0.0002f, "cant"),
 };
 #undef VU_FIELD
 static_assert(offsetof(VuSettings, exclude) == offsetof(VuSettings, excludeCount) + 4, "excludeCount, then exclude");
