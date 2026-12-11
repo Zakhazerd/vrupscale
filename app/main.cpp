@@ -363,11 +363,11 @@ void UpdateGazeUi()
     const wchar_t *const src = gz.source == 2 ? L"VRCFaceTracking" : L"Bigscreen eye tracking";
     std::wstring st;
     if (g_relayOn && rs.on && !rs.listening && !rs.error.empty()) {
-        st = Fmt(L"VRCFaceTracking relay: %ls. [eyes] relayPort in the settings file sets another port.", rs.error.c_str());
+        st = Fmt(L"VRCFT relay: %ls. [eyes] relayPort in the settings file sets another port.", rs.error.c_str());
     } else if (g_live) {
         if (gz.source == 0 && !g_relayOn)
             st = L"No eye tracking data. Bigscreen Beyond: switch on VRCFT in its Eyetracking client. Other headsets: the "
-                 L"VRCFaceTracking relay.";
+                 L"VRCFT relay.";
         else if (gz.source == 0)
             st = relayHears ? std::wstring(L"VRCFaceTracking reaches vrUPscale, but sends no eye data.")
                             : Fmt(L"Waiting for VRCFaceTracking. Set its OSC out port to %d.", rs.port);
@@ -388,7 +388,7 @@ void UpdateGazeUi()
     } else {
         st = app::EyeTrackerPresent() ? L"Bigscreen eye tracking is running. It is used once SteamVR runs."
                                       : L"For Bigscreen Beyond 2e: start its Eyetracking client and switch on VRCFT there. "
-                                        L"Other headsets: the VRCFaceTracking relay.";
+                                        L"Other headsets: the VRCFT relay.";
     }
     SetText(IDC_GAZESTATUS, st);
 
@@ -1779,7 +1779,8 @@ void CreateControls()
     const RectF Y = kCardEye;
     AddWidget(IDC_GAZEFOLLOW, Kind::Toggle, { Y.r() - 64, Y.y + 15, 44, 26 }, L"");
     AddWidget(IDC_GAZESHOW, Kind::Toggle, { Y.x + 20, Y.y + 108, Y.w - 40, 26 }, L"Show gaze", ui::BtnOutline, L"a green ring in VR");
-    AddWidget(IDC_RELAY, Kind::Toggle, { Y.x + 20, Y.y + 138, Y.w - 40, 26 }, L"VRCFaceTracking relay");
+    AddWidget(IDC_RELAY, Kind::Toggle, { Y.x + 20, Y.y + 138, Y.w - 40, 26 }, L"VRCFT relay", ui::BtnOutline,
+              L"other headsets");
     AddWidget(IDC_CALIBRATE, Kind::Button, { Y.x + 20, Y.y + 176, 112, 32 }, L"Calibrate", ui::BtnPrimary);
     AddWidget(IDC_CALCLEAR, Kind::Button, { Y.x + 142, Y.y + 176, 150, 32 }, L"Clear calibration");
     AddWidget(IDC_WITHVR, Kind::Toggle, { V.x + 20, V.y + 230, V.w - 40, 26 }, L"Start with SteamVR", ui::BtnOutline,
@@ -2149,14 +2150,14 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"area's centre (2% of the width); in Temporal mode the strip it uncovers catches up within a few frames. "
                L"While following, the area has its own size, 40% by default (the Temporal area slider sets it). Needs "
                L"Bigscreen's eye tracking client with its VRCFT output on, or another headset's eye tracking through the "
-               L"VRCFaceTracking relay. Greyed out in Bilinear mode.";
+               L"VRCFT relay. Greyed out in Bilinear mode.";
     case IDC_GAZESHOW:
         title = L"Show gaze";
         return L"Draws a green ring in VR where vrUPscale thinks you look. Use it to check the calibration: the ring should "
                L"sit on whatever you look at. Greyed out in Bilinear mode.";
     case IDC_RELAY:
-        title = L"VRCFaceTracking relay";
-        return Fmt(L"Eye tracking for headsets other than the Bigscreen Beyond, from VRCFaceTracking. In VRCFaceTracking's "
+        title = L"VRCFT relay";
+        return Fmt(L"Eye tracking for headsets other than the Bigscreen Beyond, from VRCFaceTracking (VRCFT). In VRCFaceTracking's "
                    L"settings, set the OSC out port to %d: vrUPscale passes everything on to VRChat and reads the eyes from it. "
                    L"VRChat gets face tracking only while vrUPscale runs, so set the port back to %d when you turn this off. "
                    L"Default off.",
