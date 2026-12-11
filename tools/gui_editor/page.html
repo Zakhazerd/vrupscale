@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vrUPscale page text</title>
+<meta name="claude:search" content="An editable copy of the vrUPscale app's settings page: every label, note, status line, tooltip and message box, laid over a picture of the page as the app draws it. Click a text to rewrite it, mouse over a control to read its tooltip and pin it to edit, and collect the changes in a list. Looks like the app's grey and cardboard page with rounded cards; a copy editor or text review tool for a desktop app's interface.">
+<style>
+@font-face{font-family:Brand;src:url(fonts/rubik-800.ttf)}
+@font-face{font-family:Body;src:url(fonts/rubik-400.ttf)}
+@font-face{font-family:Body;font-weight:700;src:url(fonts/rubik-700.ttf)}
+:root{color-scheme:light dark;--bg:light-dark(#e0e0e0,#17191c);--ink:light-dark(#21252c,#ececee);--soft:light-dark(#50555e,#a7abb3);--panel:light-dark(#f1f1f1,#23262b);--line:light-dark(#c6c8cc,#3b3f46);--blue:#1dadff;--deep:light-dark(#0074c4,#7cc8ff);--hi:light-dark(#fff1b8,#4d4318);--red:light-dark(#c4302b,#ff8a80);--green:light-dark(#2e7d32,#8bd48f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 Body,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+button{font:700 14px/1 Body,system-ui,sans-serif;color:var(--ink);background:transparent;border:2px solid var(--ink);border-radius:999px;padding:9px 16px;min-height:40px;cursor:pointer}
+button:hover{background:color-mix(in srgb,var(--ink) 8%,transparent)}
+button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--deep);outline-offset:2px}
+button.on{background:var(--blue);color:#21252c;border-color:#21252c}
+button.small{min-height:32px;padding:5px 12px;font-size:13px}
+header{padding:18px max(16px,3vw) 10px}
+h1{font:800 clamp(28px,4vw,40px)/1.05 Brand,system-ui,sans-serif;margin:0 0 6px}
+h1 b{color:var(--deep)}
+.how{margin:0;color:var(--soft);max-width:70ch;font-size:15px}
+.states{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.work{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:18px;padding:8px max(16px,3vw) 18px;align-items:start}
+@media(max-width:1100px){.work{grid-template-columns:minmax(0,1fr)}}
+#stage{position:relative;overflow:hidden;border-radius:14px;box-shadow:0 1px 0 var(--line)}
+#page{position:absolute;left:0;top:0;width:1120px;height:966px;transform-origin:0 0;background:#e0e0e0;user-select:none}
+#bg{position:absolute;inset:0;width:1120px;height:966px;display:block}
+#layer{position:absolute;inset:0}
+.tx{position:absolute;white-space:pre;font-kerning:normal}
+.blk{position:absolute;white-space:pre-line;display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}
+.ed{cursor:text;border-radius:3px}
+.ed:hover{background:rgba(29,173,255,.16);box-shadow:0 0 0 2px rgba(29,173,255,.16)}
+.changed{background:rgba(255,214,64,.42);box-shadow:0 0 0 2px rgba(255,214,64,.42)}
+.clip{overflow:hidden;text-overflow:ellipsis}
+.cut{text-decoration:underline wavy #d6453f;text-decoration-skip-ink:none}
+.flash{animation:fl 1.2s 2}
+@keyframes fl{50%{background:rgba(29,173,255,.5)}}
+@media(prefers-reduced-motion:reduce){.flash{animation:none;outline:3px solid var(--blue)}}
+.pe{position:absolute;z-index:5;border:0;outline:2px solid var(--blue);border-radius:4px;background:#fffbe8;color:#21252c;padding:2px 4px;resize:none;overflow:hidden;box-shadow:0 6px 18px rgba(0,0,0,.25);user-select:text}
+.hint{position:absolute;z-index:6;font:12px/1.3 Body,sans-serif;background:#21252c;color:#fff;padding:3px 8px;border-radius:6px;white-space:nowrap}
+.tip{position:absolute;z-index:4;width:316px;padding:12px;background:#f6f6f6;color:#21252c;border:2px solid #21252c;border-radius:12px;box-shadow:1px 4px 0 rgba(33,37,44,.18);pointer-events:none}
+.tip.pinned{pointer-events:auto;box-shadow:1px 4px 0 rgba(33,37,44,.18),0 0 0 3px var(--blue)}
+.tip .tt{height:24px;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.tip .tb div{height:17px;line-height:17px;white-space:pre}
+.tip .tb.edited{white-space:pre-line;line-height:17px}
+.tip input,.tip textarea{display:block;width:100%;border:0;background:#fffbe8;color:#21252c;padding:0;margin:0;resize:none;border-radius:3px;outline:1px solid #b9d9f0}
+.tip textarea{overflow:hidden;white-space:pre-wrap}
+.tip .x{position:absolute;right:-12px;top:-12px;min-height:28px;width:28px;padding:0;background:#21252c;color:#fff;border-color:#21252c;font-size:13px}
+.tip .changed{display:inline}
+aside{background:var(--panel);border-radius:14px;padding:16px;position:sticky;top:10px;max-height:calc(100vh - 20px);overflow:auto}
+@media(max-width:1100px){aside{position:static;max-height:none}}
+h2{font:800 22px/1.1 Brand,system-ui,sans-serif;margin:0 0 6px}
+#sync{font-size:14px;color:var(--soft);margin:0 0 12px}
+#sync.warn{color:var(--red)}
+.chg{border-top:1px solid var(--line);padding:10px 0}
+.chg .w{font-size:13px;color:var(--soft);margin:0 0 4px}
+.chg .was{margin:0;color:var(--soft);text-decoration:line-through;white-space:pre-line;font-size:14px}
+.chg .now{margin:2px 0 6px;white-space:pre-line;font-size:15px}
+.chg .st{font-size:12px;font-weight:700;margin:0 0 6px}
+.chg.applied .st{color:var(--green)}.chg.gone .st{color:var(--red)}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.empty{color:var(--soft);font-size:15px}
+#copyOut{width:100%;height:160px;margin-top:8px;font:13px/1.4 Consolas,monospace}
+.lists{padding:0 max(16px,3vw) 30px}
+details{background:var(--panel);border-radius:14px;padding:14px 16px;margin-bottom:12px}
+summary{font:800 20px/1.2 Brand,system-ui,sans-serif;cursor:pointer;min-height:32px}
+.grp{font:700 15px/1.3 Body,sans-serif;margin:16px 0 6px;color:var(--soft)}
+.rows{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:10px}
+.row{background:var(--bg);border-radius:10px;padding:8px 10px}
+.row .w{font-size:13px;color:var(--soft);margin:0 0 4px}
+.row textarea,.mtip textarea,.mtip input,.mb textarea{width:100%;font:16px/1.4 Body,sans-serif;color:var(--ink);background:transparent;border:1px solid var(--line);border-radius:6px;padding:6px 8px;resize:vertical;field-sizing:content}
+.row.changed,.mtip.changed,.mb.changed{box-shadow:inset 4px 0 0 #ffd640}
+.row .undo,.mtip .undo,.mb .undo{margin-top:6px}
+.mtip{background:#f6f6f6;color:#21252c;border:2px solid #21252c;border-radius:12px;padding:12px}
+.mtip .w{font-size:13px;color:#50555e;margin:0 0 6px}
+.mtip input{font-weight:700;margin-bottom:6px;color:#21252c}
+.mtip textarea{color:#21252c;font-size:15px}
+.mtip .never{font-size:12px;color:#b34a00;margin:0 0 4px}
+.mb{background:#fff;color:#1b1b1b;border:1px solid #8a8a8a;border-radius:8px;overflow:hidden;box-shadow:0 4px 14px rgba(0,0,0,.18)}
+.mb .tb{background:#f3f3f3;padding:6px 10px;font-size:13px;border-bottom:1px solid #ddd}
+.mb .in{display:flex;gap:10px;padding:12px}
+.mb .ic{flex:none;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font:700 18px/1 Body,sans-serif;color:#fff}
+.mb .ic.q{background:#1d6fd8}.mb .ic.w{background:#e0a100;border-radius:4px}
+.mb textarea{color:#1b1b1b}
+.mb .bt{display:flex;justify-content:flex-end;gap:8px;padding:0 12px 12px}
+.mb .bt span{border:1px solid #8a8a8a;border-radius:4px;padding:3px 18px;font-size:13px}
+.mb .w{font-size:12px;color:#666;padding:0 12px 10px;margin:0}
+footer{padding:0 max(16px,3vw) 24px;color:var(--soft);font-size:13px}
+#loading{padding:40px max(16px,3vw);font-size:18px}
+</style>
+</head>
+<body>
+<header>
+<h1>vrUPscale <b>page text</b></h1>
+<p class="how">Click any text to rewrite it. Mouse over a control to read its tip; click the control (not its text) to pin the tip and edit it. Enter or a click elsewhere keeps a change, Esc drops it. The lists under the page hold every text, tip and message box.</p>
+<div class="states" id="states" role="tablist" aria-label="State of the page"></div>
+</header>
+<p id="loading">Loading the page…</p>
+<main class="work" id="work" hidden>
+<div id="stage"><div id="page"><img id="bg" alt="The vrUPscale app's page, drawn by the app without its words"><div id="layer"></div><div class="tip" id="tip" hidden></div></div></div>
+<aside>
+<h2>Changes <span id="count"></span></h2>
+<p id="sync">Connecting…</p>
+<div id="changes"></div>
+<div class="acts" style="margin-top:12px"><button id="copy" type="button">Copy the changes</button></div>
+<textarea id="copyOut" hidden readonly aria-label="The changes as text"></textarea>
+</aside>
+</main>
+<section class="lists" id="lists" hidden>
+<details open><summary>Texts on the page <span id="nPage"></span></summary><div id="listPage"></div></details>
+<details><summary>Tips <span id="nTips"></span></summary><div id="listTips"></div></details>
+<details><summary>Message boxes <span id="nMsgs"></span></summary><div id="listMsgs"></div></details>
+</section>
+<footer id="foot"></footer>
+<script>
+{
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const KIND = { page: 'Page text', tipTitle: 'Tip title', tipBody: 'Tip', msg: 'Message box' };
+const LS = 'vrupscale-page-text-edits';
+let D = null, S = 0, scale = 1;
+const edits = new Map();              // key -> { kind, orig, text, where, ids, at }
+const INDEX = new Map();              // key -> { kind, orig, where, ids:Set, states:Set }
+let db = null, live = false;
+let editing = null, pinned = null, shownTip = null, tipTimer = 0, tipHiddenAt = 0;
+
+function hash(s) {
+  let h = 0x811c9dc5;
+  for (const ch of s) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
+}
+const keyOf = (kind, orig) => kind + '-' + hash(orig);
+const cur = (kind, orig) => { const e = edits.get(keyOf(kind, orig)); return e ? e.text : orig; };
+const tidy = t => t.replace(/\r/g, '').replace(/[ \t]+$/gm, '').replace(/\n+$/, '');
+
+// ---- what the data holds ----------------------------------------------------------------------
+function cardAt(x, y) {
+  const c = D.cards.find(c => x >= c.r[0] && x < c.r[0] + c.r[2] && y >= c.r[1] && y < c.r[1] + c.r[3]);
+  return c ? c.title : 'Top of the page';
+}
+function label(st, id) {   // a control's own words, to name it
+  if (!id) return '';
+  const w = st.widgets.find(w => w.id === id);
+  const t = st.texts.find(t => t.id === id && (t.role === 'label' || t.role === 'button'));
+  if (t) return t.t;
+  if (w && w.tips.length) return w.tips[0].title;
+  return id;
+}
+const ROLE = { note: 'note', value: 'value', item: 'item', button: 'button', label: 'label', card: 'card title' };
+function add(kind, orig, where, id, si, extra) {
+  if (!orig || !orig.trim()) return;
+  const key = keyOf(kind, orig);
+  let r = INDEX.get(key);
+  if (!r) { r = { kind, orig, where, ids: new Set(), states: new Set(), ...extra }; INDEX.set(key, r); }
+  if (id) r.ids.add(id);
+  if (si !== undefined) r.states.add(si);
+}
+function buildIndex() {
+  INDEX.clear();
+  D.states.forEach((st, si) => {
+    st.blocks.forEach(b => add('page', b.t, cardAt(b.box[0] + 2, b.box[1] + 2) + (b.id ? ' · ' + b.id : ''), b.id, si, { y: b.box[1], x: b.box[0] }));
+    st.texts.forEach(t => {
+      if (t.k !== undefined || t.role === 'scene' || t.path || t.t === D.app) return;
+      const name = t.id && t.role ? label(st, t.id) : '';
+      const what = t.role === 'card' ? 'card title' : name ? name + (t.role === 'label' || t.role === 'button' ? '' : ' · ' + (ROLE[t.role] || t.role)) : t.id || '';
+      add('page', t.t, cardAt(t.x + 2, t.b - 4) + (what ? ' · ' + what : ''), t.id, si, { y: t.b, x: t.x });
+    });
+    st.widgets.forEach(w => w.tips.forEach(tp => {
+      const where = cardAt(w.r[0] + 2, w.r[1] + 2) + ' · ' + tp.title;
+      add('tipTitle', tp.title, where, w.id, si);
+      add('tipBody', tp.body, where, w.id, si, { title: tp.title });
+    }));
+  });
+  (D.messages || []).forEach(m => add('msg', m.text, 'Message box · ' + m.file + ':' + m.line, '', undefined, { msg: m }));
+}
+function status(e) {
+  if (INDEX.has(keyOf(e.kind, e.orig))) return '';
+  for (const r of INDEX.values()) if (r.kind === e.kind && r.orig === e.text) return 'applied';
+  return 'gone';
+}
+
+// ---- the page --------------------------------------------------------------------------------
+function fonts() {
+  const css = D.fonts.map((f, i) => {
+    const src = f.face === 'Consolas' ? "local('Consolas')" : `url(fonts/rubik-${f.weight}.ttf)`;
+    const fall = f.face === 'Consolas' ? 'Consolas,monospace' : 'Body,sans-serif';
+    return `@font-face{font-family:vu${i};src:${src};ascent-override:${(f.ascent / f.px * 100).toFixed(3)}%;descent-override:${(f.descent / f.px * 100).toFixed(3)}%;line-gap-override:0%}` +
+      `.f${i}{font-family:vu${i},${fall};font-size:${f.px}px;line-height:${f.ascent + f.descent}px}`;
+  }).join('');
+  const st = document.createElement('style');
+  st.textContent = css;
+  document.head.append(st);
+}
+function lineEl(t, key, text, edited, k) {
+  const f = D.fonts[t.f], el = document.createElement('span');
+  el.className = 'tx f' + t.f + (key ? ' ed' : '') + (edited ? ' changed' : '') + (!edited && t.s ? ' cut' : '');
+  el.style.top = (t.b - f.ascent) + 'px';
+  el.style.color = t.c;
+  if (t.a === 1) { el.style.left = (t.x + t.w / 2) + 'px'; el.style.transform = 'translateX(-50%)'; }
+  else if (t.a === 2) { el.style.left = (t.x + t.w) + 'px'; el.style.transform = 'translateX(-100%)'; }
+  else el.style.left = t.x + 'px';
+  if ((edited || t.path) && t.mw) { el.style.maxWidth = t.mw + 'px'; el.classList.add('clip'); }
+  el.textContent = text;
+  if (key) el.dataset.key = key;
+  if (k !== undefined) el.dataset.k = k;
+  if (!edited && t.s) el.title = 'The app cuts this off: ' + t.t;
+  return el;
+}
+function blockEl(b, k, key, text) {
+  const f = D.fonts[b.f], el = document.createElement('div');
+  el.className = 'blk f' + b.f + ' ed changed';
+  el.style.left = b.box[0] + 'px';
+  el.style.width = b.box[2] + 'px';
+  el.style.top = (b.box[1] + 0.34 * f.px + (f.descent - f.ascent) / 2) + 'px';
+  el.style.lineHeight = b.lh + 'px';
+  el.style.webkitLineClamp = b.max;
+  el.style.maxHeight = b.lh * b.max + 'px';
+  el.style.color = b.c;
+  el.textContent = text;
+  el.dataset.key = key;
+  el.dataset.k = k;
+  return el;
+}
+function render() {
+  const st = D.states[S], frag = document.createDocumentFragment();
+  $('#bg').src = 'img/' + st.key + '.png';
+  st.blocks.forEach((b, k) => {
+    const key = keyOf('page', b.t), e = edits.get(key);
+    if (e) frag.append(blockEl(b, k, key, e.text));
+    else st.texts.forEach(t => { if (t.k === k) frag.append(lineEl(t, key, t.s ?? t.t, false, k)); });
+    if (!e && b.cut) frag.lastChild && frag.lastChild.classList.add('cut');
+  });
+  st.texts.forEach(t => {
+    if (t.k !== undefined) return;
+    const deco = t.role === 'scene' || t.path || t.t === D.app;
+    const key = deco ? null : keyOf('page', t.t), e = key && edits.get(key);
+    frag.append(lineEl(t, key, e ? e.text : t.s ?? t.t, !!e));
+  });
+  $('#layer').replaceChildren(frag);
+  for (const el of document.querySelectorAll('#layer .changed'))
+    if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) {
+      el.classList.add('cut');
+      el.title = 'The app would cut this off here';
+    }
+  document.querySelectorAll('#states button').forEach((b, i) => { b.classList.toggle('on', i === S); b.setAttribute('aria-selected', i === S); });
+  if (shownTip && !(pinned && $('#tip').contains(document.activeElement))) showTip(shownTip.w, shownTip.tip, !!pinned);
+}
+function fit() {
+  if (!D) return;
+  const s = Math.min(1, $('#stage').clientWidth / D.page.w);
+  if (s === scale && $('#stage').style.height) return;
+  scale = s;
+  $('#page').style.transform = `scale(${scale})`;
+  $('#stage').style.height = D.page.h * scale + 'px';
+}
+function toPage(ev) {
+  const r = $('#page').getBoundingClientRect();
+  return { x: (ev.clientX - r.left) / scale, y: (ev.clientY - r.top) / scale };
+}
+const inside = (p, r) => p.x >= r[0] && p.x < r[0] + r[2] && p.y >= r[1] && p.y < r[1] + r[3];
+
+// ---- tips ------------------------------------------------------------------------------------
+function tipAt(p) {   // as the app's TipAt
+  for (const w of D.states[S].widgets) {
+    if (!w.vis || !inside(p, w.anchor)) continue;
+    let part = -1;
+    if (w.kind === 'segment' && inside(p, w.r)) part = Math.max(0, w.items.findIndex(r => inside(p, r)));
+    const tip = w.tips.find(t => t.part === part);
+    return tip ? { w, tip } : null;
+  }
+  return null;
+}
+function showTip(w, tip, pin) {
+  const T = D.tip, el = $('#tip');
+  const title = cur('tipTitle', tip.title), body = cur('tipBody', tip.body);
+  const tEd = title !== tip.title, bEd = body !== tip.body;
+  if (pin) {
+    el.innerHTML = '<button class="x" type="button" aria-label="Close the tip">✕</button><input class="f4" aria-label="Tip title"><textarea class="f6" aria-label="Tip text"></textarea>';
+    const inp = el.querySelector('input'), ta = el.querySelector('textarea');
+    inp.value = title;
+    ta.value = body;
+    ta.style.lineHeight = T.lineH + 'px';
+    inp.style.height = T.titleH - 4 + 'px';
+    inp.style.marginBottom = '4px';
+    const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
+    ta.addEventListener('input', () => { grow(); place(w, el); });
+    inp.addEventListener('change', () => commit('tipTitle', tip.title, inp.value));
+    ta.addEventListener('change', () => commit('tipBody', tip.body, ta.value));
+    inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); inp.blur(); } });
+    el.querySelector('.x').addEventListener('click', ev => { ev.stopPropagation(); closeTip(); });
+    el.classList.add('pinned');
+    el.hidden = false;
+    grow();
+  } else {
+    const lines = bEd ? `<div class="tb edited f6">${esc(body)}</div>` : '<div class="tb f6">' + tip.lines.map(l => `<div>${esc(l)}</div>`).join('') + '</div>';
+    el.innerHTML = `<div class="tt f4"><span class="${tEd ? 'changed' : ''}">${esc(title)}</span></div>` + (bEd ? lines.replace('class="tb', 'class="changed tb') : lines);
+    el.classList.remove('pinned');
+    el.hidden = false;
+  }
+  shownTip = { w, tip };
+  place(w, el);
+}
+function place(w, el) {   // as the app's DrawTip: below the control, else above, inside the page
+  const a = w.anchor, h = el.offsetHeight, right = D.page.w - 8;
+  const x = Math.max(8, Math.min(a[0], right - D.tip.w));
+  let y = a[1] + a[3] + 8;
+  if (y + h > D.page.h - 6) y = a[1] - 8 - h;
+  y = Math.max(6, Math.min(y, D.page.h - 6 - h));
+  el.style.left = x + 'px';
+  el.style.top = y + 'px';
+}
+function closeTip() {
+  clearTimeout(tipTimer);
+  pinned = null;
+  shownTip = null;
+  $('#tip').hidden = true;
+  tipHiddenAt = Date.now();
+}
+function hover(ev) {
+  if (pinned || editing || ev.pointerType === 'touch') return;
+  const hit = tipAt(toPage(ev));
+  if (shownTip && hit && hit.w === shownTip.w && hit.tip === shownTip.tip) return;
+  clearTimeout(tipTimer);
+  if (shownTip) { $('#tip').hidden = true; shownTip = null; tipHiddenAt = Date.now(); }
+  if (hit) tipTimer = setTimeout(() => showTip(hit.w, hit.tip, false), Date.now() - tipHiddenAt < 400 ? 120 : 450);
+}
+
+// ---- editing on the page ---------------------------------------------------------------------
+function editOnPage(el) {
+  const key = el.dataset.key, r = INDEX.get(key);
+  if (!r) return;
+  closeTip();
+  const st = D.states[S], b = el.dataset.k !== undefined ? st.blocks[+el.dataset.k] : null;
+  const fcls = [...el.classList].find(c => /^f\d+$/.test(c));
+  const f = D.fonts[+fcls.slice(1)];
+  const ta = document.createElement('textarea');
+  ta.className = 'pe ' + fcls;
+  ta.value = cur('page', r.orig);
+  ta.setAttribute('aria-label', 'Text');
+  const pr = $('#page').getBoundingClientRect(), er = el.getBoundingClientRect();
+  let x = (er.left - pr.left) / scale, y = (er.top - pr.top) / scale, w;
+  if (b) {
+    x = b.box[0];
+    y = b.box[1] + 0.34 * f.px + (f.descent - f.ascent) / 2;
+    w = b.box[2];
+    ta.style.lineHeight = b.lh + 'px';
+  } else w = Math.max(150, er.width / scale + 60);
+  w = Math.min(w, D.page.w - 8 - (x - 4));
+  ta.style.left = x - 4 + 'px';
+  ta.style.top = y - 2 + 'px';
+  ta.style.width = w + 8 + 'px';
+  const multi = !!b || r.orig.includes('\n');
+  const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
+  const hint = document.createElement('div');
+  hint.className = 'hint';
+  hint.textContent = multi ? 'Shift+Enter: new line · Enter or a click elsewhere: keep · Esc: drop' : 'Enter or a click elsewhere: keep · Esc: drop';
+  let done = false;
+  const finish = keep => {
+    if (done) return;
+    done = true;
+    ta.remove();
+    hint.remove();
+    editing = null;
+    if (keep) commit('page', r.orig, ta.value);
+  };
+  ta.addEventListener('input', grow);
+  ta.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+    else if (ev.key === 'Enter' && !(multi && ev.shiftKey)) { ev.preventDefault(); finish(true); }
+  });
+  ta.addEventListener('blur', () => finish(true));
+  $('#page').append(ta, hint);
+  grow();
+  hint.style.left = x - 4 + 'px';
+  hint.style.top = Math.max(2, y - 26) + 'px';
+  editing = ta;
+  ta.focus();
+  ta.select();
+}
+
+// ---- changes ---------------------------------------------------------------------------------
+function where(e) {
+  const r = INDEX.get(keyOf(e.kind, e.orig));
+  return (r ? r.where : e.where) || '';
+}
+function commit(kind, orig, text) {
+  text = tidy(text);
+  const key = keyOf(kind, orig);
+  if (text === orig || !text.trim()) { if (edits.has(key)) drop(key); return; }
+  const old = edits.get(key);
+  if (old && old.text === text) return;
+  const r = INDEX.get(key);
+  const e = { kind, orig, text, where: r ? r.where : '', ids: r ? [...r.ids] : [], at: old ? old.at : Date.now(), changed: Date.now(), app: D.app, build: D.commit };
+  edits.set(key, e);
+  refresh();
+  store(key, e);
+}
+function drop(key) {
+  edits.delete(key);
+  refresh();
+  store(key, null);
+}
+const writes = new Map();   // key -> the write in flight (one at a time per record)
+function store(key, e) {
+  if (!db) { keepLocal(); return sync(); }
+  sync('Saving…');
+  const next = (writes.get(key) || Promise.resolve()).then(async () => {
+    if (e) await db.doc('edits/' + key).set(e);
+    else await db.doc('edits/' + key).delete();
+    sync();
+  }).catch(err => {
+    keepLocal();
+    sync('Not saved with the page (' + (err && err.message || err) + '). Kept in this browser: copy the changes to send them.', true);
+  });
+  writes.set(key, next);
+}
+function keepLocal() {
+  try { localStorage.setItem(LS, JSON.stringify([...edits])); } catch (err) { /* no storage: the list stays on screen */ }
+}
+function sync(msg, warn) {
+  const el = $('#sync');
+  el.classList.toggle('warn', !!warn || (!db && !msg));
+  el.textContent = msg || (db && live ? 'Saved with the page. Claude reads these straight from it.'
+    : 'Saved in this browser only. Copy the changes to send them to Claude.');
+}
+function refresh() {
+  render();
+  renderChanges();
+  renderLists();
+}
+function renderChanges() {
+  const list = [...edits.entries()].sort((a, b) => a[1].at - b[1].at);
+  $('#count').textContent = list.length ? '(' + list.length + ')' : '';
+  $('#changes').innerHTML = list.length ? list.map(([k, e]) => {
+    const s = status(e), n = INDEX.get(k)?.ids.size || 0;
+    return `<div class="chg ${s}" data-key="${esc(k)}"><p class="w">${esc(KIND[e.kind] || e.kind)} · ${esc(where(e))}${n > 1 ? ' · ' + n + ' places' : ''}</p>` +
+      (s ? `<p class="st">${s === 'applied' ? 'In the app now' : 'This text is no longer in the app'}</p>` : '') +
+      `<p class="was">${esc(e.orig)}</p><p class="now">${esc(e.text)}</p><div class="acts">` +
+      (s ? '' : '<button class="small" type="button" data-act="show">Show</button>') +
+      `<button class="small" type="button" data-act="undo">${s ? 'Clear' : 'Undo'}</button></div></div>`;
+  }).join('') : '<p class="empty">No changes yet. Click a text on the page to change it.</p>';
+}
+function report() {
+  const list = [...edits.values()].sort((a, b) => a.at - b.at);
+  const out = [`vrUPscale page text: ${list.length} change${list.length === 1 ? '' : 's'} (page of ${D.app}, build ${D.commit})`, ''];
+  list.forEach((e, i) => {
+    out.push(`${i + 1}. ${KIND[e.kind] || e.kind}: ${where(e)}${e.ids && e.ids.length ? ' [' + e.ids.join(', ') + ']' : ''}`);
+    out.push('   was: ' + e.orig.replace(/\n/g, '\n        '));
+    out.push('   now: ' + e.text.replace(/\n/g, '\n        '));
+  });
+  return out.join('\n');
+}
+function showChange(key) {
+  const r = INDEX.get(key);
+  if (!r) return;
+  if (r.kind === 'msg' || (r.kind !== 'page' && !r.states.size)) {
+    $('#listMsgs').closest('details').open = true;
+    const el = document.querySelector(`[data-key="${CSS.escape(key)}"].mb`);
+    if (el) el.scrollIntoView({ block: 'center' });
+    return;
+  }
+  if (!r.states.has(S)) S = [...r.states][0];
+  if (r.kind === 'page') {
+    render();
+    $('#stage').scrollIntoView({ block: 'nearest' });
+    const el = document.querySelector(`#layer [data-key="${CSS.escape(key)}"]`);
+    if (el) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
+    return;
+  }
+  render();
+  const st = D.states[S];
+  for (const w of st.widgets) {
+    const tip = w.tips.find(t => keyOf(r.kind, r.kind === 'tipTitle' ? t.title : t.body) === key);
+    if (tip && w.vis) { pinned = { w, tip }; showTip(w, tip, true); $('#stage').scrollIntoView({ block: 'nearest' }); return; }
+  }
+  $('#listTips').closest('details').open = true;
+}
+
+// ---- the lists -------------------------------------------------------------------------------
+function rowHtml(key, r, cls) {
+  const e = edits.get(key);
+  return `<div class="${cls}${e ? ' changed' : ''}" data-key="${esc(key)}"><p class="w">${esc(r.where)}</p>` +
+    `<textarea rows="1" aria-label="${esc(r.where)}">${esc(e ? e.text : r.orig)}</textarea>` +
+    (e ? '<button class="small undo" type="button" data-act="undo">Undo</button>' : '') + '</div>';
+}
+function renderLists() {
+  if (document.activeElement && document.activeElement.closest('.lists')) return;   // (not while typing there)
+  const page = [...INDEX.entries()].filter(([, r]) => r.kind === 'page');
+  const groups = new Map();
+  for (const [k, r] of page) {
+    const g = r.where.split(' · ')[0];
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push([k, r]);
+  }
+  const order = ['Top of the page', ...D.cards.map(c => c.title)];
+  $('#listPage').innerHTML = order.filter(g => groups.has(g)).map(g =>
+    `<p class="grp">${esc(g)}</p><div class="rows">` + groups.get(g).sort((a, b) => a[1].y - b[1].y || a[1].x - b[1].x).map(([k, r]) => rowHtml(k, r, 'row')).join('') + '</div>').join('');
+  $('#nPage').textContent = '(' + page.length + ')';
+  const tips = [];
+  const seen = new Set();
+  D.states.forEach((st, si) => st.widgets.forEach(w => w.tips.forEach(tp => {
+    const k = keyOf('tipBody', tp.body);
+    if (seen.has(k)) return;
+    seen.add(k);
+    const never = w.kind === 'segment' && tp.part < 0 && w.anchor[1] === w.r[1] && w.anchor[3] === w.r[3];
+    tips.push({ w, tp, k, never, card: cardAt(w.r[0] + 2, w.r[1] + 2) });
+  })));
+  $('#listTips').innerHTML = ['Top of the page', ...D.cards.map(c => c.title)].filter(g => tips.some(t => t.card === g)).map(g =>
+    `<p class="grp">${esc(g)}</p><div class="rows">` + tips.filter(t => t.card === g).map(t => {
+      const kt = keyOf('tipTitle', t.tp.title), et = edits.get(kt), eb = edits.get(t.k);
+      return `<div class="mtip${et || eb ? ' changed' : ''}" data-key="${esc(t.k)}" data-tkey="${esc(kt)}"><p class="w">${esc(t.w.id)}${t.tp.part >= 0 ? ' · item ' + (t.tp.part + 1) : ''}</p>` +
+        (t.never ? '<p class="never">The app never shows this one: the pointer is always over one of the items.</p>' : '') +
+        `<input aria-label="Tip title" value="${esc(et ? et.text : t.tp.title)}"><textarea rows="3" aria-label="Tip text">${esc(eb ? eb.text : t.tp.body)}</textarea>` +
+        (et || eb ? '<button class="small undo" type="button" data-act="undo-tip">Undo</button>' : '') + '</div>';
+    }).join('') + '</div>').join('');
+  $('#nTips').textContent = '(' + tips.length + ')';
+  const msgs = [...INDEX.entries()].filter(([, r]) => r.kind === 'msg');
+  $('#listMsgs').innerHTML = '<div class="rows">' + msgs.map(([k, r]) => {
+    const e = edits.get(k), m = r.msg;
+    return `<div class="mb${e ? ' changed' : ''}" data-key="${esc(k)}"><div class="tb">${esc(m.caption)}</div><div class="in"><span class="ic ${m.icon === 'warning' ? 'w' : 'q'}">${m.icon === 'warning' ? '!' : m.icon === 'question' ? '?' : 'i'}</span>` +
+      `<textarea rows="3" aria-label="Message">${esc(e ? e.text : r.orig)}</textarea></div><div class="bt">${m.buttons.map(b => `<span>${esc(b)}</span>`).join('')}</div>` +
+      `<p class="w">${esc(m.file)}:${m.line}${e ? '' : ''}. Parts in braces come from the app.</p>` +
+      (e ? '<div class="bt"><button class="small undo" type="button" data-act="undo">Undo</button></div>' : '') + '</div>';
+  }).join('') + '</div>';
+  $('#nMsgs').textContent = '(' + msgs.length + ')';
+}
+
+// ---- start -----------------------------------------------------------------------------------
+const valid = v => v && typeof v.kind === 'string' && typeof v.orig === 'string' && typeof v.text === 'string';
+async function connect() {
+  sync('Connecting…');
+  let use = null;
+  try { use = window.claude && window.claude.use ? window.claude.use('db') : null; } catch (err) { use = null; }
+  const timer = setTimeout(() => { if (!live) sync(); }, 10000);
+  try { db = use ? await use : null; } catch (err) { db = null; }
+  if (!db) { clearTimeout(timer); return sync(); }
+  let first = true;
+  try {
+    db.collection('edits').onSnapshot(snap => {
+      clearTimeout(timer);
+      live = true;
+      const pending = first ? [...edits] : [];   // kept in this browser while the page wasn't connected
+      first = false;
+      edits.clear();
+      for (const d of snap.docs) { const v = d.data(); if (valid(v)) edits.set(d.id, { ...v }); }
+      for (const [k, v] of pending)
+        if (!edits.has(k) || (edits.get(k).changed || 0) < (v.changed || 0)) {
+          edits.set(k, v);
+          db.doc('edits/' + k).set(v).catch(() => sync('A change made earlier in this browser did not reach the page. Copy the changes to send them.', true));
+        }
+      if (pending.length) try { localStorage.removeItem(LS); } catch (err) { /* nothing kept */ }
+      refresh();
+      sync();
+    }, err => { clearTimeout(timer); db = null; sync('Not connected (' + (err && err.message || err) + '). Changes stay in this browser.', true); });
+  } catch (err) { clearTimeout(timer); db = null; sync(); }
+}
+async function start() {
+  let res;
+  try { res = await fetch('data.json'); D = await res.json(); } catch (err) { $('#loading').textContent = 'The page data did not load: ' + err; return; }
+  fonts();
+  buildIndex();
+  try { for (const [k, v] of JSON.parse(localStorage.getItem(LS) || '[]')) if (valid(v)) edits.set(k, v); } catch (err) { /* none kept */ }
+  $('#states').innerHTML = D.states.map((s, i) => `<button type="button" role="tab" data-i="${i}">${esc(s.label)}</button>`).join('');
+  $('#foot').innerHTML = `The page of vrUPscale ${esc(D.app)} as <code>vrupscale.exe --dump-ui</code> draws it (build ${esc(D.commit)}, ${esc(D.built)}). Message boxes are read from the app's source. Rubik: <a href="fonts/OFL.txt">SIL Open Font License</a>.`;
+  $('#loading').remove();
+  $('#work').hidden = false;
+  $('#lists').hidden = false;
+  const stageObserver = new ResizeObserver(() => requestAnimationFrame(fit));
+  stageObserver.observe($('#stage'));
+  fit();
+  refresh();
+  connect();
+}
+
+$('#states').addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  S = +b.dataset.i;
+  closeTip();
+  render();
+});
+$('#page').addEventListener('pointermove', hover);
+$('#page').addEventListener('pointerleave', () => { if (!pinned) { clearTimeout(tipTimer); if (shownTip) closeTip(); } });
+$('#page').addEventListener('click', ev => {
+  if (ev.target.closest('.pe') || ev.target.closest('.tip.pinned')) return;
+  const ed = ev.target.closest('.ed');
+  if (ed) return editOnPage(ed);
+  const hit = tipAt(toPage(ev));
+  if (hit) { pinned = hit; showTip(hit.w, hit.tip, true); } else closeTip();
+});
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && pinned && !editing) closeTip(); });
+$('#changes').addEventListener('click', ev => {
+  const b = ev.target.closest('button'), c = ev.target.closest('.chg');
+  if (!b || !c) return;
+  if (b.dataset.act === 'undo') drop(c.dataset.key);
+  else showChange(c.dataset.key);
+});
+$('#copy').addEventListener('click', async () => {
+  const text = report(), out = $('#copyOut');
+  try {
+    await navigator.clipboard.writeText(text);
+    $('#copy').textContent = 'Copied';
+    setTimeout(() => { $('#copy').textContent = 'Copy the changes'; }, 1800);
+  } catch (err) {
+    out.hidden = false;
+    out.value = text;
+    out.select();
+  }
+});
+$('#lists').addEventListener('change', ev => {
+  const t = ev.target, box = t.closest('[data-key]');
+  if (!box) return;
+  if (box.classList.contains('mtip')) {
+    const r = INDEX.get(box.dataset.key), rt = INDEX.get(box.dataset.tkey);
+    if (t.tagName === 'INPUT' && rt) commit('tipTitle', rt.orig, t.value);
+    else if (r) commit('tipBody', r.orig, t.value);
+  } else {
+    const r = INDEX.get(box.dataset.key);
+    if (r) commit(r.kind, r.orig, t.value);
+  }
+  setTimeout(renderLists, 0);
+});
+$('#lists').addEventListener('focusout', () => setTimeout(() => { if (!document.activeElement || !document.activeElement.closest('.lists')) renderLists(); }, 0));
+$('#lists').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-act]'), box = ev.target.closest('[data-key]');
+  if (!b || !box) return;
+  if (b.dataset.act === 'undo-tip') { if (edits.has(box.dataset.tkey)) drop(box.dataset.tkey); if (edits.has(box.dataset.key)) drop(box.dataset.key); }
+  else drop(box.dataset.key);
+});
+start();
+}
+</script>
+</body>
+</html>

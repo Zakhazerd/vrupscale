@@ -35,15 +35,31 @@ namespace {
 
 // ---- controls ---------------------------------------------------------------------------------
 
+// The controls and texts of the page, IDC_STEAMPATH = 100 on (their names: --dump-ui).
+#define VU_CONTROLS(X)                                                                                                          \
+    X(STEAMPATH) X(INSTALLSTATE) X(INSTALL) X(UNINSTALL) X(BROWSE) X(INSTALLMSG)                                                  \
+    X(ENABLED) X(MODE) X(SCALE) X(FACTORVAL) X(FACTORHINT) X(SHARP) X(SHARPVAL)                                                   \
+    X(TINT) X(HOTKEYS) X(AREA) X(AREAVAL) X(AREAHINT) X(HIST) X(HISTVAL) X(MOVING) X(MOVINGVAL) X(TOL) X(TOLVAL)                  \
+    X(DEFAULTS) X(SAVED) X(OPENLOG) X(OPENFOLDER) X(STATUS) X(DETAIL) X(TEXLIST) X(TEXHINT) X(EVENTS)                             \
+    X(TICKALL) X(SHARPHIST) X(BILEDGES) X(GAMERES) X(GAZEFOLLOW) X(GAZESHOW) X(CALIBRATE) X(CALCLEAR)                             \
+    X(GAZESTATUS) X(CALSTATUS) X(UPDATE) X(CHANGELOG) X(WITHVR) X(SHARPAREA) X(SHARPAREAVAL) X(FXAA)                              \
+    X(TRANSLATE) X(TRKEY) X(TRCOPY) X(TRSTATUS) X(OFLOW) X(SPEECH) X(DWARP) X(TPRESET) X(TPRESETHINT)
 enum : int {
-    IDC_STEAMPATH = 100, IDC_INSTALLSTATE, IDC_INSTALL, IDC_UNINSTALL, IDC_BROWSE, IDC_INSTALLMSG,
-    IDC_ENABLED, IDC_MODE, IDC_SCALE, IDC_FACTORVAL, IDC_FACTORHINT, IDC_SHARP, IDC_SHARPVAL,
-    IDC_TINT, IDC_HOTKEYS, IDC_AREA, IDC_AREAVAL, IDC_AREAHINT, IDC_HIST, IDC_HISTVAL, IDC_MOVING, IDC_MOVINGVAL, IDC_TOL, IDC_TOLVAL,
-    IDC_DEFAULTS, IDC_SAVED, IDC_OPENLOG, IDC_OPENFOLDER, IDC_STATUS, IDC_DETAIL, IDC_TEXLIST, IDC_TEXHINT, IDC_EVENTS,
-    IDC_TICKALL, IDC_SHARPHIST, IDC_BILEDGES, IDC_GAMERES, IDC_GAZEFOLLOW, IDC_GAZESHOW, IDC_CALIBRATE, IDC_CALCLEAR,
-    IDC_GAZESTATUS, IDC_CALSTATUS, IDC_UPDATE, IDC_CHANGELOG, IDC_WITHVR, IDC_SHARPAREA, IDC_SHARPAREAVAL, IDC_FXAA,
-    IDC_TRANSLATE, IDC_TRKEY, IDC_TRCOPY, IDC_TRSTATUS, IDC_OFLOW, IDC_SPEECH, IDC_DWARP, IDC_TPRESET, IDC_TPRESETHINT,
+    IDC_FIRST_ = 99,
+#define VU_ID(n) IDC_##n,
+    VU_CONTROLS(VU_ID)
+#undef VU_ID
 };
+static_assert(IDC_STEAMPATH == 100, "the controls' ids start at 100");
+const char *const kControlName[] = {
+#define VU_ID(n) "IDC_" #n,
+    VU_CONTROLS(VU_ID)
+#undef VU_ID
+};
+const char *ControlName(int id)
+{
+    return id >= 100 && id - 100 < (int)(sizeof(kControlName) / sizeof(*kControlName)) ? kControlName[id - 100] : "";
+}
 enum : UINT_PTR { TIMER_REFRESH = 1, TIMER_SAVE, TIMER_PUSH, TIMER_INSTALL, TIMER_REPLAN, TIMER_TIP, TIMER_VR };
 const UINT WM_APP_SYNCLIST = WM_APP + 1, WM_APP_GAMERES = WM_APP + 2, WM_APP_PROJ = WM_APP + 3, WM_APP_UPDCHECK = WM_APP + 4,
            WM_APP_UPDPROGRESS = WM_APP + 5, WM_APP_UPDDONE = WM_APP + 6, WM_APP_VRQUIT = WM_APP + 7, WM_APP_AUTOLAUNCH = WM_APP + 8;
@@ -170,6 +186,11 @@ const RectF kCardVR = { 386, 626, kColW, 322 };   // SteamVR, and the settings f
 const RectF kCardTex = { 748, 214, kColW, 262 };
 const RectF kCardEv = { 748, 490, kColW, 252 };
 const RectF kCardTr = { 748, 756, kColW, 192 };   // Translation, and captions for speech
+const struct {
+    const wchar_t *title;
+    const RectF &r;
+} kCards[] = { { L"Upscaling", kCardUp }, { L"Eye tracking", kCardEye }, { L"Temporal", kCardTemp }, { L"SteamVR", kCardVR },
+               { L"Textures", kCardTex }, { L"Recent events", kCardEv }, { L"Translation", kCardTr } };
 const RectF kList = { kCardTex.x + 14, kCardTex.y + 52, kColW - 28, 160 };
 const RectF kLog = { kCardEv.x + 14, kCardEv.y + 52, kColW - 28, kCardEv.h - 66 };
 constexpr float kRowH = 40, kLogLineH = 15;
@@ -1033,6 +1054,30 @@ void OnProjection(ProjResult *r)
 }
 
 // The hero: a short headline (like a hardware page's) and a sentence or two under it.
+// The headline while the upscaler isn't connected: SteamVR off, or running without it.
+void StatusNotLive(std::wstring &status, std::wstring &detail, COLORREF &color, ui::Mood &mood)
+{
+    const bool running = IsSteamVRRunning();
+    const DllInfo cur = IsSteamVRRoot(g_root) ? GetDllInfo(InstalledDllPath(g_root)) : DllInfo();
+    if (g_ch.LayoutMismatch()) {
+        color = col::orange;
+        mood = ui::MoodWarn;
+        status = L"Restart SteamVR.";
+        detail = L"SteamVR runs a different version of vrUPscale. Restart it so it loads the one installed now.";
+    } else if (running) {
+        color = col::orange;
+        mood = ui::MoodWarn;
+        status = cur.ours ? L"Restart SteamVR." : L"Install vrUPscale.";
+        detail = cur.ours ? L"SteamVR is running without vrUPscale. It is installed now: restart SteamVR to load it. "
+                            L"(Versions before 0.3 can't talk to this app.)"
+                          : L"SteamVR is running without vrUPscale. Install it below, then restart SteamVR.";
+    } else {
+        status = cur.ours ? L"Ready when SteamVR is." : L"Install vrUPscale.";
+        detail = cur.ours ? L"SteamVR is not running. vrUPscale is installed, and your settings apply when it starts."
+                          : L"SteamVR is not running. Install vrUPscale below, then start SteamVR.";
+    }
+}
+
 void RefreshStatus()
 {
     if (!g_ch.IsOpen()) g_ch.Open();
@@ -1046,25 +1091,7 @@ void RefreshStatus()
     COLORREF color = col::inkFaint;
     ui::Mood mood = ui::MoodSleep;
     if (!g_live) {
-        const bool running = IsSteamVRRunning();
-        const DllInfo cur = IsSteamVRRoot(g_root) ? GetDllInfo(InstalledDllPath(g_root)) : DllInfo();
-        if (g_ch.LayoutMismatch()) {
-            color = col::orange;
-            mood = ui::MoodWarn;
-            status = L"Restart SteamVR.";
-            detail = L"SteamVR runs a different version of vrUPscale. Restart it so it loads the one installed now.";
-        } else if (running) {
-            color = col::orange;
-            mood = ui::MoodWarn;
-            status = cur.ours ? L"Restart SteamVR." : L"Install vrUPscale.";
-            detail = cur.ours ? L"SteamVR is running without vrUPscale. It is installed now: restart SteamVR to load it. "
-                                L"(Versions before 0.3 can't talk to this app.)"
-                              : L"SteamVR is running without vrUPscale. Install it below, then restart SteamVR.";
-        } else {
-            status = cur.ours ? L"Ready when SteamVR is." : L"Install vrUPscale.";
-            detail = cur.ours ? L"SteamVR is not running. vrUPscale is installed, and your settings apply when it starts."
-                              : L"SteamVR is not running. Install vrUPscale below, then start SteamVR.";
-        }
+        StatusNotLive(status, detail, color, mood);
         if (g_ch.IsOpen() && !g_live) g_ch.Close();   // reopen fresh when SteamVR comes back
     } else {
         color = col::blue;
@@ -1738,6 +1765,7 @@ void CreateControls()
     AddWidget(IDC_TRCOPY, Kind::Button, { R.x + 148, R.y + 114, 150, 32 }, L"Copy command", ui::BtnPrimary);
     W(IDC_TRCOPY)->visible = false;
     AddWidget(IDC_SPEECH, Kind::Toggle, { R.x + 20, R.y + 154, R.w - 40, 26 }, L"Speech captions");
+    SetText(IDC_TEXHINT, L"Untick a size to leave it alone, say an overlay that got tinted. Eye textures stay upscaled together.");
 }
 
 // ---- drawing ------------------------------------------------------------------------------------
@@ -1824,13 +1852,7 @@ void DrawBackground(Surface &bg, int W, int H, float scale)
     c.StrokeRound(pill.Inflate(-1), 9, col::ink, 2);
     c.Text(ui::F_TINY, ver, pill.cx(), ui::Mid(ui::F_TINY, pill.cy()), col::ink, 1);
     ui::DrawScene(c, kHeadsetX, pw, g_mood);
-    ui::DrawCard(c, kCardUp, L"Upscaling");
-    ui::DrawCard(c, kCardEye, L"Eye tracking");
-    ui::DrawCard(c, kCardTemp, L"Temporal");
-    ui::DrawCard(c, kCardVR, L"SteamVR");
-    ui::DrawCard(c, kCardTex, L"Textures");
-    ui::DrawCard(c, kCardEv, L"Recent events");
-    ui::DrawCard(c, kCardTr, L"Translation");
+    for (auto &card : kCards) ui::DrawCard(c, card.r, card.title);
     ui::DrawWell(c, kList);
     ui::DrawWell(c, kLog);
 }
@@ -1924,7 +1946,7 @@ void DrawLog(ui::Canvas &c)
 
 constexpr UINT kTipDelayMs = 650;      // first tip
 constexpr UINT kTipReshowMs = 120;     // the next one, while moving from tip to tip
-constexpr float kTipW = 316;
+constexpr float kTipW = 316, kTipPad = 14, kTipLineH = 17, kTipTitleH = 24;   // the tip's box
 
 int g_tipId = 0, g_tipPart = -1;       // what the pointer rests on (part: a segment's item; -1 the whole)
 bool g_tipShown = false;
@@ -2176,18 +2198,25 @@ std::wstring TipText(int id, int part, std::wstring &title)
     return L"";
 }
 
+// The part of the page that shows a control's tip.
+RectF TipAnchor(const ui::Widget &w)
+{
+    RectF r = w.r;
+    if (w.kind == ui::Kind::Toggle && w.text.empty()) {   // a card's title switch: with its label on the left
+        const float lw = ui::Measure(ui::F_SMALL, w.id == IDC_GAZEFOLLOW ? L"Follow gaze" : L"Off");
+        r = { r.x - 10 - lw, r.y, r.w + 10 + lw, r.h };
+    }
+    if (w.id == IDC_SCALE) r = { r.x, r.y - 30, r.w, r.h + 30 };   // with "Scaling" and the preset's name above
+    return r;
+}
+
 // Where the pointer rests for a tip (disabled controls too: a tip says why one is greyed out).
 bool TipAt(float x, float y, int &id, int &part, RectF &anchor)
 {
     for (auto &w : g_w) {
-        RectF r = w.r;
         int pt = -1;
         if (w.kind == ui::Kind::Custom || !w.visible) continue;
-        if (w.kind == ui::Kind::Toggle && w.text.empty()) {   // a card's title switch: with its label on the left
-            const float lw = ui::Measure(ui::F_SMALL, w.id == IDC_GAZEFOLLOW ? L"Follow gaze" : L"Off");
-            r = { r.x - 10 - lw, r.y, r.w + 10 + lw, r.h };
-        }
-        if (w.id == IDC_SCALE) r = { r.x, r.y - 30, r.w, r.h + 30 };   // with "Scaling" and the preset's name above
+        const RectF r = TipAnchor(w);
         if (!r.Contains(x, y)) continue;
         if (w.kind == ui::Kind::Segment && w.r.Contains(x, y)) pt = ui::SegmentAt(w, x);
         std::wstring t;
@@ -2265,7 +2294,7 @@ void DrawTip(ui::Canvas &c, const PageView &v)
     if (!PointerOnPage(px, py) || !TipAt(px, py, id, part, a) || id != g_tipId || part != g_tipPart) return;
     std::wstring title;
     const std::wstring body = TipText(id, part, title);
-    const float pad = 14, lineH = 17, titleH = title.empty() ? 0 : 24;
+    const float pad = kTipPad, lineH = kTipLineH, titleH = title.empty() ? 0 : kTipTitleH;
     const std::vector<std::wstring> lines = ui::WrapLines(ui::F_SMALL, body, kTipW - 2 * pad);
     const float h = pad + titleH + lines.size() * lineH + pad;
     const float top = v.top + 6, bottom = v.top + v.h - 6, right = std::min(kW, v.w) - 8;
@@ -2966,7 +2995,6 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_withVR = ReadAppString(L"withSteamVR") != L"0";
         g_vrPage = ReadAppString(L"dashboard") != L"0";
         CreateControls();
-        SetText(IDC_TEXHINT, L"Untick a size to leave it alone, say an overlay that got tinted. Eye textures stay upscaled together.");
         ModelToUi();
         RefreshInstall(true);
         RefreshStatus();
@@ -3246,6 +3274,411 @@ int WriteStatusFile(const std::wstring &path, int waitMs)
     return live ? 0 : 1;
 }
 
+// ---- --dump-ui: the page's words, for the page text editor (tools/gui_editor) ------------------------
+//
+// Into a folder, for each of a few states of the page (the Temporal presets, following the gaze, the
+// modes): <state>.png and .jpg, the page as the dashboard gets it but without its words, and
+// <state>-full.png with them; and ui.json: every text drawn (font, place, colour, the control or the
+// page text it is), every control (its box and state) and every control's tip. The settings come from
+// --settings (a test file: never the user's, never saved); SteamVR and the upscaler are not asked or
+// told anything.
+
+std::string Utf8(const std::wstring &s)
+{
+    std::string u;
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    u.resize(n);
+    if (n) WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &u[0], n, nullptr, nullptr);
+    return u;
+}
+
+struct Json {
+    std::string o;
+    void Sep()
+    {
+        if (!o.empty() && o.back() != '{' && o.back() != '[' && o.back() != ':') o += ',';
+    }
+    void Key(const char *k)
+    {
+        Sep();
+        o += '"';
+        o += k;
+        o += "\":";
+    }
+    void Str(const std::string &u)
+    {
+        Sep();
+        o += '"';
+        for (unsigned char ch : u) {
+            if (ch == '"' || ch == '\\') {
+                o += '\\';
+                o += (char)ch;
+            } else if (ch == '\n') o += "\\n";
+            else if (ch == '\r') o += "\\r";
+            else if (ch == '\t') o += "\\t";
+            else if (ch < 0x20) {
+                char b[8];
+                snprintf(b, sizeof b, "\\u%04x", ch);
+                o += b;
+            } else o += (char)ch;
+        }
+        o += '"';
+    }
+    void Str(const std::wstring &s) { Str(Utf8(s)); }
+    void Num(float v)
+    {
+        Sep();
+        char b[32];
+        snprintf(b, sizeof b, "%.2f", v);
+        std::string s = b;   // 12.50 -> 12.5, 3.00 -> 3
+        while (s.back() == '0') s.pop_back();
+        if (s.back() == '.') s.pop_back();
+        o += s == "-0" ? "0" : s;
+    }
+    void Bool(bool v)
+    {
+        Sep();
+        o += v ? "true" : "false";
+    }
+    void Color(COLORREF c)
+    {
+        char b[16];
+        snprintf(b, sizeof b, "#%02x%02x%02x", GetRValue(c), GetGValue(c), GetBValue(c));
+        Str(std::string(b));
+    }
+    void Rect(const RectF &r)
+    {
+        Open('[');
+        for (float v : { r.x, r.y, r.w, r.h }) Num(v);
+        o += ']';
+    }
+    void Open(char c)
+    {
+        Sep();
+        o += c;
+    }
+};
+
+// The picture of a page drawn into s: PNG, or JPEG at the quality given.
+bool SavePicture(Surface &s, const std::wstring &path, bool jpeg)
+{
+    UINT n = 0, size = 0;
+    Gdiplus::GetImageEncodersSize(&n, &size);
+    std::vector<BYTE> buf(size);
+    Gdiplus::ImageCodecInfo *codecs = (Gdiplus::ImageCodecInfo *)buf.data();
+    if (!size || Gdiplus::GetImageEncoders(n, size, codecs) != Gdiplus::Ok) return false;
+    for (UINT i = 0; i < n; ++i) {
+        if (wcscmp(codecs[i].MimeType, jpeg ? L"image/jpeg" : L"image/png") != 0) continue;
+        GdiFlush();
+        Gdiplus::Bitmap bmp(s.w, s.h, s.w * 4, PixelFormat32bppRGB, (BYTE *)s.bits);
+        ULONG quality = 90;
+        Gdiplus::EncoderParameters ep;
+        ep.Count = 1;
+        ep.Parameter[0].Guid = { 0x1d5be4b5, 0xfa4a, 0x452d, { 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb } };   // EncoderQuality
+        ep.Parameter[0].NumberOfValues = 1;
+        ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+        ep.Parameter[0].Value = &quality;
+        return bmp.Save(path.c_str(), &codecs[i].Clsid, jpeg ? &ep : nullptr) == Gdiplus::Ok;
+    }
+    return false;
+}
+
+void RenderPage(Surface &s)   // the dashboard's page: all of it, no tip
+{
+    DrawBackground(s, (int)kW, (int)kH, 1.0f);
+    {
+        ui::Canvas c(s.dc, 1.0f, 0);
+        PageView v;
+        v.vr = true;
+        DrawPage(c, v);
+    }
+    GdiFlush();
+}
+
+int DumpUi(const std::wstring &dir)
+{
+    if (_wcsicmp(g_settingsPath.c_str(), DefaultSettingsPath().c_str()) == 0) return 18;   // needs --settings <a test file>
+    CreateDirectoryW(dir.c_str(), nullptr);
+    g_dpi = 96;
+    ui::Startup(g_inst);
+    ui::MakeFonts(96);
+    VuSettings base;
+    LoadSettings(g_settingsPath, base);
+    g_s = base;
+    g_root = FindSteamVR();
+    g_gameRes = ReadAppString(L"manageResolution") != L"0";
+    g_withVR = ReadAppString(L"withSteamVR") != L"0";
+    g_speechOn = app::ReadIniString(L"speech", L"enabled") == L"1";
+    CreateControls();
+    {
+        std::wstring status, detail;
+        COLORREF color = col::inkFaint;
+        ui::Mood mood = ui::MoodSleep;
+        StatusNotLive(status, detail, color, mood);
+        SetText(IDC_STATUS, status);
+        SetText(IDC_DETAIL, detail);
+        SetStatusColor(color);
+        SetMood(mood);
+    }
+    RefreshInstall(true);
+    RefreshUpdateUi();
+
+    struct State {
+        const char *key;
+        const wchar_t *label;
+        int mode, preset;
+        bool gaze;
+    };
+    const State states[] = {
+        { "quality", L"Temporal, Quality", kVuModeTemporal, 0, false },
+        { "balanced", L"Balanced", kVuModeTemporal, 1, false },
+        { "antishimmer", L"Anti-shimmer", kVuModeTemporal, 2, false },
+        { "custom", L"Custom", kVuModeTemporal, kTPresetCustom, false },
+        { "gaze", L"Following the gaze", kVuModeTemporal, 0, true },
+        { "fsr1", L"FSR 1", kVuModeFsr, 0, false },
+        { "bilinear", L"Bilinear", kVuModeBilinear, 0, false },
+    };
+    static const char *const kKind[] = { "button", "toggle", "slider", "segment", "custom" };
+
+    Json j;
+    j.Open('{');
+    j.Key("app");
+    j.Str(Widen(VU_APP_VERSION));
+    j.Key("page");
+    j.Open('{');
+    j.Key("w");
+    j.Num(kW);
+    j.Key("h");
+    j.Num(kH);
+    j.o += '}';
+    j.Key("fonts");
+    j.Open('[');
+    for (int f = 0; f < ui::F_COUNT; ++f) {
+        const ui::FontId id = (ui::FontId)f;
+        j.Open('{');
+        j.Key("face");
+        j.Str(ui::FontFace(id));
+        j.Key("weight");
+        j.Num((float)ui::FontWeight(id));
+        j.Key("px");
+        j.Num(ui::FontPx(id));
+        j.Key("ascent");
+        j.Num((float)ui::FontAscent(id));
+        j.Key("descent");
+        j.Num((float)ui::FontDescent(id));
+        j.o += '}';
+    }
+    j.o += ']';
+    j.Key("tip");
+    j.Open('{');
+    j.Key("w");
+    j.Num(kTipW);
+    j.Key("pad");
+    j.Num(kTipPad);
+    j.Key("titleH");
+    j.Num(kTipTitleH);
+    j.Key("lineH");
+    j.Num(kTipLineH);
+    j.o += '}';
+    j.Key("cards");
+    j.Open('[');
+    for (auto &card : kCards) {
+        j.Open('{');
+        j.Key("title");
+        j.Str(std::wstring(card.title));
+        j.Key("r");
+        j.Rect(card.r);
+        j.o += '}';
+    }
+    j.o += ']';
+    j.Key("states");
+    j.Open('[');
+    Surface pic;
+    bool ok = true;
+    for (const State &st : states) {
+        g_s = base;
+        g_s.mode = st.mode;
+        const TemporalPreset &p = kTPreset[st.preset == kTPresetCustom ? 0 : st.preset];
+        g_s.maxWeight = p.maxWeight;
+        g_s.localTrust = p.localTrust;
+        g_s.residualTol = p.residualTol;
+        g_s.gazeFollow = st.gaze ? 1 : 0;
+        g_tpreset = st.preset;
+        ModelToUi();
+        UpdateTranslateUi();
+        UpdateSpeechUi();
+
+        ui::TextLog log;   // the page without its words, and what they were
+        log.hide = true;
+        ui::g_textLog = &log;
+        RenderPage(pic);
+        ui::g_textLog = nullptr;
+        const std::wstring name = dir + L"\\" + Widen(st.key);
+        ok = SavePicture(pic, name + L".png", false) && SavePicture(pic, name + L".jpg", true) && ok;
+        RenderPage(pic);   // and with them, to compare
+        ok = SavePicture(pic, name + L"-full.png", false) && ok;
+
+        // the page text (SetText) a text drawn outside the controls is, if it is one
+        auto source = [](const std::wstring &t) -> const char * {
+            for (auto &kv : g_text)
+                if (!t.empty() && kv.second == t) return ControlName(kv.first);
+            return "";
+        };
+        j.Open('{');
+        j.Key("key");
+        j.Str(std::string(st.key));
+        j.Key("label");
+        j.Str(std::wstring(st.label));
+        j.Key("texts");
+        j.Open('[');
+        for (const ui::TextRec &t : log.texts) {
+            j.Open('{');
+            j.Key("f");
+            j.Num((float)t.font);
+            j.Key("t");
+            j.Str(t.text);
+            if (t.shown != t.text) {
+                j.Key("s");
+                j.Str(t.shown);
+            }
+            j.Key("x");
+            j.Num(t.x);
+            j.Key("b");
+            j.Num(t.base);
+            j.Key("w");
+            j.Num(t.w);
+            if (t.maxW > 0) {
+                j.Key("mw");
+                j.Num(t.maxW);
+            }
+            if (t.align) {
+                j.Key("a");
+                j.Num((float)t.align);
+            }
+            j.Key("c");
+            j.Color(t.color);
+            if (t.block >= 0) {
+                j.Key("k");
+                j.Num((float)t.block);
+            }
+            if (t.path) {
+                j.Key("path");
+                j.Bool(true);
+            }
+            const char *id = t.widget ? ControlName(t.widget) : t.block < 0 ? source(t.text) : "";
+            if (*id) {
+                j.Key("id");
+                j.Str(std::string(id));
+            }
+            if (t.part >= 0) {
+                j.Key("part");
+                j.Num((float)t.part);
+            }
+            if (*t.role) {
+                j.Key("role");
+                j.Str(std::string(t.role));
+            }
+            j.o += '}';
+        }
+        j.o += ']';
+        j.Key("blocks");
+        j.Open('[');
+        for (const ui::WrapRec &b : log.blocks) {
+            j.Open('{');
+            j.Key("f");
+            j.Num((float)b.font);
+            j.Key("t");
+            j.Str(b.text);
+            j.Key("box");
+            j.Rect(b.box);
+            j.Key("lh");
+            j.Num(b.lineH);
+            j.Key("max");
+            j.Num((float)b.maxLines);
+            j.Key("n");
+            j.Num((float)b.lines);
+            if (b.cut) {
+                j.Key("cut");
+                j.Bool(true);
+            }
+            j.Key("c");
+            j.Color(b.color);
+            if (*source(b.text)) {
+                j.Key("id");
+                j.Str(std::string(source(b.text)));
+            }
+            j.o += '}';
+        }
+        j.o += ']';
+        j.Key("widgets");
+        j.Open('[');
+        for (const ui::Widget &w : g_w) {
+            if (w.kind == ui::Kind::Custom) continue;
+            j.Open('{');
+            j.Key("id");
+            j.Str(std::string(ControlName(w.id)));
+            j.Key("kind");
+            j.Str(std::string(kKind[(int)w.kind]));
+            j.Key("r");
+            j.Rect(w.r);
+            j.Key("anchor");
+            j.Rect(TipAnchor(w));
+            j.Key("vis");
+            j.Bool(w.visible);
+            j.Key("en");
+            j.Bool(w.enabled);
+            if (w.kind == ui::Kind::Toggle) {
+                j.Key("on");
+                j.Bool(w.on);
+            }
+            if (w.kind == ui::Kind::Segment) {
+                j.Key("sel");
+                j.Num((float)w.sel);
+                std::vector<RectF> items;
+                ui::SegmentRects(w, items);
+                j.Key("items");
+                j.Open('[');
+                for (const RectF &r : items) j.Rect(r);
+                j.o += ']';
+            }
+            j.Key("tips");
+            j.Open('[');
+            const int parts = w.kind == ui::Kind::Segment ? (int)w.items.size() : 0;
+            for (int part = -1; part < parts; ++part) {
+                std::wstring title;
+                const std::wstring body = TipText(w.id, part, title);
+                if (body.empty()) continue;
+                j.Open('{');
+                j.Key("part");
+                j.Num((float)part);
+                j.Key("title");
+                j.Str(title);
+                j.Key("body");
+                j.Str(body);
+                j.Key("lines");
+                j.Open('[');
+                for (const std::wstring &l : ui::WrapLines(ui::F_SMALL, body, kTipW - 2 * kTipPad)) j.Str(l);
+                j.o += ']';
+                j.o += '}';
+            }
+            j.o += ']';
+            j.o += '}';
+        }
+        j.o += ']';
+        j.o += '}';
+    }
+    j.o += ']';
+    j.o += "}\n";
+    pic.Free();
+    ui::Shutdown();
+    HANDLE f = CreateFileW((dir + L"\\ui.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 17;
+    DWORD wr = 0;
+    ok = WriteFile(f, j.o.data(), (DWORD)j.o.size(), &wr, nullptr) && wr == j.o.size() && ok;
+    CloseHandle(f);
+    return ok ? 0 : 17;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
@@ -3255,7 +3688,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool doInstall = false, doUninstall = false, force = false, headless = false;
-    std::wstring statusFile, steamvr, gameRes, report;
+    std::wstring statusFile, steamvr, gameRes, report, dumpDir;
     bool gameResTest = false, updateTest = false, checkUpdate = false, changeLogTest = false, showChangeLog = false;
     bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false, posesTest = false;
     std::vector<std::wstring> sets;
@@ -3287,6 +3720,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         else if (a == L"--test-translate") translateTest = headless = true;   // self-test of the translation's parts (no network)
         else if (a == L"--test-speech") speechTest = headless = true;         // self-test of the speech captions' parts (no sound, no network)
         else if (a == L"--test-poses") posesTest = headless = true;           // self-test of the head poses for the DLL (VRUPSCALE_TEST_OPENVR: a stand-in)
+        else if (a == L"--dump-ui") { dumpDir = next(); headless = true; }   // the page's words for tools/gui_editor (needs --settings)
     }
     LocalFree(argv);
 
@@ -3313,6 +3747,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
             ui::Shutdown();
         }
         if (posesTest) code = app::PoseFeedSelfTest(out) ? 16 : code;
+        if (!dumpDir.empty()) {
+            const int d = DumpUi(dumpDir);
+            code = d ? d : code;
+        }
         if (checkUpdate) {
             app::UpdateInfo u = app::CheckForUpdate(Widen(VU_APP_VERSION));
             out += Fmt(L"check: %s%s, latest %s, newer %d, zip %s (%llu bytes), sha256 %s, sha asset %s\n", u.ok ? L"ok" : L"FAILED: ",

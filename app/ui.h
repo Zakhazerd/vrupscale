@@ -56,6 +56,10 @@ private:
 };
 HFONT Font(FontId f);
 float FontPx(FontId f);
+int FontWeight(FontId f);
+const wchar_t *FontFace(FontId f);   // "Rubik" (embedded), "Segoe UI" without it, "Consolas"
+int FontAscent(FontId f);            // GDI's, in device pixels of the fonts in use
+int FontDescent(FontId f);
 float Mid(FontId f, float cy);   // baseline that centres a line of text on cy
 
 struct RectF {
@@ -103,6 +107,39 @@ private:
     float scale_, offY_;
 };
 
+// ---- what a drawing's text was (vrupscale.exe --dump-ui, for tools/gui_editor) ------------------
+
+struct TextRec {             // one line of text drawn
+    int font = 0;            // FontId
+    std::wstring text;       // as asked for
+    std::wstring shown;      // as drawn: cut with an ellipsis where it didn't fit
+    float x = 0, base = 0;   // its left edge as drawn, and its baseline (logical pixels)
+    float w = 0, maxW = 0;   // the width drawn; the limit (0: none)
+    int align = 0;
+    COLORREF color = 0;
+    int block = -1;          // the Wrap it is a line of (TextLog::blocks), or -1
+    bool path = false;       // PathText: a path elided in the middle to fit maxW
+    int widget = 0, part = -1;
+    const char *role = "";   // in a widget: "button", "label", "note", "value", "item"; "card": a card's title
+};
+struct WrapRec {             // one Wrap: its lines are TextRecs
+    int font = 0;
+    std::wstring text;
+    RectF box;
+    float lineH = 0;
+    int maxLines = 0, lines = 0;
+    bool cut = false;        // more lines than maxLines: the last one ellipsized
+    COLORREF color = 0;
+};
+struct TextLog {
+    bool hide = false;       // record, but draw no text (the page without its words)
+    std::vector<TextRec> texts;
+    std::vector<WrapRec> blocks;
+    int widget = 0, part = -1, block = -1;   // what is being drawn
+    const char *role = "";
+};
+extern TextLog *g_textLog;   // null (no recording) but in --dump-ui
+
 // ---- page -------------------------------------------------------------------------------------
 
 float GroundY(float x, float width);   // the kraft's top edge
@@ -149,6 +186,7 @@ void DrawCheck(Canvas &c, const RectF &box, bool on, bool enabled, bool hot);
 RectF SliderTrack(const Widget &w);
 int SliderPosAt(const Widget &w, float x);
 int SegmentAt(const Widget &w, float x);
+void SegmentRects(const Widget &w, std::vector<RectF> &items);   // each item's part of w.r
 RectF SwitchRect(const Widget &w);
 
 } // namespace ui

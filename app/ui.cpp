@@ -35,7 +35,7 @@ const FontSpec kSpec[F_COUNT] = {
 
 struct FontData {
     HFONT h = nullptr;
-    int ascent = 0;
+    int ascent = 0, descent = 0;
     std::unordered_map<wchar_t, int> adv;
     std::unordered_map<uint32_t, int> kern;
 };
@@ -265,6 +265,7 @@ void BuildSet(FontSet &set, UINT dpi)
         TEXTMETRICW tm;
         GetTextMetricsW(g_mdc, &tm);
         fd.ascent = tm.tmAscent;
+        fd.descent = tm.tmDescent;
         const DWORD n = GetKerningPairsW(g_mdc, 0, nullptr);
         if (n > 0 && n < 100000) {
             std::vector<KERNINGPAIR> kp(n);
@@ -294,6 +295,12 @@ FontsFor::~FontsFor()
 
 HFONT Font(FontId f) { return g_f[f].h; }
 float FontPx(FontId f) { return kSpec[f].px; }
+int FontWeight(FontId f) { return kSpec[f].weight; }
+const wchar_t *FontFace(FontId f) { return f == F_MONO || f == F_CODE ? L"Consolas" : g_fontsLoaded ? L"Rubik" : L"Segoe UI"; }
+int FontAscent(FontId f) { return g_f[f].ascent; }
+int FontDescent(FontId f) { return g_f[f].descent; }
+
+TextLog *g_textLog = nullptr;
 float Mid(FontId f, float cy) { return cy + kSpec[f].px * 0.34f; }
 
 float Measure(FontId f, const std::wstring &s) { return Layout(f, s, 0).w / g_scale; }
@@ -410,6 +417,24 @@ float Canvas::Text(FontId f, const std::wstring &s, float x, float base, COLORRE
     const int Y = (int)lroundf((base - offY_) * scale_);
     if (align == 1) X -= r.w / 2;
     else if (align == 2) X -= r.w;
+    if (g_textLog) {
+        TextRec t;
+        t.font = f;
+        t.text = s;
+        t.shown = r.s;
+        t.x = X / scale_;
+        t.base = base;
+        t.w = r.w / scale_;
+        t.maxW = maxW;
+        t.align = align;
+        t.color = c;
+        t.block = g_textLog->block;
+        t.widget = g_textLog->widget;
+        t.part = g_textLog->part;
+        t.role = g_textLog->role;
+        g_textLog->texts.push_back(t);
+        if (g_textLog->hide) return r.w / scale_;
+    }
     HDC dc = Begin(f, c);
     ExtTextOutW(dc, X, Y, 0, nullptr, r.s.c_str(), (UINT)r.s.size(), r.dx.data());
     End();
@@ -420,16 +445,43 @@ int Canvas::Wrap(FontId f, const std::wstring &s, const RectF &box, float lineH,
 {
     std::vector<std::wstring> lines = WrapLines(f, s, box.w);
     const int n = std::min((int)lines.size(), maxLines);
+    if (g_textLog && n > 0) {
+        WrapRec b;
+        b.font = f;
+        b.text = s;
+        b.box = box;
+        b.lineH = lineH;
+        b.maxLines = maxLines;
+        b.lines = n;
+        b.cut = (int)lines.size() > n;
+        b.color = c;
+        g_textLog->blocks.push_back(b);
+        g_textLog->block = (int)g_textLog->blocks.size() - 1;
+    }
     for (int i = 0; i < n; ++i) {
         std::wstring t = lines[i];
         if (i == n - 1 && (int)lines.size() > n) t += L" \x2026\x2026";   // forces the ellipsis
         Text(f, t, box.x, Mid(f, box.y + lineH * (i + 0.5f)), c, 0, box.w);
     }
+    if (g_textLog) g_textLog->block = -1;
     return n;
 }
 
 void Canvas::PathText(FontId f, const std::wstring &s, float x, float base, float w, COLORREF c)
 {
+    if (g_textLog && !s.empty()) {
+        TextRec t;
+        t.font = f;
+        t.text = t.shown = s;
+        t.x = x;
+        t.base = base;
+        t.w = std::min(w, Measure(f, s));
+        t.maxW = w;
+        t.color = c;
+        t.path = true;
+        g_textLog->texts.push_back(t);
+        if (g_textLog->hide) return;
+    }
     HDC dc = Begin(f, c);
     SetTextAlign(dc, TA_TOP | TA_LEFT | TA_NOUPDATECP);
     const int Y = (int)lroundf((base - offY_) * scale_) - g_f[f].ascent;
@@ -479,7 +531,9 @@ void DrawCard(Canvas &c, const RectF &r, const wchar_t *title)
 {
     c.FillRound({ r.x, r.y + 5, r.w, r.h }, 18, col::kraftShadow, 150);
     c.FillRound(r, 18, col::card);
+    if (g_textLog) g_textLog->role = "card";
     if (title && *title) c.Text(F_H2, title, r.x + 20, r.y + 34, col::ink);
+    if (g_textLog) g_textLog->role = "";
 }
 
 void DrawWell(Canvas &c, const RectF &r) { c.FillRound(r, 12, col::well); }
@@ -660,9 +714,11 @@ void Headset(Canvas &c, float hx, float width, Mood mood)
 
 void DrawScene(Canvas &c, float cx, float width, Mood mood)
 {
+    if (g_textLog) g_textLog->role = "scene";   // (its z z Z are drawing, not words)
     PixelFrame(c, cx - 158, width, mood);
     Headset(c, cx, width, mood);
     SharpFrame(c, cx + 150, width, mood);
+    if (g_textLog) g_textLog->role = "";
 }
 
 // ---- widgets ----------------------------------------------------------------------------------
@@ -735,6 +791,12 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
     const bool focus = st.focusVisible && st.focus == w.id;
     const COLORREF text = w.enabled ? col::ink : col::inkFaint;
     const BYTE a = w.enabled ? 255 : 110;
+    auto ctx = [&](const char *role, int part = -1) {   // (recorded with the text, in --dump-ui)
+        if (!g_textLog) return;
+        g_textLog->widget = role[0] ? w.id : 0;
+        g_textLog->part = part;
+        g_textLog->role = role;
+    };
     switch (w.kind) {
     case Kind::Button: {
         RectF r = w.r;
@@ -743,6 +805,7 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
         if (w.style == BtnPrimary) c.FillRound(r, rad, hot ? Mix(col::blue, RGB(255, 255, 255), 0.2f) : col::blue, a);
         else if (hot) c.FillRound(r, rad, col::ink, 20);
         c.StrokeRound(r.Inflate(-1), rad - 1, col::ink, 2, w.enabled ? 255 : 90);
+        ctx("button");
         c.Text(F_BUTTON, w.text, r.cx(), Mid(F_BUTTON, r.cy()), text, 1, r.w - 16);
         if (focus) DrawFocus(c, w.r, rad);
         break;
@@ -757,7 +820,9 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
         c.G().DrawEllipse(&pen, kx - 7, s.cy() - 7, 14.0f, 14.0f);
         if (!w.text.empty()) {
             const float x = s.r() + 11;
+            ctx("label");
             const float tw = c.Text(F_LABEL, w.text, x, Mid(F_LABEL, w.r.cy()), text, 0, w.r.r() - x);
+            ctx("note");
             if (!w.note.empty())
                 c.Text(F_SMALL, w.note, x + tw + 8, Mid(F_SMALL, w.r.cy()), col::inkFaint, 0, w.r.r() - x - tw - 8);
         }
@@ -765,6 +830,7 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
         break;
     }
     case Kind::Slider: {
+        ctx("label");
         c.Text(F_LABEL, w.text, w.r.x, Mid(F_LABEL, w.r.cy()), text, 0, w.labelW - 8);
         const RectF t = SliderTrack(w);
         const float u = w.hi > w.lo ? (float)(w.pos - w.lo) / (float)(w.hi - w.lo) : 0;
@@ -775,6 +841,7 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
         c.FillCircle(tx, t.cy(), rad, col::paper, a);
         gp::Pen pen(C(col::ink, w.enabled ? 255 : 90), 2.5f);
         c.G().DrawEllipse(&pen, tx - rad, t.cy() - rad, rad * 2, rad * 2);
+        ctx("value");
         c.Text(F_VALUE, w.value, w.r.r(), Mid(F_VALUE, w.r.cy()), text, 2);
         if (focus) c.StrokeCircle(tx, t.cy(), rad + 4, col::blueDeep, 2.2f);
         break;
@@ -795,12 +862,26 @@ void DrawWidget(Canvas &c, const Widget &w, const Interact &st)
             } else if (hot && st.hoverPart == i) {
                 c.FillRound(s, s.h / 2, col::ink, 20);
             }
+            ctx("item", i);
             c.Text(F_BUTTON, w.items[i], s.cx(), Mid(F_BUTTON, s.cy()), text, 1, s.w - 8);
         }
         if (focus) DrawFocus(c, r, r.h / 2);
         break;
     }
     case Kind::Custom: break;
+    }
+    ctx("");
+}
+
+void SegmentRects(const Widget &w, std::vector<RectF> &items)
+{
+    std::vector<float> iw;
+    SegmentWidths(w, iw);
+    items.clear();
+    float x = w.r.x;
+    for (float v : iw) {
+        items.push_back({ x, w.r.y, v, w.r.h });
+        x += v;
     }
 }
 
