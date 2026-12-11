@@ -5,6 +5,7 @@
 
 #include "relay.h"
 #include "core.h"
+#include "gazeshare.h"
 #include "../src/control_shared.h"
 
 #include <windows.h>
@@ -293,19 +294,11 @@ DWORD WINAPI RelayThread(LPVOID)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // (VRChat's face tracking waits on it)
     SOCKET in = INVALID_SOCKET, out = INVALID_SOCKET;
     int inPort = 0;
-    HANDLE map = nullptr;
-    VuGazeShare *share = nullptr;
-    DWORD lastOpen = 0, lastBind = 0, rateTick = GetTickCount();
+    DWORD lastBind = 0, rateTick = GetTickCount();
     LONG packets = 0, samples = 0;
     OscEyes eyes;
     std::vector<uint8_t> buf(65536);
     RelayStatus st;
-    auto closeShare = [&]() {
-        if (share) UnmapViewOfFile(share);
-        if (map) CloseHandle(map);
-        share = nullptr;
-        map = nullptr;
-    };
     while (!g_stop) {
         AcquireSRWLockShared(&g_lock);
         const Want w = g_want;
@@ -316,7 +309,6 @@ DWORD WINAPI RelayThread(LPVOID)
         if (!w.on) {
             if (in != INVALID_SOCKET) closesocket(in);
             in = INVALID_SOCKET;
-            closeShare();
             eyes = OscEyes();
             lastBind = 0;
             st.listening = st.shared = false;
@@ -359,13 +351,6 @@ DWORD WINAPI RelayThread(LPVOID)
             out = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (out != INVALID_SOCKET) NoConnReset(out);
         }
-        if (!share && GetTickCount() - lastOpen > 1000) {   // the DLL's mapping (made when SteamVR starts the compositor)
-            lastOpen = GetTickCount();
-            map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, (g_channelName + VU_GAZE_SUFFIX).c_str());
-            share = map ? (VuGazeShare *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(VuGazeShare)) : nullptr;
-            if (share && (share->magic != kVuGazeMagic || share->size < sizeof(VuGazeShare))) closeShare();
-            if (!share) closeShare();
-        }
         const int n = recv(in, (char *)buf.data(), (int)buf.size(), 0);
         if (n > 0) {
             if (out != INVALID_SOCKET) {   // first: VRChat waits for it
@@ -380,14 +365,7 @@ DWORD WINAPI RelayThread(LPVOID)
             VuGazeSample s;
             if (OscEyesFeed(eyes, buf.data(), (size_t)n, now) && OscEyesSample(eyes, now, s)) {
                 ++samples;
-                if (share) {
-                    s.timestamp = (int64_t)GetTickCount64();
-                    InterlockedIncrement((volatile LONG *)&share->seq);   // (a seqlock, as the DLL reads it)
-                    MemoryBarrier();
-                    memcpy((void *)&share->sample, &s, sizeof(s));
-                    MemoryBarrier();
-                    InterlockedIncrement((volatile LONG *)&share->seq);
-                }
+                GazeShareWrite(s, kVuGazeFromRelay);   // (into the DLL's mapping, when SteamVR runs with the upscaler)
             }
         } else if (n == SOCKET_ERROR) {
             const int e = WSAGetLastError();
@@ -402,7 +380,7 @@ DWORD WINAPI RelayThread(LPVOID)
         if (now - rateTick >= 1000) {
             st.packetsPerSec = (float)packets * 1000.0f / (float)(now - rateTick);
             st.eyesPerSec = (float)samples * 1000.0f / (float)(now - rateTick);
-            st.shared = share != nullptr;
+            st.shared = GazeShareOpen();
             packets = samples = 0;
             rateTick = now;
             Publish(st);
@@ -410,7 +388,6 @@ DWORD WINAPI RelayThread(LPVOID)
     }
     if (in != INVALID_SOCKET) closesocket(in);
     if (out != INVALID_SOCKET) closesocket(out);
-    closeShare();
     WSACleanup();
     return 0;
 }
@@ -617,6 +594,7 @@ int RelaySelfTest(std::wstring &report)
         WSAStartup(MAKEWORD(2, 2), &wd);
         const std::wstring savedChannel = g_channelName;
         g_channelName = Fmt(L"%ls.relaytest.%lu", VU_CONTROL_NAME, GetCurrentProcessId());
+        GazeShareClose();   // (looked for again under the test's name)
         const DWORD gsize = (DWORD)((sizeof(VuGazeShare) + 4095) & ~4095u);
         HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, gsize, (g_channelName + VU_GAZE_SUFFIX).c_str());
         VuGazeShare *gs = map ? (VuGazeShare *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, gsize) : nullptr;
@@ -638,7 +616,7 @@ int RelaySelfTest(std::wstring &report)
         RelayConfigure(true, port, to);
         RelayStatus st;
         for (int i = 0; i < 100 && !(st = RelayGetStatus()).listening; ++i) Sleep(20);
-        Sleep(1100);   // (the thread opens the mapping once a second)
+        Sleep(1100);   // (the mapping is looked for once a second)
         a.sin_port = htons((u_short)port);
         std::vector<std::vector<uint8_t>> sent;
         for (int i = 0; i < 40; ++i) {   // eyes looking right and down, with other parameters between
@@ -719,6 +697,7 @@ int RelaySelfTest(std::wstring &report)
         if (gs) UnmapViewOfFile(gs);
         if (map) CloseHandle(map);
         g_channelName = savedChannel;
+        GazeShareClose();
         WSACleanup();
     }
     report += Fmt(L"relay: %d failed\r\n", failed);

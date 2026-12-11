@@ -7,6 +7,7 @@
 #include "poses.h"
 #include "eyeprobe.h"
 #include "relay.h"
+#include "vrgaze.h"
 #include "speech.h"
 #include "translate.h"
 #include "ui.h"
@@ -361,20 +362,21 @@ void UpdateGazeUi()
     const VuGazeInfo &gz = g_st.gaze;
     const app::RelayStatus rs = app::RelayGetStatus();
     const bool relayHears = rs.on && rs.listening && rs.packetsPerSec > 0;
-    const wchar_t *const src = gz.source == 2 ? L"VRCFaceTracking" : L"Bigscreen eye tracking";
+    const wchar_t *const src = gz.source == 2 ? L"VRCFaceTracking" : gz.source == 3 ? L"SteamVR eye tracking" : L"Bigscreen eye tracking";
     std::wstring st;
     if (g_relayOn && rs.on && !rs.listening && !rs.error.empty()) {
         st = Fmt(L"VRCFT relay: %ls. [eyes] relayPort in the settings file sets another port.", rs.error.c_str());
     } else if (g_live) {
         if (gz.source == 0 && !g_relayOn)
-            st = L"No eye tracking data. Bigscreen Beyond: switch on VRCFT in its Eyetracking client. Other headsets: the "
-                 L"VRCFT relay.";
+            st = L"No eye tracking data. Bigscreen Beyond: switch on VRCFT in its Eyetracking client. Other headsets: SteamVR's "
+                 L"eye tracking or the VRCFT relay.";
         else if (gz.source == 0)
             st = relayHears ? std::wstring(L"VRCFaceTracking reaches vrUPscale, but sends no eye data.")
                             : Fmt(L"Waiting for VRCFaceTracking. Set its OSC out port to %d.", rs.port);
         else if (!gz.live)
-            st = gz.source == 2 ? L"VRCFaceTracking found, but no gaze right now."
-                                : L"Bigscreen eye tracking found, but no gaze right now (headset off, or its client paused).";
+            st = gz.source == 2   ? L"VRCFaceTracking found, but no gaze right now."
+                 : gz.source == 3 ? L"SteamVR eye tracking found, but no gaze right now."
+                                  : L"Bigscreen eye tracking found, but no gaze right now (headset off, or its client paused).";
         else if (!g_s.gazeFollow)
             st = Fmt(L"%ls, %.0f updates/s. Switch on Follow gaze to use it.", src, gz.rate);
         else if (!areaModes)
@@ -389,7 +391,7 @@ void UpdateGazeUi()
     } else {
         st = app::EyeTrackerPresent() ? L"Bigscreen eye tracking is running. It is used once SteamVR runs."
                                       : L"For Bigscreen Beyond 2e: start its Eyetracking client and switch on VRCFT there. "
-                                        L"Other headsets: the VRCFT relay.";
+                                        L"Other headsets: SteamVR's eye tracking or the VRCFT relay.";
     }
     SetText(IDC_GAZESTATUS, st);
 
@@ -1314,7 +1316,8 @@ DWORD WINAPI LinkThread(LPVOID)
             continue;
         }
         if (quitSeen) continue;   // SteamVR is closing: nothing more until it has
-        const bool want = g_linkWant != 0, keep = want || g_linkDash != 0 || g_linkTr != 0 || g_linkSp != 0 || app::PoseFeedWantsLink();
+        const bool want = g_linkWant != 0, keep = want || g_linkDash != 0 || g_linkTr != 0 || g_linkSp != 0 || app::PoseFeedWantsLink() ||
+                          app::VrGazeWantsLink();
         if (keep && !app::VrLinkIsOpen() && GetTickCount() - lastOpen > 3000) {
             lastOpen = GetTickCount();
             std::wstring err;
@@ -2150,18 +2153,18 @@ std::wstring TipText(int id, int part, std::wstring &title)
                L"sharp part of the picture is wherever your eyes are. It moves once your gaze leaves a small zone around the "
                L"area's centre (2% of the width); in Temporal mode the strip it uncovers catches up within a few frames. "
                L"While following, the area has its own size, 40% by default (the Temporal area slider sets it). Needs "
-               L"Bigscreen's eye tracking client with its VRCFT output on, or another headset's eye tracking through the "
-               L"VRCFT relay. Greyed out in Bilinear mode.";
+               L"Bigscreen's eye tracking client with its VRCFT output on, or another headset's eye tracking through SteamVR "
+               L"or the VRCFT relay. Greyed out in Bilinear mode.";
     case IDC_GAZESHOW:
         title = L"Show gaze";
         return L"Draws a green ring in VR where vrUPscale thinks you look. Use it to check the calibration: the ring should "
                L"sit on whatever you look at. Greyed out in Bilinear mode.";
     case IDC_RELAY:
         title = L"VRCFT relay";
-        return Fmt(L"Eye tracking for headsets other than the Bigscreen Beyond, from VRCFaceTracking (VRCFT). In VRCFaceTracking's "
-                   L"settings, set the OSC out port to %d: vrUPscale passes everything on to VRChat and reads the eyes from it. "
-                   L"VRChat gets face tracking only while vrUPscale runs, so set the port back to %d when you turn this off. "
-                   L"Default off.",
+        return Fmt(L"Eye tracking from VRCFaceTracking (VRCFT), for headsets whose eye tracking doesn't reach SteamVR. In "
+                   L"VRCFaceTracking's settings, set the OSC out port to %d: vrUPscale passes everything on to VRChat and reads "
+                   L"the eyes from it. VRChat gets face tracking only while vrUPscale runs, so set the port back to %d when you "
+                   L"turn this off. Default off.",
                    RelayPortSetting(L"relayPort", app::kRelayPort), RelayPortSetting(L"relayTo", app::kRelayToPort));
     case IDC_CALIBRATE:
         title = L"Calibrate";
@@ -3058,6 +3061,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         RefreshUpdateUi();
         StartLink();
         app::PoseFeedStart();   // (idle unless the DLL asks for SteamVR's head poses)
+        app::VrGazeConfigure(app::ReadIniString(L"eyes", L"steamvr") != L"0");   // ([eyes] steamvr, file only)
+        app::VrGazeStart();     // (idle unless the DLL looks for the app's gaze: no live gaze from Bigscreen's eye tracking)
         app::TranslateStart();
         SyncTranslate();
         app::SpeechStart();
@@ -3223,6 +3228,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         app::TranslateStop();   // (its labels go while the connection is still there)
         app::SpeechStop();      // (its bar too, and its helper process ends)
         app::PoseFeedStop();
+        app::VrGazeStop();
         app::RelayStop();
         StopLink();   // (after the restore, which may use its connection)
         KillTimer(h, TIMER_SAVE);
@@ -3746,7 +3752,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     std::wstring statusFile, steamvr, gameRes, report, dumpDir;
     bool gameResTest = false, updateTest = false, checkUpdate = false, changeLogTest = false, showChangeLog = false;
     bool launchArg = false, finishDll = false, linkTest = false, translateTest = false, speechTest = false, posesTest = false;
-    bool relayTest = false;
+    bool relayTest = false, vrGazeTest = false;
     std::wstring probeReport;
     int probeMinutes = 0;
     std::vector<std::wstring> sets;
@@ -3779,6 +3785,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         else if (a == L"--test-speech") speechTest = headless = true;         // self-test of the speech captions' parts (no sound, no network)
         else if (a == L"--test-poses") posesTest = headless = true;           // self-test of the head poses for the DLL (VRUPSCALE_TEST_OPENVR: a stand-in)
         else if (a == L"--test-relay") relayTest = headless = true;           // self-test of the VRCFaceTracking relay (loopback only)
+        else if (a == L"--test-vrgaze") vrGazeTest = headless = true;         // self-test of SteamVR's eye tracking for the DLL (VRUPSCALE_TEST_OPENVR: a stand-in)
         else if (a == L"--probe-eyes") {   // what SteamVR's own eye tracking gives, next to Bigscreen's gaze (eyeprobe.h)
             probeReport = next();
             if (i + 1 < argc && argv[i + 1][0] >= L'0' && argv[i + 1][0] <= L'9') probeMinutes = _wtoi(next().c_str());
@@ -3812,6 +3819,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         }
         if (posesTest) code = app::PoseFeedSelfTest(out) ? 16 : code;
         if (relayTest) code = app::RelaySelfTest(out) ? 19 : code;
+        if (vrGazeTest) code = app::VrGazeSelfTest(out) ? 21 : code;
         if (!probeReport.empty()) code = app::EyeProbe(probeReport, probeMinutes) ? 20 : code;
         if (!dumpDir.empty()) {
             const int d = DumpUi(dumpDir);
