@@ -127,12 +127,16 @@ void Poll(LONGLONG now)
     if (memcmp(&s, &g_last, sizeof(s)) == 0) return;   // nothing new
     g_last = s;
     if (s.valid != 1) return;
-    if (s.leftClosed > 0.7f && s.rightClosed > 0.7f) return;   // a blink
+    const bool openL = !(s.leftClosed > 0.7f), openR = !(s.rightClosed > 0.7f);
+    if (!openL && !openR) return;   // a blink
     float tx, ty;
-    bool ok = Tangents(s.cx, s.cy, s.cz, &tx, &ty);
-    if (!ok) {   // no combined gaze: the two eyes' average
+    bool ok = false;
+    if (openL != openR)   // one eye closed (a wink, or that eye lost): its gaze is garbage, and the combined one averages it in
+        ok = openL ? Tangents(s.lx, s.ly, s.lz, &tx, &ty) : Tangents(s.rx, s.ry, s.rz, &tx, &ty);
+    if (!ok) ok = Tangents(s.cx, s.cy, s.cz, &tx, &ty);
+    if (!ok) {   // no combined gaze: the average of the open eyes (never a closed eye's garbage)
         float lx, ly, rx, ry;
-        bool l = Tangents(s.lx, s.ly, s.lz, &lx, &ly), r = Tangents(s.rx, s.ry, s.rz, &rx, &ry);
+        bool l = openL && Tangents(s.lx, s.ly, s.lz, &lx, &ly), r = openR && Tangents(s.rx, s.ry, s.rz, &rx, &ry);
         if (l && r) { tx = 0.5f * (lx + rx); ty = 0.5f * (ly + ry); ok = true; }
         else if (l) { tx = lx; ty = ly; ok = true; }
         else if (r) { tx = rx; ty = ry; ok = true; }
