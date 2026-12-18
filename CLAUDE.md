@@ -20,7 +20,7 @@ The `u1` variant in `tools/ab/run.sh` is the owner's setup of October (1× on 45
 ## Rules
 
 - **Branches.** Work on `dev`; commit and push to `dev` freely. Merging or pushing to `main` needs the owner's explicit OK every time. Pushing `main` runs `.github/workflows/release.yml`, which publishes a GitHub release whenever `VU_VERSION_STR` (in `src/common.h`) has no release yet, and every installed app then offers that release as an update.
-- **Commit messages.** End them with `Co-Authored-By: Claude <model> <noreply@anthropic.com>` only. No `Claude-Session:` trailer and no session links.
+- **Commit messages.** End them with `Co-Authored-By: Claude <model> <noreply@anthropic.com>` only. No `Claude-Session:` trailer and no session links. Say what changed and why, and leave out the owner's name and quotes of what they said; the same goes for this file and for code comments, because all of it is public on GitHub. Private notes (a session's memory, files git ignores) may hold them. A decision of the owner's that later sessions have to know is stated as a fact with its date ("the owner decided ...", "they").
 - **CHANGELOG.md.** Write only what users notice, concisely. No "X is unchanged" notes, and no UI placement details unless something moved. Add the entry when a change is going into a release, not for every experiment on `dev`.
 - **Don't bring back:**
   - Frame generation. It was built and it ran, but the owner rejected it: its picture had far stronger artifacts than early frame-generation products leave (reason given 2026-12-02). The depth warp (`[temporal] depthWarp`, see "Open: depth warp") is a kind of it that the owner asked for the same day: an experiment, off by default, with a switch in the app.
@@ -52,6 +52,7 @@ These rules are for the README, the change log, tooltips and other text in the a
 16. Where a feature doesn't always succeed, say it tries: "Attempts to caption each speaker", "It will try to apply a label". That describes what the feature does; rule 1 is about how it was tested.
 17. Sibling texts share one short pattern: every scale preset reads like "1.3 times per axis: VRChat renders 77% per axis, 59% of the pixels." The tips keep their tail: the modes, the default, the shortcut ("Temporal mode only. Default off. Ctrl+F12 in VR.").
 18. Short sentences and fragments are fine ("Softer at the edges and cheaper.", "No effect on stick movement or object movement."), and so is advice ("it is recommended to keep it to a large size").
+19. Nothing personal, and nothing specific to the owner's own projects or setup (2026-12-18): no names of people, worlds, avatars or other projects, and not the PC or headset something was tried on. Users don't know them, so the text has to make sense without them.
 
 Check a draft against these before handing it over. In the owner's own drafts, fix the typos but keep their wording.
 
@@ -1037,6 +1038,7 @@ Follow-ups noticed, not done:
 
 ## History worth knowing
 
+- **Commit ids changed on 2026-12-18.** Every commit after `85d758a` was written again with reworded messages, notes and comments; the code is the same. Logs, test builds and their folders from before that day carry the old ids (`vrupscale-0.6.7-dev-a2a877f`, for example). `build\commit-ids-2026-12-18.txt` (ignored by git, on the owner's PC only) gives the new id for each.
 - **Releases.** v0.6.7 is the latest. `main` = 85d758a ("Less GPU time in Temporal and FSR 1 mode, same picture"). A quality drop after 85d758a was reported once; it was bit-exact in every harness path, and a second look in VR showed no difference.
 - **`fsr2-experiments` (pushed, not merged).** FSR 2's thin-feature locks and luma instability as `[temporal] locks` / `lumaStability`. By themselves they changed quality by 0.05 dB or less. With both on and clipGamma 0.75, the moving object gained 0.4–0.6 dB, and the accumulate pass took about 50% longer. FSR 2's own accumulation (`fsrHistory`) measured worse than ours and was dropped.
 - **VRSS 2 (NVIDIA foveated shading) can't be driven from the compositor.** NVAPI's gaze handler is per process. The owner's probe on driver 616.56 showed in-process yes, cross-process no. The probe tool was never pushed.
